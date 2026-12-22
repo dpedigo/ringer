@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # sandbox.sh <command...>: run a command in a sandbox laid out like the camera:
 # its own /dev (bus sockets live there), /run, /mnt, network and SysV IPC, with the extracted app
 # partition (executable copy) read-only at /mnt/app and scratch /mnt/para and /mnt/tmp. Inside,
@@ -9,12 +9,24 @@
 # The firmware is the first .pak in fw/ (or REOLINK_PAK), unpacked into work/
 # when that has none yet, or when the .pak's name or size differs from the one
 # unpacked there.
-# Needs bwrap and qemu-arm; to unpack, uv and fakeroot.
+# bwrap, qemu-arm and the MTD shim are in the emulator's container
+# (container.sh), where this runs; the sandbox's other files, the command
+# included, are the host's.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(cd "$here/.." && pwd)/work
 # The first of the arguments (a glob's matches) that is a directory.
 first() { for d in "$@"; do [ -d "$d" ] && echo "$d" && return; done; }
+if [ -z "${RINGER_QEMU:-}" ]; then
+  opts=(--sandbox)
+  [ -z "${REOLINK_PAK:-}" ] || opts+=(-p "$(realpath "$REOLINK_PAK")")
+  if [ -n "${BUS_STATE:-}" ]; then
+    BUS_STATE=$(realpath -m "$BUS_STATE")
+    export BUS_STATE
+    opts+=(-p "$BUS_STATE")
+  fi
+  exec "$here/../container.sh" "${opts[@]}" "$here/sandbox.sh" "$@"
+fi
 prepare=false
 [ "${1:-}" = --prepare ] && { prepare=true; shift; }
 
@@ -62,14 +74,7 @@ export ROOTFS="$rootfs"
 if [ "${FAKE_MTD:-0}" = 1 ]; then
   # The stock upgrade/cgiserver probe /proc/mtd and ioctl /dev/mtd12. Give
   # them a fake download partition and an LD_PRELOAD shim, never real flash.
-  shim=$work/mtdshim.so
-  src=$here/mtdshim.c
-  if [ ! -f "$shim" ] || [ "$src" -nt "$shim" ]; then
-    clang --target=armv7-linux-gnueabihf -fPIC -O2 -c "$src" -o "$shim.o"
-    ld.lld -shared -o "$shim" "$shim.o"
-    rm -f "$shim.o"
-  fi
-  cp "$shim" "$state/tmp/mtdshim.so"
+  cp /opt/sandbox/mtdshim.so "$state/tmp/mtdshim.so"
   mkdir -p "$state/proc"
   printf 'dev: size erasesize name\nmtd12: 03b00000 00020000 "download"\n' \
     > "$state/proc/mtd"
@@ -81,7 +86,8 @@ if [ "${FAKE_MTD:-0}" = 1 ]; then
 fi
 set -- --die-with-parent --unshare-pid --unshare-net --unshare-ipc --chdir /mnt/app "$@"
 set -- --ro-bind "$app" /mnt/app --bind "$state/para" /mnt/para \
-  --bind "$state/tmp" /mnt/tmp "$@"
+  --bind "$state/tmp" /mnt/tmp --ro-bind /opt/sandbox /mnt/sandbox \
+  --setenv PATH "/mnt/sandbox:$HOST_PATH" "$@"
 set -- --tmpfs /run --tmpfs /mnt "$@"
 if [ "${FAKE_MTD:-0}" = 1 ]; then
   set -- --bind "$state/mtd12" /dev/mtd12 "$@"
@@ -90,5 +96,6 @@ set -- --dev /dev "$@"
 if [ "${FAKE_MTD:-0}" = 1 ]; then
   set -- --ro-bind "$state/proc" /proc "$@"
 fi
-set -- --ro-bind / / "$@"
+# As an ordinary user, whoever the container runs as.
+set -- --unshare-user --uid 1000 --gid 1000 --cap-drop ALL --ro-bind /host / "$@"
 exec bwrap "$@"

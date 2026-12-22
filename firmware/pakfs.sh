@@ -27,19 +27,18 @@ SECTION="${SECTION:-6}"
 LEB=126976; PEB=131072; MINIO=2048; SUBPAGE=2048; MAXLEB=239
 
 die() { echo "pakfs: $*" >&2; exit 1; }
-# pakler and ubi_reader, pinned in requirements.txt: build.sh's container has
-# them in PAKFS_PY; on the host, uv keeps a venv in work/ (made on first use,
-# a no-op when it already matches).
-if [ -n "${PAKFS_PY:-}" ]; then
-  PY="$PAKFS_PY"
-else
-  command -v uv >/dev/null || die "uv missing: https://docs.astral.sh/uv/"
-  venv="$HERE/work/pyenv"
-  { uv venv --quiet --allow-existing "$venv" &&
-    uv pip install --quiet --python "$venv/bin/python" -r "$HERE/requirements.txt"; } ||
-    die "uv could not set up pakler and ubi_reader in $venv"
-  PY="$venv/bin"
+# pakler and ubi_reader (requirements.txt), fakeroot and mtd-utils are in both
+# containers, which name the first two's place in PAKFS_PY. On the host, run in
+# the emulator's; the paths are the arguments after the command.
+if [ -z "${PAKFS_PY:-}" ]; then
+  args=() opts=()
+  for a in "${@:2}"; do
+    a="$(realpath -m "$a")"; args+=("$a"); opts+=(-p "$a")
+  done
+  exec "$HERE/container.sh" "${opts[@]}" -e SECTION="$SECTION" \
+    "$HERE/pakfs.sh" "${@:1:1}" "${args[@]}"
 fi
+PY="$PAKFS_PY"
 name() { case "$1" in 6) echo rootfs ;; 7) echo app ;; *) die "no section $1 (6 or 7)" ;; esac; }
 for n in $SECTION; do name "$n" > /dev/null; done
 section_file() { printf '%s/sections/%02d_%s.bin' "$1" "$2" "$(name "$2")"; }
@@ -55,14 +54,19 @@ case "$cmd" in
     pak="$1"; out="$2"; mkdir -p "$out"
     "$PY/python" -I -m pakler -e "$pak" -d "$out/sections"
     for n in $SECTION; do
-      fakeroot "$PY/ubireader_extract_files" -k -o "$out/$(name "$n")_tree" "$(section_file "$out" "$n")"
+      tree="$out/$(name "$n")_tree"
+      fakeroot "$PY/ubireader_extract_files" -k -o "$tree" "$(section_file "$out" "$n")"
+      # Unpacked as root (rootless podman), the files keep the image's owners,
+      # which outside the container are other users' and can't be deleted:
+      # PAKFS_OWN=1 (container.sh) makes them the caller's.
+      if [ -n "${PAKFS_OWN:-}" ] && [ "$(id -u)" = 0 ]; then chown -R 0:0 "$tree"; fi
     done
     echo "unpacked: $out/sections/ and the trees in $out/ (edit them, then repack)" ;;
 
   repack)
     [ $# -ge 2 ] || die "usage: pakfs.sh repack <pak> <outdir> [<out.pak>]"
-    command -v mkfs.ubifs >/dev/null || die "mkfs.ubifs missing: sudo dnf install mtd-utils"
-    command -v ubinize   >/dev/null || die "ubinize missing: sudo dnf install mtd-utils"
+    command -v mkfs.ubifs >/dev/null || die "mkfs.ubifs missing"
+    command -v ubinize   >/dev/null || die "ubinize missing"
     pak="$1"; out="$2"; outpak="${3:-}"
     for n in $SECTION; do
       nm=$(name "$n")

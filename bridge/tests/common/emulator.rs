@@ -2,8 +2,9 @@
 //! `emulated_scene.rs`): building the direct image, preparing the flash,
 //! booting `firmware/qemu/boot.sh`, and reaching the guest over SSH.
 
-use super::{adopt, on_path, repo_dir, tail, Conn, FakeProtect};
+use super::{adopt, has_container_engine, on_path, repo_dir, tail, Conn, FakeProtect};
 use serde_json::{json, Value};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -65,41 +66,27 @@ pub fn find_stock_pak() -> Option<PathBuf> {
     paks.into_iter().next()
 }
 
-/// Why the emulated tests can't run here, or None if they can. `files` are
-/// repo files the caller needs besides the image and boot scripts.
-pub fn unavailable(files: &[&str]) -> Option<String> {
-    let repo = repo_dir();
-    let qemu = repo.join("firmware/work/qemu-bench/qemu-src/build/qemu-system-arm");
-    if !qemu.is_file() {
-        return Some(
-            "qemu-bench not built (firmware/qemu/boot.sh builds it, or firmware/qemu/setup.sh)"
-                .into(),
-        );
+/// Fail the test when the emulated tests can't run here. They only run when
+/// asked for (`--ignored`), so skipping would pass for a run that never was.
+pub fn require_emulator() {
+    assert!(
+        find_stock_pak().is_some(),
+        "no stock firmware .pak in firmware/fw (or REOLINK_PAK)"
+    );
+    assert!(has_container_engine(), "neither podman nor docker on PATH");
+    for tool in ["ssh", "ssh-keygen"] {
+        assert!(on_path(tool), "{tool} not found on PATH");
     }
-    if find_stock_pak().is_none() {
-        return Some("no stock firmware .pak in firmware/fw (set REOLINK_PAK)".into());
+}
+
+/// A command that runs in the emulator's container, with the directories of
+/// `paths` mounted.
+fn in_container(paths: &[&Path]) -> Command {
+    let mut cmd = Command::new(repo_dir().join("firmware/container.sh"));
+    for p in paths {
+        cmd.arg("-p").arg(p);
     }
-    if !on_path("podman") && !on_path("docker") {
-        return Some("neither podman nor docker on PATH (build.sh needs one)".into());
-    }
-    if !on_path("ssh") || !on_path("ssh-keygen") {
-        return Some("ssh/ssh-keygen not found on PATH".into());
-    }
-    if !on_path("uv") {
-        return Some("uv not found on PATH (boot.sh's pakfs.sh needs it)".into());
-    }
-    let base = [
-        "firmware/image/build.sh",
-        "firmware/qemu/boot.sh",
-        "firmware/qemu/flash.py",
-        "firmware/pakfs.sh",
-    ];
-    for f in base.iter().chain(files) {
-        if !repo.join(f).is_file() {
-            return Some(format!("{f} not found"));
-        }
-    }
-    None
+    cmd
 }
 
 /// The test SSH key pair (made on first use), as (private, public).
@@ -152,8 +139,10 @@ pub fn build_image(dir: &Path, pubkey: &Path, cfg: &Path, pak: &Path) {
 /// as `img@@1M`).
 pub fn make_sd_card(img: &Path) {
     run_checked(
-        "firmware/qemu/sdcard.sh",
-        Command::new(repo_dir().join("firmware/qemu/sdcard.sh")).arg(img),
+        "firmware/qemu/boot.sh --make-sd",
+        Command::new(repo_dir().join("firmware/qemu/boot.sh"))
+            .arg("--make-sd")
+            .arg(img),
     );
 }
 
@@ -166,32 +155,116 @@ pub fn sd_put(img: &Path, src: &Path, dest: &str) {
     for part in parent.components().skip(1) {
         dir.push(part);
         // Fails when the directory is there already.
-        let _ = Command::new("mmd")
+        let _ = in_container(&[img])
+            .arg("mmd")
             .args(["-i", &fs])
             .arg(format!("::{}", dir.display()))
             .output();
     }
     run_checked(
         "mcopy",
-        Command::new("mcopy")
+        in_container(&[img, src])
+            .arg("mcopy")
             .args(["-o", "-i", &fs])
             .arg(src)
             .arg(format!("::{dest}")),
     );
 }
 
-/// A short temporary directory for one emulator run, removed on success.
+/// The pid boot.sh wrote to `pidfile`.
+fn read_pid(pidfile: &Path) -> Option<i32> {
+    std::fs::read_to_string(pidfile).ok()?.trim().parse().ok()
+}
+
+/// `f` with an exclusive lock, if no one else has it. It lasts as long as the
+/// returned file, or the process.
+fn try_lock(f: File) -> Option<File> {
+    f.try_lock().is_ok().then_some(f)
+}
+
+/// Wait for one of this machine's emulator slots, shared by every test process.
+/// An emulator takes up to three CPUs, and one short of CPU misses the tests'
+/// timeouts. `REOLINK_EMU_JOBS` sets how many there are.
+fn emulator_slot() -> File {
+    let jobs = match std::env::var("REOLINK_EMU_JOBS") {
+        Ok(v) => v.parse().expect("REOLINK_EMU_JOBS is a number"),
+        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get() / 5),
+    };
+    let uid = unsafe { libc::getuid() };
+    let slot = |n: usize| {
+        let path = std::env::temp_dir().join(format!("ringer-emu-slot-{uid}-{n}"));
+        File::create(&path).unwrap_or_else(|e| panic!("creating {}: {e}", path.display()))
+    };
+    let mut told = false;
+    loop {
+        if let Some(f) = (0..jobs.max(1)).find_map(|n| try_lock(slot(n))) {
+            return f;
+        }
+        if !told {
+            eprintln!("waiting for another emulator test to end");
+            told = true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Kept runs of tests that failed, besides the ones running.
+const KEEP_RUNS: usize = 3;
+
+/// Remove all but the newest [`KEEP_RUNS`] directories of tests that are over
+/// (~600 MB each), and stop any emulator one left running.
+fn clean_old_runs() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let mut old: Vec<(SystemTime, PathBuf, File)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("rp-emu-"))
+        .filter_map(|e| {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = e.metadata().ok()?;
+            if !meta.is_dir() || meta.uid() != unsafe { libc::getuid() } {
+                return None;
+            }
+            // A running test has its directory locked.
+            let lock = try_lock(File::open(e.path()).ok()?)?;
+            Some((meta.modified().ok()?, e.path(), lock))
+        })
+        .collect();
+    old.sort_by_key(|(modified, ..)| std::cmp::Reverse(*modified));
+    for (i, (_, dir, _lock)) in old.iter().enumerate() {
+        if let Some(pid) = read_pid(&dir.join("qemu.pid")) {
+            let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if String::from_utf8_lossy(&args).contains(&*dir.to_string_lossy()) {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+        if i >= KEEP_RUNS {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Wait for an emulator slot and make a temporary directory for one test, both
+/// held until the guard drops; the directory is then removed if the test passed.
 /// Short path: qemu's serial/monitor Unix sockets must be under 108 bytes.
-pub fn test_dir() -> (PathBuf, RemoveOnSuccess) {
+pub fn test_dir() -> (PathBuf, RunGuard) {
+    let slot = emulator_slot();
+    clean_old_runs();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("rp-emu-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // Each run leaves ~550 MB (flash images, paks): keep it only on failure,
-    // for the logs, unless REOLINK_EMU_KEEP is set.
-    let cleanup = RemoveOnSuccess(dir.clone());
-    (dir, cleanup)
+    // Another test's `clean_old_runs` can have it for a moment.
+    let lock = File::open(&dir).unwrap();
+    lock.lock().unwrap();
+    let guard = RunGuard {
+        dir: dir.clone(),
+        lock,
+        slot,
+    };
+    (dir, guard)
 }
 
 /// Build the direct image (build.sh builds the ARMv7 bridge too) with `cfg`
@@ -318,20 +391,12 @@ impl Emu {
         let run = dir.join("run");
         let pidfile = dir.join("qemu.pid");
         std::fs::create_dir_all(dir).unwrap();
+        // This also makes the emulator's container the first time, which
+        // outlasts any test's boot timeout.
         let pak = emulator_pak(dir, pak);
         let file = std::fs::File::create(dir.join("boot.log")).unwrap();
         let err = file.try_clone().unwrap();
         let mut cmd = Command::new(repo.join("firmware/qemu/boot.sh"));
-        // A qemu-bench build outlasts any test's boot timeout: have setup.sh
-        // bring it up to date first (once a process; it returns at once when
-        // current, and takes a lock).
-        static SETUP: std::sync::Once = std::sync::Once::new();
-        SETUP.call_once(|| {
-            run_checked(
-                "firmware/qemu/setup.sh",
-                &mut Command::new(repo.join("firmware/qemu/setup.sh")),
-            )
-        });
         cmd.env("QEMU_FLASH", &flash)
             .env("QEMU_RUN_DIR", &run)
             .env("QEMU_PIDFILE", &pidfile)
@@ -419,10 +484,7 @@ impl Emu {
     }
 
     pub fn stop(mut self) {
-        let pid = std::fs::read_to_string(&self.pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
-        if let Some(pid) = pid {
+        if let Some(pid) = read_pid(&self.pidfile) {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }
@@ -441,23 +503,26 @@ impl Emu {
     }
 }
 
-/// Removes the run directory when the test passes (not while panicking).
-pub struct RemoveOnSuccess(pub PathBuf);
+/// A test's directory and emulator slot (see [`test_dir`]). A failed test keeps
+/// its directory for the logs, as does `REOLINK_EMU_KEEP`.
+pub struct RunGuard {
+    dir: PathBuf,
+    /// Marks the directory as in use (`clean_old_runs`).
+    lock: File,
+    slot: File,
+}
 
-impl Drop for RemoveOnSuccess {
+impl Drop for RunGuard {
     fn drop(&mut self) {
         if !std::thread::panicking() && std::env::var_os("REOLINK_EMU_KEEP").is_none() {
-            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 }
 
 impl Drop for Emu {
     fn drop(&mut self) {
-        let pid = std::fs::read_to_string(&self.pidfile)
-            .ok()
-            .and_then(|s| s.trim().parse::<i32>().ok());
-        if let Some(pid) = pid {
+        if let Some(pid) = read_pid(&self.pidfile) {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
             }

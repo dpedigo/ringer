@@ -10,67 +10,27 @@ use common::{
 };
 use ringer::Args;
 use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
-fn generate_clip_at(path: &Path) -> Option<Vec<Vec<u8>>> {
-    let path = path.to_str().unwrap();
-    let out = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=320x240:rate=10",
-            "-t",
-            "1",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "baseline",
-            "-pix_fmt",
-            "yuv420p",
-            "-g",
-            "10",
-            "-keyint_min",
-            "10",
-            "-bf",
-            "0",
-            "-f",
-            "h264",
-            path,
-        ])
-        .output();
-    let Ok(out) = out else {
-        eprintln!("skipped: ffmpeg not available");
-        return None;
-    };
-    if !out.status.success() {
-        eprintln!(
-            "skipped: ffmpeg could not encode h264: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return None;
-    }
-    let bytes = std::fs::read(path).expect("read clip");
+/// The NALs of a one-second test clip, made with
+/// `ffmpeg -f lavfi -i testsrc=size=320x240:rate=10 -t 1 -c:v libx264
+/// -profile:v baseline -pix_fmt yuv420p -g 10 -keyint_min 10 -bf 0 -bitexact`.
+fn clip() -> Vec<Vec<u8>> {
+    let bytes = include_bytes!("fixtures/testsrc.h264");
     // The stock writer never emits AUD NALs.
-    let nals: Vec<_> = ringer::media::hevc::annex_b_nals(&bytes)
+    let nals: Vec<_> = ringer::media::hevc::annex_b_nals(bytes)
         .into_iter()
         .filter(|n| n[0] & 0x1f != 9)
         .map(<[u8]>::to_vec)
         .collect();
-    if !nals.iter().any(|n| n[0] & 0x1f == 7) || !nals.iter().any(|n| n[0] & 0x1f == 5) {
-        eprintln!("skipped: ffmpeg clip has no SPS/IDR");
-        return None;
+    for kind in [7, 5] {
+        assert!(nals.iter().any(|n| n[0] & 0x1f == kind), "no SPS or IDR");
     }
-    Some(nals)
+    nals
 }
 
 /// A 16 kHz mono AAC-LC ADTS frame (256 bytes) with `marker` at the start of
@@ -93,10 +53,7 @@ async fn direct_streams_reach_fake_protect_media_server() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streambuf-e2e");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let clip_path = dir.join("clip.h264");
-    let Some(nals) = generate_clip_at(&clip_path) else {
-        return;
-    };
+    let nals = clip();
 
     let (audio_frame, audio_marker) = adts_frame(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
     let mut writer = streambuf::Writer::create(0, 0, 64 * 1024, 8).expect("create main writer");

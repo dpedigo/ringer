@@ -9,16 +9,14 @@
 //! buffer (no RTSP), applies Protect's settings over the bus and reads them
 //! back from the bus store (`store::get`).
 //!
-//! Each test skips (passes with `skipped: ...`) unless qemu-bench (built by
-//! `firmware/qemu/boot.sh` or `setup.sh`), the stock firmware `.pak`, podman
-//! or docker and the emulator tools are present. Each takes
-//! about four minutes: it boots the emulator twice (a fresh flash needs one
-//! boot to create `sp`/`para`, then the image boots with `device`).
+//! Each test fails without what `require_emulator` checks, and takes about
+//! four minutes: it boots the emulator twice (a fresh flash needs one boot to
+//! create `sp`/`para`, then the image boots with `device`).
 
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, test_dir, unavailable,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, test_dir,
     wait_bridge_ready, wait_log, Boot, Emu, Ports,
 };
 use common::{fixture, flv_bodies, FakeProtect};
@@ -910,10 +908,7 @@ fn check_speaker_tone(wav_path: &Path, aac_wav_samples: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn bridge_in_the_emulated_camera() {
-    if let Some(why) = unavailable(&[]) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
     let ports = pick_ports();
@@ -1240,10 +1235,7 @@ async fn start_video(c: &mut common::Conn, media_port: u16, name: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn device_restart_in_the_emulated_camera() {
-    if let Some(why) = unavailable(&[]) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
     let (emu, ports) = boot_direct(&dir, Some("ringer=info")).await;
@@ -1374,10 +1366,7 @@ async fn device_restart_in_the_emulated_camera() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn protect_reconnect_in_the_emulated_camera() {
-    if let Some(why) = unavailable(&[]) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
     let (emu, ports) = boot_direct(&dir, Some("ringer=info")).await;
@@ -1484,10 +1473,7 @@ async fn soak_in_the_emulated_camera() {
             return;
         }
     };
-    if let Some(why) = unavailable(&[]) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
     let (emu, ports) = boot_direct(&dir, None).await;

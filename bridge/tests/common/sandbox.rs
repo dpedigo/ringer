@@ -4,10 +4,10 @@
 //!
 //! Outside the sandbox, [`run`] finds the extracted firmware, re-runs the test
 //! binary inside `sandbox.sh` for the named test, and skips (passing) when the
-//! firmware or the sandbox tools are missing. Inside, it starts the stock
+//! firmware or a container engine is missing. Inside, it starts the stock
 //! processes, waits for them to answer, and kills them when the body ends.
 
-use super::{fixture, on_path, repo_dir};
+use super::{fixture, has_container_engine, on_path, repo_dir};
 use ringer::reolink::bus;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -105,7 +105,7 @@ pub async fn next_event(
 }
 
 /// Run `body` against the stock firmware in the sandbox. Outside, skips
-/// (passes) if the extracted firmware or `bwrap`/`qemu-arm` are missing;
+/// (passes) without the stock firmware or a container engine;
 /// otherwise re-runs this test binary inside `sandbox.sh` for `test_name`.
 pub async fn run<F, Fut>(test_name: &str, opts: Opts, body: F)
 where
@@ -141,43 +141,19 @@ fn first_dir(base: &Path, leaf: &str) -> Option<PathBuf> {
 fn unavailable(opts: Opts) -> Option<String> {
     // sandbox.sh unpacks the stock .pak when the firmware isn't extracted.
     let work = work_dir();
-    if first_dir(&work.join("rootfs_tree"), "rootfs").is_none()
-        || first_dir(&work.join("app_tree"), "app").is_none()
-    {
-        if super::emulator::find_stock_pak().is_none() {
-            return Some(format!(
-                "no extracted firmware under {} and no stock .pak in firmware/fw (or REOLINK_PAK)",
-                work.display()
-            ));
-        }
-        for tool in ["uv", "fakeroot"] {
-            if !on_path(tool) {
-                return Some(format!("{tool} not found on PATH (unpacking the firmware)"));
-            }
-        }
+    let unpacked = first_dir(&work.join("rootfs_tree"), "rootfs").is_some()
+        && first_dir(&work.join("app_tree"), "app").is_some();
+    if !unpacked && super::emulator::find_stock_pak().is_none() {
+        return Some(format!(
+            "no extracted firmware under {} and no stock .pak in firmware/fw (or REOLINK_PAK)",
+            work.display()
+        ));
     }
-    for tool in ["bwrap", "qemu-arm"] {
-        if !on_path(tool) {
-            return Some(format!("{tool} not found on PATH"));
-        }
+    if !has_container_engine() {
+        return Some("neither podman nor docker on PATH".into());
     }
     if opts.cgiserver && !on_path("python3") {
         return Some("python3 not found on PATH".into());
-    }
-    if opts.upgrade {
-        for tool in ["clang", "ld.lld", "truncate"] {
-            if !on_path(tool) {
-                return Some(format!(
-                    "{tool} not found on PATH (needed for the fake MTD shim)"
-                ));
-            }
-        }
-    }
-    let sandbox = repo_dir().join("firmware/sandbox");
-    for f in ["sandbox.sh", "arm.sh", "fcgi.py", "mtdshim.c"] {
-        if !sandbox.join(f).is_file() {
-            return Some(format!("firmware/sandbox/{f} not found"));
-        }
     }
     None
 }

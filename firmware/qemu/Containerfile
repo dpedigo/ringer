@@ -1,0 +1,59 @@
+# The emulator's environment for boot.sh: qemu-bench (QEMU 10.2 with Novatek
+# SoC models) and the tools boot.sh runs, so the host needs only podman or
+# docker. Also the tools of the other firmware scripts and the tests.
+# container.sh builds this image, tagged with a hash of its inputs, and runs
+# commands in it.
+#
+# qemu-bench has no licence: build this image, never publish it.
+#
+# Apart from image/Containerfile, whose Ubuntu 20.04 (cross's toolchain
+# image) has a glib too old for QEMU.
+FROM docker.io/library/debian:trixie-slim AS qemu
+LABEL ringer=qemu
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bison build-essential ca-certificates clang flex git libfdt-dev \
+        libglib2.0-dev libpixman-1-dev libslirp-dev libx264-dev lld \
+        ninja-build pkg-config python3 python3-venv qemu-user zlib1g-dev
+ARG QEMU_BENCH_COMMIT=1b906dd7c615ca9d479cd586665b4346e9cf8515
+RUN git clone -q https://github.com/OpenIPC/qemu-bench.git /src && \
+    git -C /src -c advice.detachedHead=false checkout -q "$QEMU_BENCH_COMMIT"
+# Its setup.sh clones QEMU, adds the models and builds them for three
+# targets with whatever libraries it finds: build only the camera's, with
+# only what boot.sh uses. slirp is the user-mode network, x264 makes the
+# H.26x encoder model code real H.264 (H.265 is filler slices).
+WORKDIR /src
+RUN conf='--target-list=arm-softmmu,aarch64-softmmu,mipsel-softmmu --disable-docs' && \
+    test "$(grep -c -- "configure $conf\$" qemu/setup.sh)" = 1 && \
+    sed -i "s/configure $conf\$/configure --target-list=arm-softmmu --prefix=\/opt\/qemu --without-default-features --enable-system --enable-tcg --enable-fdt=system --enable-slirp -Dx264=enabled/" qemu/setup.sh && \
+    bash qemu/setup.sh && \
+    install -D -s qemu-src/build/qemu-system-arm /opt/qemu/bin/qemu-system-arm && \
+    /opt/qemu/bin/qemu-system-arm -machine help | grep -q '^nt98566 '
+# For sandbox.sh, whose sandbox has the host's libraries: qemu-arm has to be
+# static (Debian's is).
+COPY sandbox/mtdshim.c /src/
+RUN mkdir /opt/sandbox && cp /usr/bin/qemu-arm /opt/sandbox/ && \
+    ! readelf -l /opt/sandbox/qemu-arm | grep -q INTERP && \
+    clang --target=armv7-linux-gnueabihf -fPIC -O2 -c mtdshim.c -o mtdshim.o && \
+    ld.lld -shared -o /opt/sandbox/mtdshim.so mtdshim.o
+
+FROM docker.io/library/debian:trixie-slim
+LABEL ringer=qemu
+# dropbear-bin: dropbearkey. ffmpeg: --scene. fdisk (sfdisk), dosfstools: --sd.
+# mtools: files on and off a card. bubblewrap: sandbox.sh.
+RUN apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        bubblewrap dosfstools dropbear-bin fakeroot fdisk ffmpeg libfdt1 libglib2.0-0t64 \
+        libpixman-1-0 libslirp0 libx264-164 mtd-utils mtools openssh-client \
+        python3 python3-venv && \
+    rm -rf /var/lib/apt/lists/*
+# pakler and ubi_reader (pakfs.sh).
+COPY requirements.txt /opt/requirements.txt
+RUN python3 -m venv /opt/pyenv && \
+    /opt/pyenv/bin/pip install -q --no-cache-dir --only-binary :all: -r /opt/requirements.txt
+COPY --from=qemu /opt/qemu /opt/qemu
+COPY --from=qemu /opt/sandbox /opt/sandbox
+# Fails here, not at the first boot, when a library is missing.
+RUN /opt/qemu/bin/qemu-system-arm -M nt98566 -device nvt-media,help | grep -q 'x264=.*on'
+
+ENV PAKFS_PY=/opt/pyenv/bin

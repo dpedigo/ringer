@@ -19,9 +19,9 @@ ringer*.toml
 
 # Firmware tooling and large/binary artifacts: rebuilt by the scripts, the
 # stock firmware from Reolink (README.md, "What you need").
+*.pak
 /firmware/fw/
 /firmware/work/
-/firmware/**/*.pak
 /firmware/**/*.paks
 /firmware/**/*.bin
 /firmware/**/*.ubifs

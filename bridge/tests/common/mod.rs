@@ -83,6 +83,11 @@ pub fn on_path(tool: &str) -> bool {
     which(tool).is_some()
 }
 
+/// Whether there is an engine for the firmware scripts' containers.
+pub fn has_container_engine() -> bool {
+    on_path("podman") || on_path("docker")
+}
+
 /// The last `n` lines of `s`, in order, for a failure message.
 pub fn tail(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();

@@ -8,34 +8,19 @@
 //! reaches Protect; the package scene checks that package is neither
 //! advertised nor reported by this firmware.
 //!
-//! Skips (passes with `skipped: ...`) unless qemu-bench (built by
-//! `firmware/qemu/boot.sh` or `setup.sh`), the stock firmware `.pak`, podman
-//! or docker and the emulator tools are present. Ignored by default
+//! Fails without what `require_emulator` checks. Ignored by default
 //! because each test boots the emulator (~2 minutes).
 
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, test_dir, unavailable,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, test_dir,
     wait_bridge_ready, wait_log, Boot, Emu,
 };
 use common::{repo_dir, FakeProtect};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-
-const SCENE_FILES: &[&str] = &[
-    "firmware/qemu/scenes/person/0.jpg",
-    "firmware/qemu/scenes/person/1.jpg",
-    "firmware/qemu/scenes/vehicle/0.jpg",
-    "firmware/qemu/scenes/vehicle/1.jpg",
-    "firmware/qemu/scenes/dog/0.jpg",
-    "firmware/qemu/scenes/dog/1.jpg",
-    "firmware/qemu/scenes/people/0.jpg",
-    "firmware/qemu/scenes/people/1.jpg",
-    "firmware/qemu/scenes/package/0.jpg",
-    "firmware/qemu/scenes/package/1.jpg",
-];
 
 const BASE_CFG: &str = r#"name = "Emulated Scene Doorbell"
 "#;
@@ -232,10 +217,7 @@ fn scene_dir(repo: &Path, name: &str) -> PathBuf {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_person_reaches_protect() {
-    if let Some(why) = unavailable(SCENE_FILES) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let repo = repo_dir();
     let (dir, _cleanup) = test_dir();
@@ -264,10 +246,7 @@ async fn emulated_scene_person_reaches_protect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_vehicle_reaches_protect_and_leaves() {
-    if let Some(why) = unavailable(SCENE_FILES) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let repo = repo_dir();
     let (dir, _cleanup) = test_dir();
@@ -324,10 +303,7 @@ async fn emulated_scene_vehicle_reaches_protect_and_leaves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
-    if let Some(why) = unavailable(SCENE_FILES) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let repo = repo_dir();
     let (dir, _cleanup) = test_dir();
@@ -425,10 +401,7 @@ async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_people_reaches_protect_with_multiple_records() {
-    if let Some(why) = unavailable(SCENE_FILES) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let repo = repo_dir();
     let (dir, _cleanup) = test_dir();
@@ -489,10 +462,7 @@ async fn emulated_scene_people_reaches_protect_with_multiple_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_package_not_advertised_or_detected() {
-    if let Some(why) = unavailable(SCENE_FILES) {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let _ = ringer::protect::tls::ring_provider().install_default();
     let repo = repo_dir();
     let (dir, _cleanup) = test_dir();

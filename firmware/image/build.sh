@@ -35,8 +35,8 @@
 # On the bench camera, once adopted, only SSH (TCP 22) and the talkback port
 # (UDP 7004) listen, and the rootfs uses 170 of its 239 erase blocks.
 #
-# Every image runs an SSH server (dropbear, port 22; built here with
-# dropbear.sh the first time) that lets in root with one public key, and only with a key:
+# Every image runs an SSH server (dropbear, port 22; built in the Containerfile)
+# that lets in root with one public key, and only with a key:
 # --ssh <key.pub>, else a key pair generated in work/qemu/ssh/id_ed25519 (no
 # passphrase) if missing, the same one the emulator uses.
 #
@@ -71,46 +71,21 @@ pak="$(realpath "$1")"
 out="$(realpath -m "${2:-$(basename "$pak" | cut -d. -f1).ringer.pak}")"
 [ -f "$pak" ] || die "no stock update at $pak"
 
-# Everything below runs in the build container (Containerfile), so the host
-# needs only podman or docker. Outside it: build the image if this
-# Containerfile/requirements.txt hasn't been built yet, then run this script
-# in it, with the repository and the directories of the files given mounted
-# at the same paths, so every path means the same inside.
+# Everything below runs in the build container (Containerfile).
 if [ -z "${RINGER_BUILD_CONTAINER:-}" ]; then
-    engine=$(command -v podman || command -v docker) || die "needs podman or docker"
-    tag="ringer-build:$(cat "$here/Containerfile" "$repo/firmware/requirements.txt" |
-        { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-12)"
-    if ! "$engine" image inspect "$tag" > /dev/null 2>&1; then
-        log="$repo/firmware/work/build-container.log"
-        mkdir -p "$(dirname "$log")"
-        echo "build.sh: making the build container $tag (once; a few minutes)"
-        "$engine" build -t "$tag" -f "$here/Containerfile" "$repo/firmware" > "$log" 2>&1 ||
-            { tail -20 "$log" >&2; die "making the build container failed (log: $log)"; }
-    fi
-    mounts=(-v "$repo:$repo") seen=" $repo "
+    opts=(-e CARGO_HOME="$repo/firmware/work/cargo-home")
+    [ -z "${IMAGE_WORK:-}" ] || opts+=(-e IMAGE_WORK="$IMAGE_WORK")
     for f in "$pak" "$out" "$pubkey" "$config" "$cert" "${IMAGE_WORK:-}"; do
-        [ -n "$f" ] || continue
-        d=$(dirname "$f")
-        mkdir -p "$d"
-        case "$d/" in "$repo"/*) continue ;; esac
-        case "$seen" in *" $d "*) continue ;; esac
-        mounts+=(-v "$d:$d") seen+="$d "
+        [ -z "$f" ] || opts+=(-p "$f")
     done
-    # Rootless podman maps the container's root to you; docker needs telling.
-    as=()
-    [ "$(basename "$engine")" = docker ] && as=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
     args=()
     [ -n "$pubkey" ] && args+=(--ssh "$pubkey")
     [ -n "$config" ] && args+=(--config "$config")
     [ -n "$cert" ] && args+=(--cert "$cert")
-    exec "$engine" run --rm --security-opt label=disable "${mounts[@]}" "${as[@]}" \
-        -e CARGO_HOME="$repo/firmware/work/cargo-home" \
-        ${IMAGE_WORK:+-e "IMAGE_WORK=$IMAGE_WORK"} -w "$repo" "$tag" \
-        "$here/build.sh" "${args[@]}" "$pak" "$out"
+    exec "$here/../container.sh" --build "${opts[@]}" "$here/build.sh" "${args[@]}" "$pak" "$out"
 fi
 
-# The bridge and dropbear are built here when needed: cargo makes the
-# bridge's build a no-op when nothing changed.
+# A no-op when nothing changed.
 (cd "$repo/bridge" && cargo build --locked --quiet --release --target armv7-unknown-linux-musleabihf) ||
     die "building the bridge failed"
 bin="$repo/bridge/target/armv7-unknown-linux-musleabihf/release/ringer"
@@ -119,7 +94,6 @@ bin="$repo/bridge/target/armv7-unknown-linux-musleabihf/release/ringer"
     [ "$(od -An -tu2 -j18 -N2 "$bin" | tr -d ' ')" = 40 ] ||
     die "$bin is not a 32-bit ARM ELF"
 
-dropbear="$here/../work/dropbearmulti"
 if [ -z "$pubkey" ]; then
     keydir="$repo/firmware/work/qemu/ssh"
     if [ ! -f "$keydir/id_ed25519.pub" ]; then
@@ -130,11 +104,6 @@ if [ -z "$pubkey" ]; then
     fi
     pubkey="$(realpath "$keydir/id_ed25519.pub")"
     echo "build.sh: SSH key $pubkey (generated key)"
-fi
-# Its host key path is compiled in; one built for other paths can't load or
-# make a key on the camera and closes every connection.
-if [ ! -f "$dropbear" ] || ! grep -aqF /mnt/para/ringer/ssh_host_ed25519_key "$dropbear"; then
-    "$here/dropbear.sh" || die "building dropbear failed"
 fi
 grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp[0-9]+|sk-ssh-ed25519@openssh.com) ' "$pubkey" ||
     die "$pubkey is not an SSH public key"
@@ -160,7 +129,7 @@ grep -qE "(^|[[:space:]])board_type=\"$board\"" "$app/dvr.xml" ||
 install -m 755 "$bin" "$root/usr/bin/ringer"
 install -m 755 "$here/ringer-device" "$root/usr/bin/ringer-device"
 lib="$root/usr/libexec/ringer"
-install -D -m 755 "$dropbear" "$lib/dropbearmulti"
+install -D -m 755 /opt/dropbearmulti "$lib/dropbearmulti"
 # The multi-call binary picks the program by its name.
 for name in dropbear dropbearkey; do ln -sf dropbearmulti "$lib/$name"; done
 # scp runs through the login shell's PATH; the camera has none of its own.

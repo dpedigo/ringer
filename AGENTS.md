@@ -55,6 +55,7 @@ Each script's header or `--help` has its full usage.
 | `firmware/image/build.sh` | Builds the camera image, bridge included. |
 | `firmware/install.py` | Installs an image on a stock or a Ringer camera. |
 | `firmware/qemu/` | Boots an image on an emulated camera. |
+| `firmware/container.sh` | Runs a command in a container, making it first; the other scripts run themselves with it. |
 | `firmware/sandbox/` | Runs the stock `router`, `rpctool` and `cgiserver.cgi` under qemu-user. |
 | `firmware/re/` | Reverse engineering tools; `probe/` collects facts from a running camera. |
 | `firmware/fw/`, `firmware/work/` | Stock `.pak` files and generated files; gitignored. |
@@ -89,11 +90,11 @@ under qemu-user.
 
 **Tests whose tools are missing print `skipped: ...` and pass:** run with
 `-- --nocapture` and read the output, a green run can mean nothing ran. The
-sandbox tests need `bwrap`, `qemu-arm`, `uv`, `fakeroot` and a stock `.pak` in
-`firmware/fw/` (or `REOLINK_PAK`).
+sandbox tests need podman or docker and a stock `.pak` in `firmware/fw/` (or
+`REOLINK_PAK`); the test pattern's need ffmpeg.
 
-The end-to-end tests build an image and boot it in the emulated camera. Run
-the one that covers your change:
+The end-to-end tests build an image and boot it in the emulated camera; they
+fail, not skip, when they can't run. Run the one that covers your change:
 
 ```sh
 cd bridge
@@ -103,8 +104,13 @@ cargo test --test emulated_sd -- --ignored --nocapture      # SD recovery, updat
 REOLINK_EMU_SOAK_SECS=1200 cargo test --test emulated soak_in_the_emulated_camera -- --ignored --nocapture
 ```
 
+An emulator short of CPU misses the tests' timeouts, so only one test per five
+CPU threads runs at a time, across all suites; the rest wait
+(`REOLINK_EMU_JOBS` changes the number).
+
 A failed one keeps its flash and logs in `$TMPDIR/rp-emu-*` (~550 MB);
-`REOLINK_EMU_KEEP=1` always does.
+`REOLINK_EMU_KEEP=1` always does. The next test removes all but the newest
+three.
 
 ## Run the test pattern against a real Protect
 
@@ -130,8 +136,13 @@ curl http://127.0.0.1:8090/event/person        # or motion, vehicle, animal, pac
 ## The emulated camera
 
 `firmware/qemu/boot.sh` boots a `.pak` on qemu-bench's `nt98566` machine, with
-the image's own U-Boot, kernel, `device`, `router` and bridge. The first boot
-builds qemu-bench (several minutes).
+the image's own U-Boot, kernel, `device`, `router` and bridge. It runs in a
+container (podman or docker), which the first boot builds (several minutes).
+`QEMU_BENCH=<dir>` runs a qemu-bench built on the host instead.
+
+That container also has every tool the firmware scripts and tests use. A new
+one goes in `firmware/qemu/Containerfile`, not on the host;
+`firmware/container.sh` runs a command in it.
 
 ```sh
 cd firmware

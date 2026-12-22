@@ -6,7 +6,7 @@
 //!
 //! Each test skips (passes, with a note) without the stock firmware (a `.pak`
 //! in `firmware/fw`, which `sandbox.sh` unpacks into `firmware/work`) or
-//! `bwrap`/`qemu-arm`.
+//! podman or docker.
 
 mod common;
 

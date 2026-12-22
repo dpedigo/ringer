@@ -4,17 +4,16 @@
 //! second image and check that the camera reboots into it, which takes the
 //! emulator's watchdog reset and U-Boot writing the staged update.
 //!
-//! Skips (passes with `skipped: ...`) unless the emulated tests can run and
-//! sfdisk, dosfstools and mtools are present. Ignored by default: each builds
+//! Fails without what `require_emulator` checks. Ignored by default: each builds
 //! two images and boots the emulator three times (~10 minutes).
 
 mod common;
 
 use common::emulator::{
-    build_image, key_paths, make_sd_card, pick_ports, prepare_flash, run_checked, sd_put, test_dir,
-    unavailable, Boot, Emu,
+    build_image, key_paths, make_sd_card, pick_ports, prepare_flash, require_emulator, run_checked,
+    sd_put, test_dir, Boot, Emu,
 };
-use common::{on_path, repo_dir, tail, which};
+use common::{repo_dir, tail, which};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -22,18 +21,6 @@ use std::time::{Duration, Instant};
 /// From staging an update to the camera running it: the watchdog reset
 /// (~4 minutes), U-Boot writing the partitions and the boot after.
 const REINSTALL: Duration = Duration::from_secs(900);
-
-fn sd_unavailable() -> Option<String> {
-    if let Some(why) = unavailable(&["firmware/install.py"]) {
-        return Some(why);
-    }
-    for tool in ["sfdisk", "mkfs.fat", "mcopy", "mmd"] {
-        if !on_path(tool) {
-            return Some(format!("{tool} not found on PATH (the SD card)"));
-        }
-    }
-    None
-}
 
 /// An image whose built-in config names it, so the running one can be told.
 fn image(dir: &Path, name: &str, file: &str) -> PathBuf {
@@ -93,10 +80,7 @@ fn read(emu: &Emu, path: &str) -> String {
 #[test]
 #[ignore = "builds two images and boots the emulated camera three times; ~10 minutes"]
 fn recovery_from_the_sd_card() {
-    if let Some(why) = sd_unavailable() {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
     let (dir, _cleanup) = test_dir();
     let first = image(&dir, "Image A", "a.pak");
     let second = image(&dir, "Image B", "DB_566128M5MP_W.b.pak");
@@ -157,10 +141,8 @@ fn recovery_from_the_sd_card() {
 #[test]
 #[ignore = "builds two images and boots the emulated camera three times; ~10 minutes"]
 fn update_with_install_py() {
-    if let Some(why) = sd_unavailable() {
-        eprintln!("skipped: {why}");
-        return;
-    }
+    require_emulator();
+    assert!(which("uv").is_some(), "uv not found on PATH (install.py)");
     let (dir, _cleanup) = test_dir();
     let first = image(&dir, "Image A", "a.pak");
     // install.py installs a *.ringer.pak as it is, without building.

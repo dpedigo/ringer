@@ -1,6 +1,6 @@
 # The build environment for build.sh: everything it needs, so the host needs
-# only podman or docker. build.sh builds this image (tagged with a hash of
-# this file and requirements.txt) and runs itself inside it.
+# only podman or docker. build.sh runs itself in it with container.sh, which
+# builds this image, tagged with a hash of its inputs.
 #
 # cross's ARMv7 musl image brings the toolchain the bridge and dropbear are
 # compiled with (gcc 9.2, musl), and sets cargo's linker for the target.
@@ -10,6 +10,37 @@ RUN apt-get update && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates curl fakeroot mtd-utils openssh-client && \
     rm -rf /var/lib/apt/lists/*
+
+# The SSH server build.sh installs: dropbear, static, one binary for dropbear,
+# dropbearkey and scp. Changes from its defaults (src/default_options.h):
+# key-only login, no forwarding (a maintenance shell, not a way into the LAN),
+# a PATH that finds the image's and the stock tools, and host keys on para
+# (made on first use with -R; the rootfs is read-only), so they survive
+# updates.
+ARG DROPBEAR=2026.95
+ARG DROPBEAR_SHA256=931b8ed5e8f5493951af656bf0e52164e7cc49a073f8942fabb580472680ad36
+RUN mkdir /tmp/dropbear && cd /tmp/dropbear && \
+    curl -sSfL -o src.tar.bz2 https://matt.ucc.asn.au/dropbear/releases/dropbear-$DROPBEAR.tar.bz2 && \
+    echo "$DROPBEAR_SHA256  src.tar.bz2" | sha256sum -c --quiet && \
+    tar xf src.tar.bz2 --strip-components=1 && \
+    printf '#define %s\n' \
+        'DROPBEAR_SVR_PASSWORD_AUTH 0' \
+        'DROPBEAR_SVR_AGENTFWD 0' \
+        'DROPBEAR_SVR_LOCALTCPFWD 0' \
+        'DROPBEAR_SVR_REMOTETCPFWD 0' \
+        'DROPBEAR_SVR_LOCALSTREAMFWD 0' \
+        'DROPBEAR_SVR_REMOTESTREAMFWD 0' \
+        'DEFAULT_PATH "/usr/libexec/ringer:/mnt/app:/usr/sbin:/usr/bin:/sbin:/bin"' \
+        'ED25519_PRIV_FILENAME "/mnt/para/ringer/ssh_host_ed25519_key"' \
+        'ECDSA_PRIV_FILENAME "/mnt/para/ringer/ssh_host_ecdsa_key"' \
+        'RSA_PRIV_FILENAME "/mnt/para/ringer/ssh_host_rsa_key"' > localoptions.h && \
+    ./configure -q --host=arm-linux-musleabihf --enable-static --disable-zlib \
+        --disable-syslog --disable-lastlog --disable-utmp --disable-utmpx \
+        --disable-wtmp --disable-wtmpx --disable-loginfunc && \
+    make -s -j"$(nproc)" PROGRAMS="dropbear dropbearkey scp" MULTI=1 STATIC=1 && \
+    arm-linux-musleabihf-strip dropbearmulti && \
+    install -m 755 dropbearmulti /opt/dropbearmulti && \
+    cd / && rm -rf /tmp/dropbear
 
 # Rust, pinned: the camera's bridge is built with this release.
 ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:$PATH
