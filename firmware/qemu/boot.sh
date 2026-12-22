@@ -4,8 +4,8 @@
 # boot a firmware update in qemu-bench's emulated NT98566, the doorbell's SoC:
 # the update's own loader, U-Boot, kernel, rootfs and app, from an emulated
 # SPI NAND laid out as on the camera (flash.py). The vendor drivers load, the
-# sensor is an OS05A10 that sends a test pattern (or the image(s) from
-# --scene, converted with scene.py), and device, the router and the bridge run
+# sensor is an OS05A10 that sends a test pattern (or --scene's one or two
+# pictures, a second each), and device, the router and the bridge run
 # (AGENTS.md, "The emulated camera").
 #
 # The flash is work/qemu/flash.bin. Each boot writes the update into it and
@@ -16,7 +16,7 @@
 #
 # Emulator only, in the flash and not the image: a root shell on the serial
 # console and the generated key (work/qemu/ssh/id_ed25519, made if missing, no
-# passphrase) in root's authorized_keys. The AI models run (qemu-bench-ai.patch).
+# passphrase) in root's authorized_keys. The AI models run.
 # An image built with --ssh then takes
 # `ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1`.
 #
@@ -37,8 +37,8 @@
 # `mcopy -i card.img@@1M file ::/ringer/recover/`.
 # QEMU_AUDIO_WAV records the emulated audio codec's speaker output (TX1) to
 # that WAV file.
-# Needs: uv, fakeroot, mtd-utils; for --sd, sfdisk and dosfstools; to build
-# qemu-bench, setup.sh's.
+# Needs: uv, fakeroot, mtd-utils; for --scene, ffmpeg; for --sd, sfdisk and
+# dosfstools; to build qemu-bench, setup.sh's.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 fw="$(cd "$here/.." && pwd)"
@@ -62,16 +62,17 @@ pak="$(realpath "$1")"; shift
 secs=-; [ $# -ge 1 ] && { secs=$1; shift; }
 bench="${QEMU_BENCH:-$fw/work/qemu-bench}"
 qemu="$bench/qemu-src/build/qemu-system-arm"
-# setup.sh builds qemu-bench with qemu-bench-ai.patch the first time and after
-# either changes; QEMU_BENCH names one built elsewhere, used as it is.
+# setup.sh builds qemu-bench the first time and after its pinned commit
+# changes; QEMU_BENCH names one built elsewhere, used as it is.
 if [ -z "${QEMU_BENCH:-}" ]; then
     "$here/setup.sh" || die "building qemu-bench failed"
 else
-    # Without the AI patch, device's AI post-processor overflows into the
-    # stream buffer objects and the encoder crashes (AGENTS.md, "The emulated
-    # camera").
-    git -C "$bench" apply --reverse --check "$here/qemu-bench-ai.patch" 2>/dev/null ||
-        die "$bench lacks qemu-bench-ai.patch"
+    # Before this commit the AI engines refuse some of the models' jobs:
+    # device's AI post-processor then overflows into the stream buffer objects
+    # and the encoder crashes.
+    ai=834c7c9ed008d5811a5876797cea19cd7816449c
+    git -C "$bench" merge-base --is-ancestor $ai HEAD 2>/dev/null ||
+        die "$bench is older than qemu-bench ${ai:0:7}"
 fi
 [ -x "$qemu" ] || die "no emulator at $qemu"
 
@@ -153,10 +154,10 @@ fwd=$fwd,hostfwd=tcp:127.0.0.1:$bc_port-:9000
 if [ -n "$talkback_port" ]; then
     fwd=$fwd,hostfwd=udp:127.0.0.1:$talkback_port-:$talkback_port
 fi
-# --scene: a picture, or a directory of them (a sequence), converted to an
-# NVTS scene that replaces the sensor's test pattern. A bare name is a
-# directory in qemu/scenes/.
-scene_arg=
+# --scene: a picture, or a directory of one or two, letterboxed to 1280x960 as
+# the PPMs that replace the sensor's test pattern; two alternate every second.
+# A bare name is a directory in qemu/scenes/.
+scene_args=()
 if [ -n "$scene" ]; then
     if [ -d "$scene" ]; then
         scene_imgs=("$scene"/*)
@@ -167,14 +168,23 @@ if [ -n "$scene" ]; then
     else
         die "no scene $scene"
     fi
-    python3 -I "$here/scene.py" "$run/scene.raw" "${scene_imgs[@]}"
-    scene_arg=",sensor-image=$run/scene.raw"
+    [ ${#scene_imgs[@]} -le 2 ] || die "$scene has more than two pictures"
+    for i in "${!scene_imgs[@]}"; do
+        ffmpeg -nostdin -v error -i "${scene_imgs[i]}" -frames:v 1 -pix_fmt rgb24 \
+            -vf "scale=1280:960:force_original_aspect_ratio=decrease:flags=lanczos,pad=1280:960:(ow-iw)/2:(oh-ih)/2:color=black" \
+            "$run/scene$i.ppm" || die "converting ${scene_imgs[i]} failed"
+    done
+    scene_args=(-global "nvt-media.picture=$run/scene0.ppm")
+    if [ ${#scene_imgs[@]} -eq 2 ]; then
+        scene_args+=(-global "nvt-media.picture-alt=$run/scene1.ppm"
+            -global nvt-media.picture-period=1)
+    fi
 fi
 # The doorbell's U-Boot reads its reset key on C_GPIO 14, active low behind
 # a pull-up; at 0 it erases para. The watchdog resets the SoC as on the
 # camera (router stops feeding it once every module has exited for a firmware
 # update, and U-Boot then installs it); QEMU_WATCHDOG=none ignores it.
-machine="nt98566,sensor=os05a10,flash-file=$flash$scene_arg"
+machine="nt98566,sensor=os05a10,flash-file=$flash"
 sd_args=()
 if [ -n "$sd" ]; then
     if [ ! -e "$sd" ]; then
@@ -188,7 +198,7 @@ if [ -n "$audio_wav" ]; then
     audio_args=(-audiodev "wav,id=snd,path=$audio_wav")
     machine="$machine,audiodev=snd"
 fi
-"$qemu" -M "$machine" "${audio_args[@]}" "${sd_args[@]}" \
+"$qemu" -M "$machine" "${scene_args[@]}" "${audio_args[@]}" "${sd_args[@]}" \
     -global nvt-gpio.pull-up=14 -action "watchdog=${QEMU_WATCHDOG:-reset}" \
     -nic "user,${net}$fwd" \
     -chardev "socket,id=con,path=$run/console.sock,server=on,wait=off" \

@@ -25,7 +25,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const SCENE_FILES: &[&str] = &[
-    "firmware/qemu/scene.py",
     "firmware/qemu/scenes/person/0.jpg",
     "firmware/qemu/scenes/person/1.jpg",
     "firmware/qemu/scenes/vehicle/0.jpg",
