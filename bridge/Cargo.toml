@@ -1,0 +1,65 @@
+[package]
+name = "ringer"
+version = "0.1.0"
+edition = "2021"
+description = "Runs on a Reolink doorbell and presents it to UniFi Protect as a native UniFi camera"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dpedigo/ringer"
+publish = false
+
+[dependencies]
+# Not "full": everything we use except the multi-thread scheduler (one A9
+# core, so main runs on the current_thread runtime) and parking_lot.
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "io-util", "fs", "process", "signal"] }
+# We hand-roll the WS upgrade over a raw TLS stream, so no TLS feature here.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+futures-util = "0.3"
+# rustls with the ring provider: no OpenSSL/C, builds static for musl ARM.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+# The heaviest dependency, for snapshot and SD-card uploads to Protect. It gets
+# our own rustls config (ring), so the no-provider backend.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "multipart", "stream"] }
+url = "2"
+uuid = { version = "1", features = ["v5"] }
+serde_json = "1"
+anyhow = "1"
+# SysV shared memory (shmget/shmat/shmdt/shmctl) for the Reolink stream buffer.
+libc = "0.2"
+# No color/suggestions: --help and errors stay, the fluff goes.
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+tracing = "0.1"
+# No env-filter (it pulls regex-automata): RUST_LOG is parsed as a
+# filter::Targets list ("ringer=debug,info"), the same target=level syntax
+# minus span/field filters.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi", "tracing-log", "smallvec"] }
+opus-rs = "0.1.42"
+symphonia-core = "0.6.1"
+symphonia-codec-aac = "0.6.1"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "std", "serde"] }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = { version = "0.7.1", default-features = false }
+# Client certificate made on first start (protect/tls.rs): ring only, no
+# aws-lc or OpenSSL. `ring` + `pem` are all we use from rcgen; `time` is
+# rcgen's own dependency, declared here for the validity dates.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+time = { version = "0.3", default-features = false, features = ["std"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+[features]
+# The stream buffer writer (reolink/streambuf_writer.rs) for the integration
+# tests; never in the camera build.
+test-support = []
+
+[dev-dependencies]
+# The crate itself with test-support, so tests/*.rs see the test-only API.
+ringer = { path = ".", features = ["test-support"] }
+# The emulated tests block on ssh while the fake Protect answers pings. Edition
+# 2021's resolver keeps this out of the camera build, which stays single-threaded.
+tokio = { version = "1", features = ["rt-multi-thread"] }

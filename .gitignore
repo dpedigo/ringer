@@ -1,0 +1,29 @@
+# OS / editor cruft
+.DS_Store
+*.swp
+
+# Python
+__pycache__/
+*.pyc
+
+# Bridge build output
+/bridge/target/
+
+# Real camera identities, adoption state and configs.
+# Committed: the example config and the tests' throwaway identities.
+*.pem
+!/bridge/tests/fixtures/*.pem
+ringer-*.json
+ringer*.toml
+!ringer.example.toml
+
+# Firmware tooling and large/binary artifacts: rebuilt by the scripts, the
+# stock firmware from Reolink (README.md, "What you need").
+/firmware/fw/
+/firmware/work/
+/firmware/**/*.pak
+/firmware/**/*.paks
+/firmware/**/*.bin
+/firmware/**/*.ubifs
+/firmware/**/*.img
+/firmware/**/*.zip

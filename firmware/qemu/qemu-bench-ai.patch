@@ -1,0 +1,877 @@
+--- a/qemu/hw/misc/nvt-ai.c
++++ b/qemu/hw/misc/nvt-ai.c
+@@ -155,8 +155,8 @@
+  * input, scientific notation
+  */
+ #define NUE_M1_UNSUPPORTED  ((1u << 2) | (1u << 10) | (1u << 12) | \
+-                             (1u << 16) | (1u << 18) | (1u << 20) | \
+-                             (3u << 22) | (3u << 26))
++                             (1u << 16) | (1u << 18) | (1u << 22) | \
++                             (3u << 26))
+ 
+ #define NUE_MAX_SVW         9216
+ #define NUE_MAX_SVH         4096
+@@ -180,6 +180,144 @@
+     return w12_at(p, i * 12);
+ }
+ 
++/*
++ * FCD weight compression: a canonical Huffman table (23 possible code
++ * lengths) followed by a lookup table.  The VLC registers hold, per length
++ * L = i + 1, the first code (left-aligned to 23 bits) and the starting
++ * symbol index; the symbol count is the next entry's start less this one,
++ * with the first entry after the last valid length being the last symbol
++ * index (so the total is that plus one).  The bit stream is MSB first.
++ */
++typedef struct {
++    uint32_t first[24];
++    uint32_t count[24];
++    uint32_t start[24];
++} FcdVlc;
++
++static bool fcd_vlc_parse(const uint32_t *regs, unsigned tab_off,
++                          unsigned ofs_off, FcdVlc *vlc)
++{
++    uint32_t code[23];
++    uint16_t ofs[24];
++    int last = -1;
++    unsigned i, L;
++
++    memset(vlc, 0, sizeof(*vlc));
++    for (i = 0; i < 23; i++) {
++        uint32_t v = R(tab_off + 4 * i);
++
++        code[i] = (v >> 8) & 0x7fffff;
++        if (v >> 31) {
++            last = i;
++        }
++    }
++    if (last < 0) {
++        return false;
++    }
++    for (i = 0; i < 12; i++) {
++        uint32_t v = R(ofs_off + 4 * i);
++
++        ofs[2 * i] = v & 0xffff;
++        ofs[2 * i + 1] = v >> 16;
++    }
++    {
++        uint32_t total = (uint32_t)ofs[last + 1] + 1;
++
++        if (!total || total > 65536) {
++            return false;
++        }
++        for (i = 0; i <= (unsigned)last; i++) {
++            uint32_t start = ofs[i], next, cnt;
++
++            L = i + 1;
++            next = i < (unsigned)last ? ofs[i + 1] : total;
++            if (next < start) {
++                return false;
++            }
++            cnt = next - start;
++            vlc->first[L] = code[i] >> (23 - L);
++            if (cnt && vlc->first[L] + cnt > (1u << L)) {
++                return false;
++            }
++            vlc->count[L] = cnt;
++            vlc->start[L] = start;
++        }
++    }
++    return true;
++}
++
++/*
++ * Decode n weights from an FCD stream.  QUANTIZATION_EN tables hold signed
++ * 8-bit weights (top-aligned into the 12-bit multiplier, x16); otherwise
++ * (including KMEANS_EN, whose table is at +0x200) they hold 12-bit signed
++ * weights.
++ */
++static bool fcd_decode(const uint32_t *regs, hwaddr addr, unsigned len_off,
++                       unsigned tab_off, unsigned ofs_off, unsigned quant_off,
++                       bool quant, bool kmeans, unsigned n, int16_t *out)
++{
++    FcdVlc vlc;
++    uint32_t nbits = R(len_off), maxsym = 0, ntab;
++    size_t nbytes, pos = 0, idx;
++    unsigned L;
++    g_autofree uint8_t *bits = NULL;
++    g_autofree uint16_t *tab = NULL;
++
++    if (!n || !nbits || !fcd_vlc_parse(regs, tab_off, ofs_off, &vlc)) {
++        return false;
++    }
++    for (L = 1; L <= 23; L++) {
++        if (vlc.count[L]) {
++            maxsym = MAX(maxsym, vlc.start[L] + vlc.count[L] - 1);
++        }
++    }
++    ntab = maxsym + 1;
++    if (!ntab || ntab > 65536) {
++        return false;
++    }
++    nbytes = ((size_t)nbits + 7) / 8;
++    bits = g_malloc0(nbytes + 2);
++    if (!rd(addr, bits, nbytes)) {
++        return false;
++    }
++    tab = g_malloc(ntab * 2);
++    if (!rd(R(quant_off) + (kmeans ? 0x200 : 0), tab, ntab * 2)) {
++        return false;
++    }
++    for (idx = 0; idx < n; idx++) {
++        uint32_t code = 0, sym = 0;
++        bool found = false;
++
++        for (L = 1; L <= 23; L++) {
++            unsigned bit;
++
++            if (pos >= nbits) {
++                return false;
++            }
++            bit = (bits[pos / 8] >> (7 - (pos % 8))) & 1;
++            pos++;
++            code = (code << 1) | bit;
++            if (vlc.count[L] && code >= vlc.first[L] &&
++                code < vlc.first[L] + vlc.count[L]) {
++                sym = vlc.start[L] + (code - vlc.first[L]);
++                found = true;
++                break;
++            }
++        }
++        if (!found || sym >= ntab) {
++            return false;
++        }
++        if (kmeans) {
++            out[idx] = sextract32(tab[sym], 0, 12);
++        } else if (quant) {
++            out[idx] = (int8_t)(tab[sym] & 0xff) * 16;
++        } else {
++            out[idx] = sextract32(tab[sym], 0, 12);
++        }
++    }
++    return true;
++}
++
+ #define NUE_MODE_PERMUTE    4
+ #define NUE_MODE_SOFTMAX    6
+ #define NUE_OFSO            0x034
+@@ -270,17 +408,34 @@
+     g_autofree uint8_t *px = NULL;
+     uint32_t ofso;
+ 
+-    if (R(NUE_MODE1) & (1u << 3)) {
+-        qemu_log_mask(LOG_UNIMP, "nvt-ai: NUE permute, height first\n");
+-        return;
+-    }
+     v = nue_read_map(regs, &w, &h, &c);
+     if (!v) {
+         return;
+     }
+     ofso = extract32(R(NUE_OFSO), 0, 20);
+-    ofso = ofso ? ofso : c * es;
+     px = g_malloc((size_t)c * es);
++    if (R(NUE_MODE1) & (1u << 3)) {
++        /*
++         * Height first: input planar C x W x H (height innermost), output
++         * W rows of H*C elements (each pixel's channels together), rows
++         * OFSO bytes apart (default H*C*es).
++         */
++        ofso = ofso ? ofso : h * c * es;
++        for (x = 0; x < w; x++) {
++            for (unsigned y = 0; y < h; y++) {
++                for (k = 0; k < c; k++) {
++                    int64_t e = v[((size_t)k * w + x) * h + y];
++
++                    e = ps & 1 ? e * ((int64_t)1 << sh) : e >> sh;
++                    nue_put(px + k * es, nue_sat(e, sign, wide), wide);
++                }
++                wr(wl, R(NUE_OUT_ADDR) + (hwaddr)x * ofso +
++                   (hwaddr)y * c * es, px, (size_t)c * es);
++            }
++        }
++        return;
++    }
++    ofso = ofso ? ofso : c * es;
+     for (x = 0; x < w * h; x++) {
+         for (k = 0; k < c; k++) {
+             int64_t e = v[(size_t)k * w * h + x];
+@@ -355,6 +510,8 @@
+     int32_t offset = sextract32(R(NUE_KERNEL1), 0, 21);
+     bool sign = mode0 & (1u << 4), wide = mode0 & (1u << 12);
+     bool w8 = mode1 & NUE_M1_QUANT;
++    bool fcd_vlc = mode1 & (1u << 20);
++    bool fcd_kmeans = mode1 & (1u << 23);
+     bool out_sign = mode0 & (1u << 8), out16 = mode0 & (1u << 16);
+     unsigned esz = wide ? 2 : 1, osz = path ? 4 : (out16 ? 2 : 1);
+     hwaddr in = R(NUE_IN_ADDR), sv = R(NUE_SV_ADDR) & ~3u;
+@@ -362,6 +519,7 @@
+     size_t wrow = w8 ? svw : (size_t)svw * 12 / 8 + 2;
+     g_autofree uint8_t *x = NULL, *w = NULL, *rho = NULL, *res = NULL;
+     g_autofree int64_t *xs = NULL;
++    g_autofree int16_t *fcd_w = NULL;
+     uint32_t o, j, k;
+ 
+     if ((mode0 & 7) == NUE_MODE_PERMUTE) {
+@@ -390,6 +548,20 @@
+                       "vectors, too big to run at once\n", svh, svw, obj);
+         return;
+     }
++    if (fcd_vlc) {
++        uint64_t nw = (uint64_t)svh * svw;
++
++        if (nw > NUE_MAX_MACS) {
++            qemu_log_mask(LOG_UNIMP, "nvt-ai: NUE FCD job too big\n");
++            return;
++        }
++        fcd_w = g_new(int16_t, nw);
++        if (!fcd_decode(regs, R(NUE_SV_ADDR), 0xF4, 0xF8, 0x154, 0x28,
++                        w8, fcd_kmeans, nw, fcd_w)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: NUE FCD decode failed\n");
++            return;
++        }
++    }
+     x = g_malloc((size_t)obj * svw * esz);
+     xs = g_new(int64_t, (size_t)obj * svw);
+     w = g_malloc(wrow + 2);
+@@ -416,7 +588,8 @@
+         /* 12-bit rows follow on bit by bit: one may start mid-byte */
+         size_t bit = w8 ? 0 : (size_t)j * svw * 12 % 8;
+ 
+-        if (!rd(sv + (w8 ? (hwaddr)j * svw : (hwaddr)j * svw * 12 / 8), w,
++        if (!fcd_w &&
++            !rd(sv + (w8 ? (hwaddr)j * svw : (hwaddr)j * svw * 12 / 8), w,
+                 w8 ? svw : (bit + (size_t)svw * 12 + 7) / 8)) {
+             return;
+         }
+@@ -426,8 +599,8 @@
+             int64_t acc = 0, r;
+ 
+             for (k = 0; k < svw; k++) {
+-                int64_t wk = w8 ? (int8_t)w[k] * 16
+-                                : w12_at(w, bit + 12 * k);
++                int64_t wk = fcd_w ? fcd_w[(size_t)j * svw + k] :
++                            w8 ? (int8_t)w[k] * 16 : w12_at(w, bit + 12 * k);
+ 
+                 acc += (xo[k] * wk) >> fshift;
+             }
+@@ -808,9 +981,10 @@
+ #define CNN_M_POOL          (1u << 10)
+ #define CNN_M_ELT           (1u << 11)
+ #define CNN_M_CONV          (1u << 12)
+-/* eltwise multiply, tanh / LUT, pre-act, FCD */
+-#define CNN_M_UNSUPPORTED   ((1u << 2) | (1u << 4) | (1u << 13) | \
+-                             (0x1Fu << 16))
++/* eltwise multiply, FCD sparse / fifth enable (VLC, quant, k-means, batch,
++ * pre-ReLU and actmode are modelled) */
++#define CNN_M_UNSUPPORTED   ((1u << 2) | (1u << 18) | (1u << 20))
++#define CNN_PRERELU         0x08C
+ 
+ #define CNN_IO_SIGNED       (1u << 4)
+ #define CNN_IO_WIDE         (1u << 5)
+@@ -821,9 +995,10 @@
+ #define CNN_IO_OUT1_WIDE    (1u << 12)
+ #define CNN_IO_OUT1_EN      (1u << 13)
+ #define CNN_IO_POOL_SIGNED  (1u << 14)
+-/* channel stripes, out0's intermediate mode and row offset, flip, interlace */
++/* channel stripes, out0's intermediate mode and row offset, flip, interlace;
++ * bit 20 (set on 1x1 outputs) is a no-op here */
+ #define CNN_IO_UNSUPPORTED  ((1u << 3) | (3u << 10) | (7u << 16) | \
+-                             (7u << 20))
++                             (3u << 21))
+ 
+ /* the largest feature map, weight set and job a job may have */
+ #define CNN_MAX_ELEMS       (4 * MiB)
+@@ -974,8 +1149,37 @@
+     { 1, 7 }, { 5, 1 }, { 1, 5 }, { 3, 1 }, { 1, 3 }, { 9, 9 },
+ };
+ 
++static bool cnn_fcd_weights(const uint32_t *regs, const CnnMap *in,
++                            const CnnVar *cv, int16_t **out, unsigned *n_out)
++{
++    uint32_t conv0 = R(CNN_CONV0), mode = R(CNN_MODE);
++    unsigned sel = extract32(conv0, 0, 4), sets = extract32(conv0, 8, 12);
++    uint64_t nw;
++    unsigned kw, kh;
++
++    if (sel >= ARRAY_SIZE(cnn_ker) || !sets) {
++        return false;
++    }
++    kw = cnn_ker[sel][0];
++    kh = cnn_ker[sel][1];
++    nw = (uint64_t)sets * in->c * kh * kw;
++    if (!nw || nw > CNN_MAX_WEIGHTS) {
++        return false;
++    }
++    *out = g_new(int16_t, nw);
++    if (!fcd_decode(regs, cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv),
++                    0xD4, 0xD8, 0x134, 0x34,
++                    mode & (1u << 17), mode & (1u << 19), nw, *out)) {
++        g_free(*out);
++        *out = NULL;
++        return false;
++    }
++    *n_out = nw;
++    return true;
++}
++
+ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
+-                     const CnnVar *cv)
++                     const CnnVar *cv, const int16_t *fcd_w, unsigned fcd_n)
+ {
+     uint32_t conv0 = R(CNN_CONV0), pads = R(CNN_CONV1);
+     unsigned sel = extract32(conv0, 0, 4), sets = extract32(conv0, 8, 12);
+@@ -1016,10 +1220,16 @@
+         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN job too big to run at once\n");
+         return false;
+     }
+-    wb = g_malloc0(nw * 12 / 8 + 2);
+-    if (!rd(cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv) & ~3ull, wb,
+-            (nw * 12 + 7) / 8)) {
+-        return false;
++    if (fcd_w) {
++        if (fcd_n != nw) {
++            return false;
++        }
++    } else {
++        wb = g_malloc0(nw * 12 / 8 + 2);
++        if (!rd(cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv) & ~3ull, wb,
++                (nw * 12 + 7) / 8)) {
++            return false;
++        }
+     }
+     /* the input zero-padded, so the inner loop has no edges */
+     ph = in->h + pt + pb;
+@@ -1059,8 +1269,9 @@
+ 
+                 for (ky = 0; ky < kh; ky++) {
+                     for (kx = 0; kx < kw; kx++) {
+-                        int32_t w = cnn_w12(wb, (((size_t)s * in->c + c) * kh +
+-                                                 ky) * kw + kx);
++                        size_t wi = (((size_t)s * in->c + c) * kh + ky) * kw +
++                                    kx;
++                        int32_t w = fcd_w ? fcd_w[wi] : cnn_w12(wb, wi);
+ 
+                         if (!w) {
+                             continue;
+@@ -1365,13 +1576,14 @@
+         .h = extract32(R(CNN_INSIZE0), 12, 10),
+         .c = extract32(R(CNN_INSIZE1), 0, 12),
+     };
+-    CnnMap v = { 0 }, a1 = { 0 };
+-    uint32_t lofs, cofs;
+-    size_t i, n;
+-    bool bias;
++    unsigned batches = extract32(R(CNN_INSIZE1), 12, 7);
++    unsigned b;
++    uint32_t in_lofs, in_cofs, in_batch = 0;
++    g_autofree int16_t *fcd_w = NULL;
++    unsigned fcd_n = 0;
+ 
+     if ((mode & CNN_M_UNSUPPORTED) || (mode & 3) == 3 ||
+-        (io & CNN_IO_UNSUPPORTED) || extract32(R(CNN_INSIZE1), 12, 7) > 1) {
++        (io & CNN_IO_UNSUPPORTED)) {
+         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN mode 0x%x io 0x%x\n", mode, io);
+         return;
+     }
+@@ -1381,126 +1593,173 @@
+                       in.h, in.c);
+         return;
+     }
+-    lofs = R(CNN_IN_LOFS) ? R(CNN_IN_LOFS) : in.w * es;
+-    cofs = R(CNN_IN_COFS) ? R(CNN_IN_COFS) : lofs * in.h;
+-    in.v = g_new(int64_t, (size_t)in.c * in.h * in.w);
+-    if (!cnn_read(cnn_addr(regs, CNN_IN_ADDR, CNN_MSB_SAI0, cv), lofs, cofs,
+-                  io & CNN_IO_SIGNED, wide, &in)) {
+-        goto out;
+-    }
+-    if (mode & 3) {
+-        /* deconvolution or scale-up alone: out0 through its scale-shift */
+-        if (!(io & CNN_IO_OUT0_EN) || !cnn_upsample(regs, &in, &v)) {
+-            goto out;
+-        }
+-        for (i = 0; i < (size_t)v.c * v.h * v.w; i++) {
+-            v.v[i] = cnn_ss(v.v[i], R(CNN_SS_OUT0), cv);
+-        }
+-        cnn_write(wl, cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv),
+-                  R(CNN_OUT0_LOFS) ? R(CNN_OUT0_LOFS) :
+-                  v.w * (io & CNN_IO_OUT0_WIDE ? 2 : 1),
+-                  R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) :
+-                  v.w * v.h * (io & CNN_IO_OUT0_WIDE ? 2 : 1),
+-                  io & CNN_IO_OUT0_SIGNED, io & CNN_IO_OUT0_WIDE, &v);
+-        goto out;
+-    }
+-    if (mode & CNN_M_CONV) {
+-        if (wide) {             /* 16-bit features lose 8 bits first */
+-            for (i = 0; i < (size_t)in.c * in.h * in.w; i++) {
+-                in.v[i] >>= 8;
+-            }
+-        }
+-        if (!cnn_conv(regs, &in, &v, cv)) {
+-            goto out;
+-        }
+-    } else if (mode & (CNN_M_BN | CNN_M_ELT)) {
+-        /* BN or element-wise without a convolution: the input as it is */
+-        v = in;
+-        in.v = NULL;
+-    } else {
+-        /* pooling or activation alone: no scale-shift before them */
+-        v = in;
+-        in.v = NULL;
+-        goto stages_done;
+-    }
+-    n = (size_t)v.c * v.h * v.w;
+-    bias = (mode & CNN_M_CONV) && !(mode & CNN_M_BN);
+-    for (i = 0; i < n; i++) {
+-        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_CONV), cv);
++    if (!batches) {
++        batches = 1;
+     }
+-    if (bias && !cnn_bias(regs, &v, cv)) {
+-        goto out;
+-    }
+-    if ((mode & CNN_M_BN) && !cnn_bn(regs, &v, cv)) {
+-        goto out;
+-    }
+-    if ((mode & CNN_M_ELT) && !cnn_eltwise(regs, &v, cv)) {
+-        goto out;
++    if (batches > 1) {
++        in_batch = R(CNN_IN_LOFS);
++        in_lofs = in.w * es;
++        in_cofs = R(CNN_IN_COFS) ? R(CNN_IN_COFS) : in_lofs * in.h;
++    } else {
++        in_lofs = R(CNN_IN_LOFS) ? R(CNN_IN_LOFS) : in.w * es;
++        in_cofs = R(CNN_IN_COFS) ? R(CNN_IN_COFS) : in_lofs * in.h;
+     }
+-    for (i = 0; i < n; i++) {
+-        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_BN), cv);
+-        if (cv->sat16) {
+-            v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
++    if ((mode & CNN_M_CONV) && (mode & (1u << 16))) {
++        if (!cnn_fcd_weights(regs, &in, cv, &fcd_w, &fcd_n)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: CNN FCD decode failed\n");
++            return;
+         }
+     }
+-stages_done:
+-    n = (size_t)v.c * v.h * v.w;
+-    if (mode & CNN_M_ACT) {
++    for (b = 0; b < batches; b++) {
++        CnnMap inb = { .c = in.c, .h = in.h, .w = in.w };
++        CnnMap v = { 0 }, a1 = { 0 };
++        hwaddr in_a = cnn_addr(regs, CNN_IN_ADDR, CNN_MSB_SAI0, cv) +
++                      (hwaddr)b * in_batch;
++        size_t i, n;
++        bool bias;
++
++        inb.v = g_new(int64_t, (size_t)in.c * in.h * in.w);
++        if (!cnn_read(in_a, in_lofs, in_cofs, io & CNN_IO_SIGNED, wide, &inb)) {
++            goto batch_out;
++        }
++        if (mode & 3) {
++            /* deconvolution or scale-up alone: out0 through its scale-shift */
++            if (!(io & CNN_IO_OUT0_EN) || !cnn_upsample(regs, &inb, &v)) {
++                goto batch_out;
++            }
++            for (i = 0; i < (size_t)v.c * v.h * v.w; i++) {
++                v.v[i] = cnn_ss(v.v[i], R(CNN_SS_OUT0), cv);
++            }
++            {
++                uint32_t oes = io & CNN_IO_OUT0_WIDE ? 2 : 1;
++                uint32_t olofs, ocofs;
++                hwaddr oa = cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv) +
++                            (hwaddr)b * (batches > 1 ? R(CNN_OUT0_LOFS) : 0);
++
++                if (batches > 1) {
++                    olofs = R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) : v.w * oes;
++                    ocofs = olofs * v.h;
++                } else {
++                    olofs = R(CNN_OUT0_LOFS) ? R(CNN_OUT0_LOFS) : v.w * oes;
++                    ocofs = R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) : olofs * v.h;
++                }
++                cnn_write(wl, oa, olofs, ocofs, io & CNN_IO_OUT0_SIGNED,
++                          io & CNN_IO_OUT0_WIDE, &v);
++            }
++            goto batch_out;
++        }
++        if (mode & CNN_M_CONV) {
++            if (wide) {         /* 16-bit features lose 8 bits first */
++                for (i = 0; i < (size_t)inb.c * inb.h * inb.w; i++) {
++                    inb.v[i] >>= 8;
++                }
++            }
++            if (!cnn_conv(regs, &inb, &v, cv, fcd_w, fcd_n)) {
++                goto batch_out;
++            }
++        } else if (mode & (CNN_M_BN | CNN_M_ELT)) {
++            /* BN or element-wise without a convolution: the input as it is */
++            v = inb;
++            inb.v = NULL;
++        } else {
++            /* pooling or activation alone: no scale-shift before them */
++            v = inb;
++            inb.v = NULL;
++            goto stages_done;
++        }
++        n = (size_t)v.c * v.h * v.w;
++        bias = (mode & CNN_M_CONV) && !(mode & CNN_M_BN);
+         for (i = 0; i < n; i++) {
+-            v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
++            v.v[i] = cnn_ss(v.v[i], R(CNN_SS_CONV), cv);
++        }
++        if (bias && !cnn_bias(regs, &v, cv)) {
++            goto batch_out;
++        }
++        if ((mode & CNN_M_BN) && !cnn_bn(regs, &v, cv)) {
++            goto batch_out;
++        }
++        if ((mode & CNN_M_ELT) && !cnn_eltwise(regs, &v, cv)) {
++            goto batch_out;
+         }
+-    }
+-    if (io & CNN_IO_OUT1_EN) {
+-        /*
+-         * act1, its scale, the pooling, its scale: to 8 or 16 bits, a
+-         * 16-bit out1 with 8 fraction bits more, as out0's are
+-         */
+-        a1 = v;
+-        a1.v = g_new(int64_t, n);
+         for (i = 0; i < n; i++) {
+-            a1.v[i] = cnn_ss(mode & CNN_M_ACT ?
+-                             cnn_act(v.v[i], R(CNN_ACT1), cv) : v.v[i],
+-                             R(CNN_SS_ACT1), cv);
+-            if (io & CNN_IO_OUT1_WIDE) {
+-                a1.v[i] = cnn_shl(a1.v[i], 8);
+-            }
+-        }
+-        if (mode & CNN_M_POOL) {
+-            cnn_pool(regs, &a1, cv);
+-            for (i = 0; i < (size_t)a1.c * a1.h * a1.w; i++) {
+-                a1.v[i] = cnn_ss(a1.v[i], R(CNN_SS_POOL), cv);
+-            }
+-        }
+-        cnn_write(wl, cnn_addr(regs, CNN_OUT1_ADDR, CNN_MSB_SAO1, cv),
+-                  R(CNN_OUT1_LOFS) ? R(CNN_OUT1_LOFS) :
+-                  a1.w * (io & CNN_IO_OUT1_WIDE ? 2 : 1),
+-                  R(CNN_OUT1_COFS) ? R(CNN_OUT1_COFS) :
+-                  a1.w * a1.h * (io & CNN_IO_OUT1_WIDE ? 2 : 1),
+-                  io & (CNN_IO_OUT1_SIGNED | CNN_IO_POOL_SIGNED),
+-                  io & CNN_IO_OUT1_WIDE, &a1);
++            v.v[i] = cnn_ss(v.v[i], R(CNN_SS_BN), cv);
++            if (cv->sat16) {
++                v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
++            }
++        }
++        if (mode & (1u << 13)) {
++            for (i = 0; i < n; i++) {
++                v.v[i] = cnn_act(v.v[i], R(CNN_PRERELU), cv);
++            }
++        }
++stages_done:
++        n = (size_t)v.c * v.h * v.w;
++        if (mode & CNN_M_ACT) {
++            for (i = 0; i < n; i++) {
++                v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
++            }
++        }
++        if (io & CNN_IO_OUT1_EN) {
++            uint32_t oes = io & CNN_IO_OUT1_WIDE ? 2 : 1;
++            uint32_t olofs, ocofs;
++            hwaddr oa = cnn_addr(regs, CNN_OUT1_ADDR, CNN_MSB_SAO1, cv) +
++                        (hwaddr)b * (batches > 1 ? R(CNN_OUT1_LOFS) : 0);
++
++            a1 = v;
++            a1.v = g_new(int64_t, n);
++            for (i = 0; i < n; i++) {
++                a1.v[i] = cnn_ss(mode & CNN_M_ACT ?
++                                 cnn_act(v.v[i], R(CNN_ACT1), cv) : v.v[i],
++                                 R(CNN_SS_ACT1), cv);
++                if (io & CNN_IO_OUT1_WIDE) {
++                    a1.v[i] = cnn_shl(a1.v[i], 8);
++                }
++            }
++            if (mode & CNN_M_POOL) {
++                cnn_pool(regs, &a1, cv);
++                for (i = 0; i < (size_t)a1.c * a1.h * a1.w; i++) {
++                    a1.v[i] = cnn_ss(a1.v[i], R(CNN_SS_POOL), cv);
++                }
++            }
++            if (batches > 1) {
++                olofs = R(CNN_OUT1_COFS) ? R(CNN_OUT1_COFS) : a1.w * oes;
++                ocofs = olofs * a1.h;
++            } else {
++                olofs = R(CNN_OUT1_LOFS) ? R(CNN_OUT1_LOFS) : a1.w * oes;
++                ocofs = R(CNN_OUT1_COFS) ? R(CNN_OUT1_COFS) : olofs * a1.h;
++            }
++            cnn_write(wl, oa, olofs, ocofs,
++                      io & (CNN_IO_OUT1_SIGNED | CNN_IO_POOL_SIGNED),
++                      io & CNN_IO_OUT1_WIDE, &a1);
++        }
++        if (io & CNN_IO_OUT0_EN) {
++            uint32_t oes = io & CNN_IO_OUT0_WIDE ? 2 : 1;
++            uint32_t olofs, ocofs;
++            hwaddr oa = cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv) +
++                        (hwaddr)b * (batches > 1 ? R(CNN_OUT0_LOFS) : 0);
++
++            for (i = 0; i < n; i++) {
++                v.v[i] = cnn_shr(cnn_ss(mode & CNN_M_ACT ?
++                                        cnn_act(v.v[i], R(CNN_ACT0), cv) :
++                                        v.v[i],
++                                        R(CNN_SS_OUT0), cv),
++                                 io & CNN_IO_OUT0_WIDE ? 0 : 8, cv);
++            }
++            if (batches > 1) {
++                olofs = R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) : v.w * oes;
++                ocofs = olofs * v.h;
++            } else {
++                olofs = R(CNN_OUT0_LOFS) ? R(CNN_OUT0_LOFS) : v.w * oes;
++                ocofs = R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) : olofs * v.h;
++            }
++            cnn_write(wl, oa, olofs, ocofs, io & CNN_IO_OUT0_SIGNED,
++                      io & CNN_IO_OUT0_WIDE, &v);
++        }
++batch_out:
++        g_free(inb.v);
++        g_free(v.v);
++        g_free(a1.v);
+     }
+-    if (io & CNN_IO_OUT0_EN) {
+-        /*
+-         * act0 and its scale; 8-bit outputs drop the 8.8 datapath's
+-         * fraction bits, 16-bit ones keep them
+-         */
+-        for (i = 0; i < n; i++) {
+-            v.v[i] = cnn_shr(cnn_ss(mode & CNN_M_ACT ?
+-                                    cnn_act(v.v[i], R(CNN_ACT0), cv) : v.v[i],
+-                                    R(CNN_SS_OUT0), cv),
+-                             io & CNN_IO_OUT0_WIDE ? 0 : 8, cv);
+-        }
+-        cnn_write(wl, cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv),
+-                  R(CNN_OUT0_LOFS) ? R(CNN_OUT0_LOFS) :
+-                  v.w * (io & CNN_IO_OUT0_WIDE ? 2 : 1),
+-                  R(CNN_OUT0_COFS) ? R(CNN_OUT0_COFS) :
+-                  v.w * v.h * (io & CNN_IO_OUT0_WIDE ? 2 : 1),
+-                  io & CNN_IO_OUT0_SIGNED, io & CNN_IO_OUT0_WIDE, &v);
+-    }
+-out:
+-    g_free(in.v);
+-    g_free(v.v);
+-    g_free(a1.v);
+ }
+ 
+ void nvt_ai_cnn_run(const uint32_t *regs, NvtAiWrites *wl)
+--- a/qemu/hw/misc/nvt-md.c
++++ b/qemu/hw/misc/nvt-md.c
+@@ -238,12 +238,19 @@
+     unsigned k;
+ 
+     if (w < 2 || h < 2 || w > MD_MAX_W || h > MD_MAX_H || !models ||
+-        models > MD_MAX_MODELS || lofs_y < (uint32_t)w ||
+-        lofs_uv < (uint32_t)w) {
++        models > MD_MAX_MODELS || lofs_y < (uint32_t)w) {
+         qemu_log_mask(LOG_GUEST_ERROR, "nvt-md: %dx%d, %u models, line "
+                       "offsets %u / %u\n", w, h, models, lofs_y, lofs_uv);
+         return;
+     }
++    /*
++     * The driver programs the UV line offset as the frame height (120 for
++     * a 160x120 job) instead of the plane stride; the UV row itself is w
++     * bytes wide, so use that when the register is too small.
++     */
++    if (lofs_uv < (uint32_t)w) {
++        lofs_uv = w;
++    }
+     if (!lfsr) {
+         lfsr = 0x56AE;
+     }
+--- a/qemu/hw/misc/nvt-pixel.c
++++ b/qemu/hw/misc/nvt-pixel.c
+@@ -10,7 +10,98 @@
+ #include <math.h>
+ #include "hw/misc/nvt-pixel.h"
+ 
+-/* ---- the test pattern ---- */
++/* ---- the test pattern and an optional image scene ---- */
++
++typedef struct {
++    bool loaded;
++    uint32_t w, h, frames, hold;
++    uint8_t *rgb;               /* frames * w * h * 3 */
++} NvtScene;
++
++static NvtScene scene;
++
++static uint32_t scene_u32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++void nvt_pixel_load_scene(const char *path)
++{
++    gchar *data = NULL;
++    gsize len = 0;
++    GError *err = NULL;
++    uint32_t w, h, frames, hold;
++    size_t want;
++
++    if (!g_file_get_contents(path, &data, &len, &err)) {
++        fprintf(stderr, "nvt-pixel: cannot read scene %s: %s\n", path,
++                err ? err->message : "error");
++        exit(1);
++    }
++    if (len < 20 || memcmp(data, "NVTS", 4)) {
++        fprintf(stderr, "nvt-pixel: %s is not an NVTS scene\n", path);
++        exit(1);
++    }
++    w = scene_u32((const uint8_t *)data + 4);
++    h = scene_u32((const uint8_t *)data + 8);
++    frames = scene_u32((const uint8_t *)data + 12);
++    hold = scene_u32((const uint8_t *)data + 16);
++    if (!w || !h || w > 8192 || h > 8192 || !frames || frames > 64 ||
++        !hold || hold > 100000) {
++        fprintf(stderr, "nvt-pixel: %s: bad scene geometry %ux%u x %u hold %u\n",
++                path, w, h, frames, hold);
++        exit(1);
++    }
++    want = 20 + (size_t)w * h * 3 * frames;
++    if (len != want) {
++        fprintf(stderr, "nvt-pixel: %s: %zu bytes, expected %zu\n", path,
++                (size_t)len, want);
++        exit(1);
++    }
++    scene.w = w;
++    scene.h = h;
++    scene.frames = frames;
++    scene.hold = hold;
++    scene.rgb = g_malloc((size_t)w * h * 3 * frames);
++    memcpy(scene.rgb, data + 20, (size_t)w * h * 3 * frames);
++    scene.loaded = true;
++    g_free(data);
++    fprintf(stderr, "nvt-pixel: scene %s: %ux%u, %u frames, hold %u\n",
++            path, w, h, frames, hold);
++}
++
++/* One line of a loaded scene, as RGGB Bayer (12-bit samples). */
++static void scene_line(uint16_t *out, uint32_t width, uint32_t height,
++                       uint32_t y, uint32_t frame)
++{
++    const uint32_t sw = scene.w, sh = scene.h;
++    uint32_t f = (frame / scene.hold) % scene.frames;
++    const uint8_t *src = scene.rgb + (size_t)f * sw * sh * 3;
++    uint32_t sy = (uint64_t)y * sh / height;
++    const uint8_t *row = src + (size_t)sy * sw * 3;
++    uint64_t sx_step = ((uint64_t)sw << 32) / width;
++    uint64_t sx_acc = 0;
++    uint32_t x;
++
++    if (sw == width) {
++        sx_step = (uint64_t)1 << 32;
++    }
++    for (x = 0; x < width; x++) {
++        uint32_t sx = MIN(sx_acc >> 32, sw - 1);
++        const uint8_t *p = row + (size_t)sx * 3;
++        unsigned ch;
++
++        sx_acc += sx_step;
++        /* RGGB: R G / G B */
++        if (y & 1) {
++            ch = (x & 1) ? 2 : 1;
++        } else {
++            ch = (x & 1) ? 1 : 0;
++        }
++        out[x] = (uint16_t)p[ch] * 4095 / 255;
++    }
++}
+ 
+ /* 75 % bars: white, yellow, cyan, green, magenta, red, blue, black */
+ static const uint16_t bars[8][3] = {
+@@ -41,6 +132,10 @@
+     uint16_t rgb[3];
+     uint32_t x;
+ 
++    if (scene.loaded) {
++        scene_line(out, width, height, y, frame);
++        return;
++    }
+     for (x = 0; x < width; x++) {
+         pattern_rgb(x & ~1u, y & ~1u, width, height, frame, rgb);
+         /* RGGB: R G / G B */
+--- a/qemu/include/hw/misc/nvt-pixel.h
++++ b/qemu/include/hw/misc/nvt-pixel.h
+@@ -18,6 +18,15 @@
+                             uint32_t y, uint32_t frame);
+ 
+ /*
++ * Replace the sensor test pattern with frames from a scene file: "NVTS",
++ * u32 LE width, height, frame count and hold (sensor frames each frame is
++ * shown), then frame_count RGB888 pictures of width x height, row-major.
++ * The scene is scaled to whatever size the capture path asks for and
++ * sampled into RGGB Bayer. A file that cannot be read is fatal.
++ */
++void nvt_pixel_load_scene(const char *path);
++
++/*
+  * Pack / unpack n 12-bit samples at 'bits' (8, 10, 12 or 16) a sample,
+  * little-endian, scaled to the depth's range.
+  */
+--- a/qemu/hw/arm/novatek.c
++++ b/qemu/hw/arm/novatek.c
+@@ -37,6 +37,7 @@
+ #include "hw/intc/arm_gic.h"
+ #include "hw/intc/arm_gic_common.h"
+ #include "hw/irq.h"
++#include "hw/misc/nvt-pixel.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/sd/sd.h"
+@@ -517,6 +518,7 @@
+     uint32_t boot_strap;
+     uint32_t flash_jedec;
+     char *sensor;
++    char *sensor_image;
+     char *ptz;
+     char *lens;
+     bool no_rtc_crystal;
+@@ -1863,6 +1865,9 @@
+     int n;
+ 
+     nvt_config = c;
++    if (nms->sensor_image) {
++        nvt_pixel_load_scene(nms->sensor_image);
++    }
+     if (nms->board && !strcmp(nms->board, NVT_BOARD_E340)) {
+         /* An explicit sensor=, ptz= or lens=, none included, still wins. */
+         if (!nms->sensor) {
+@@ -2430,6 +2435,20 @@
+     s->sensor = g_strdup(value);
+ }
+ 
++static char *nvt_machine_get_sensor_image(Object *obj, Error **errp)
++{
++    return g_strdup(NVT_MACHINE(obj)->sensor_image);
++}
++
++static void nvt_machine_set_sensor_image(Object *obj, const char *value,
++                                         Error **errp)
++{
++    NvtMachineState *s = NVT_MACHINE(obj);
++
++    g_free(s->sensor_image);
++    s->sensor_image = g_strdup(value);
++}
++
+ static char *nvt_machine_get_ptz(Object *obj, Error **errp)
+ {
+     return g_strdup(NVT_MACHINE(obj)->ptz);
+@@ -2642,6 +2661,10 @@
+         nvt_machine_get_sensor, nvt_machine_set_sensor);
+     object_class_property_set_description(oc, "sensor",
+         "Image sensor on I2C 0 (none, sc401ai, sc501ai, imx415); default none");
++    object_class_property_add_str(oc, "sensor-image",
++        nvt_machine_get_sensor_image, nvt_machine_set_sensor_image);
++    object_class_property_set_description(oc, "sensor-image",
++        "NVTS scene file replacing the sensor test pattern (hw/misc/nvt-pixel.c)");
+     object_class_property_add_bool(oc, "rtc-crystal",
+         nvt_machine_get_rtc_crystal, nvt_machine_set_rtc_crystal);
+     object_class_property_set_description(oc, "rtc-crystal",

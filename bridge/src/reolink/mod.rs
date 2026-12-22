@@ -1,0 +1,30 @@
+//! The on-camera Reolink backend: the bridge runs on the camera itself and
+//! talks to its hardware through the message bus (`reolink_bus`).
+//!
+//! [`Device`] receives motion, AI, doorbell and day/night events as they
+//! happen, plays talk on the speaker, takes snapshots over the bus, applies
+//! Protect's settings, reads video and audio from the shared-memory stream
+//! buffers, holds off Reolink's automatic firmware updates and serves the
+//! upgrade control socket. It never uses the HTTP API or RTSP.
+
+pub mod adpcm;
+pub mod bus;
+pub mod config;
+pub mod ctl;
+pub mod le;
+pub mod mac;
+pub mod paths;
+pub mod recovery;
+pub mod sd;
+pub mod settings;
+pub mod snap;
+pub mod speaker;
+pub mod startup;
+pub mod store;
+pub mod streambuf;
+pub mod upgrade;
+pub mod wifi;
+
+mod device;
+
+pub use device::Device;

@@ -1,0 +1,964 @@
+//! Protect events: motion, smart detections, packages, rings and day/night,
+//! in the shape real G4 cameras send them, and the live session they go to.
+//!
+//! Event clock fields use the video stream clock (`clockStream`: the last
+//! onClockSync stream time plus the wall time since).
+
+use super::msg::{envelope, frame, merge};
+use crate::camera::{BBox, Event};
+use crate::clock::{now_ms, START};
+use crate::media::xflv;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio_tungstenite::tungstenite::Message;
+
+/// Clock fields every camera event carries, on the video stream clock.
+fn clock_fields() -> Map<String, Value> {
+    let up = xflv::stream_clock_ms()
+        .unwrap_or_else(|| START.get_or_init(Instant::now).elapsed().as_millis() as u64);
+    let mut p = Map::new();
+    merge(
+        &mut p,
+        json!({
+            "clockMonotonic": up, "clockStream": up, "clockStreamRate": 1000, "clockWall": now_ms(),
+        }),
+    );
+    p
+}
+
+/// EventSmartMotion (Protect 7.x ignores the older EventAnalytics). Seen on
+/// Protect 7.4.114: it takes these fields and then asks for the motion
+/// snapshots.
+/// edge: "start" | "unknown" (level update, eventId 2^64-1) | "stop";
+/// levels are `{"1": n}`.
+pub fn motion_msg(edge: &str, event_id: u64, level: Option<u32>) -> Value {
+    let mut p = clock_fields();
+    merge(
+        &mut p,
+        json!({
+            "clockBestMonotonic": 0, "clockBestWall": 0,
+            "edgeType": edge, "eventId": event_id, "eventType": "motion",
+            "motionHeatmap": "", "motionHeatmapHeight": 0, "motionHeatmapWidth": 0,
+            "motionRawHeatmapNPZ": "", "motionSnapshot": "",
+            "motionSnapshotFullFoV": "", "motionSnapshotFullFoVHeight": 0,
+            "motionSnapshotFullFoVWidth": 0, "motionSnapshotHeight": 0, "motionSnapshotWidth": 0,
+        }),
+    );
+    if let Some(l) = level {
+        p.insert("levels".into(), json!({ "1": l }));
+    }
+    envelope("EventSmartMotion", 0, Value::Object(p))
+}
+
+/// Convert a normalised (0..1) camera box to Protect's 0-1000 scale.
+fn protect_box(b: BBox) -> [u32; 4] {
+    let scale = |v: f32| (v.clamp(0.0, 1.0) * 1000.0).round() as u32;
+    let x = scale(b.x).min(1000);
+    let y = scale(b.y).min(1000);
+    let w = scale(b.w).min(1000 - x);
+    let h = scale(b.h).min(1000 - y);
+    [x, y, w, h]
+}
+
+/// The largest box of `obj` in `boxes` on Protect's 0-1000 scale.
+fn largest_box(boxes: &[(&'static str, BBox)], obj: &str) -> Option<[u32; 4]> {
+    boxes
+        .iter()
+        .filter(|(k, _)| *k == obj)
+        .max_by(|(_, a), (_, b)| {
+            (a.w * a.h)
+                .partial_cmp(&(b.w * b.h))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(_, b)| protect_box(*b))
+}
+
+/// Typical box (w, h) on the 0-1000 scale for an object type.
+fn box_size(obj: &str) -> (u32, u32) {
+    match obj {
+        "vehicle" => (260, 170),
+        "animal" => (130, 110),
+        "package" => (160, 120),
+        _ => (90, 300),
+    }
+}
+
+/// One simulated object crossing the frame, as EventSmartDetect messages
+/// (enter, moving every 400 ms, leave), in the shape real G4 cameras send.
+struct SmartTrack {
+    obj: String,
+    tracker: u64,
+    first_shown: u64,
+    /// The best box so far, with the clockMonotonic/clockWall it was seen at.
+    best: Option<([u32; 4], Value, Value)>,
+}
+
+const SMART_CONFIDENCE: u32 = 85;
+
+impl SmartTrack {
+    fn new(obj: &str, tracker: u64) -> Self {
+        SmartTrack {
+            obj: obj.to_string(),
+            tracker,
+            first_shown: now_ms(),
+            best: None,
+        }
+    }
+
+    fn coord(&self, progress: f32) -> [u32; 4] {
+        let (w, h) = box_size(&self.obj);
+        let x = 50 + (progress.clamp(0.0, 1.0) * (1000 - w - 100) as f32) as u32;
+        let y = (650 - h / 2).min(1000 - h);
+        [x, y, w, h]
+    }
+
+    fn base(
+        &self,
+        edge: &str,
+        event_id: u64,
+        objects: Value,
+        descriptors: Value,
+    ) -> Map<String, Value> {
+        let mut p = clock_fields();
+        merge(
+            &mut p,
+            json!({
+                "descriptors": descriptors, "displayTimeoutMSec": 400, "edgeType": edge,
+                "eventId": event_id, "objectTypes": objects,
+                "smartDetectSnapshotFullFoV": "", "smartDetectSnapshotFullFoVHeight": 0,
+                "smartDetectSnapshotFullFoVWidth": 0, "smartDetectSnapshots": [],
+                "zonesStatus": { "1": { "level": SMART_CONFIDENCE, "status": edge } },
+            }),
+        );
+        p
+    }
+
+    fn descriptor(&self, coord: [u32; 4]) -> Value {
+        json!({
+            "attributes": null, "boxColor": "red", "confidenceLevel": SMART_CONFIDENCE,
+            "coord": coord, "coord3d": [-1, -1], "firstShownTimeMs": self.first_shown,
+            "idleSinceTimeMs": 0, "intelligenceZones": [], "lines": [], "loiterZones": [],
+            "name": "", "objectType": self.obj, "secondLensZones": [], "stationary": false,
+            "tag": "", "trackerID": self.tracker, "zones": [1],
+        })
+    }
+
+    /// Remember `coord` as the best box, seen at the clock in `p`.
+    fn set_best(&mut self, coord: [u32; 4], p: &Map<String, Value>) {
+        self.best = Some((coord, p["clockMonotonic"].clone(), p["clockWall"].clone()));
+    }
+
+    /// "enter" or "moving", with the camera's real box when it has one (`real`,
+    /// Protect's 0-1000 scale), else a simulated one at progress 0..1 across
+    /// the frame.
+    fn moving(
+        &mut self,
+        edge: &str,
+        event_id: u64,
+        progress: f32,
+        real: Option<[u32; 4]>,
+    ) -> Value {
+        let coord = real.unwrap_or_else(|| self.coord(progress));
+        let desc = self.descriptor(coord);
+        let p = self.base(edge, event_id, json!([self.obj]), json!([desc]));
+        if self.best.is_none() || real.is_some() || (progress - 0.5).abs() < 0.05 {
+            self.set_best(coord, &p);
+        }
+        envelope("EventSmartDetect", 0, Value::Object(p))
+    }
+
+    /// A package seen in zone 1: ONE EventSmartDetect, edgeType packageDetected,
+    /// with the descriptor and the leave message's snapshot fields; Protect
+    /// then asks for the package snapshots. `real` as in [`SmartTrack::moving`].
+    fn package(&mut self, event_id: u64, real: Option<[u32; 4]>) -> Value {
+        let coord = real.unwrap_or_else(|| self.coord(0.5)); // parcel lower middle
+        self.set_best(coord, &clock_fields());
+        let desc = json!([self.descriptor(coord)]);
+        let mut m = self.leave(event_id);
+        let p = m["payload"].as_object_mut().unwrap();
+        p.insert("edgeType".into(), json!("packageDetected"));
+        p.insert("objectTypes".into(), json!(["package"]));
+        p.insert("descriptors".into(), desc);
+        p.insert(
+            "zonesStatus".into(),
+            json!({ "1": { "level": SMART_CONFIDENCE, "status": "packageDetected" } }),
+        );
+        m
+    }
+
+    /// The best box and when it was seen; a default box now if none yet.
+    fn best_or_default(&self) -> ([u32; 4], Value, Value) {
+        self.best.clone().unwrap_or_else(|| {
+            let c = clock_fields();
+            (
+                [450, 500, 90, 300],
+                c["clockMonotonic"].clone(),
+                c["clockWall"].clone(),
+            )
+        })
+    }
+
+    /// The leave message carries `smartDetectSnapshots` and
+    /// `trackerIDAttrMap`; without them Protect's filter chips don't list the
+    /// detection.
+    fn leave(&self, event_id: u64) -> Value {
+        let mut p = self.base("leave", event_id, json!([]), json!([]));
+        let (coord, mono, wall) = self.best_or_default();
+        let [x, y, w, h] = coord;
+        let fh = (h * 215 / 100).min(1000);
+        let fw = (fh * 9 / 16).min(1000);
+        let fx = (x + w / 2).saturating_sub(fw / 2).min(1000 - fw);
+        let fy = (y + h / 2).saturating_sub(fh / 2).min(1000 - fh);
+        let t = self.tracker;
+        merge(
+            &mut p,
+            json!({
+                "smartDetectSnapshotFullFoV": format!("smartdetectsnap_zone_{t:08}_fullfov.jpg"),
+                "smartDetectSnapshotFullFoVHeight": 360,
+                "smartDetectSnapshotFullFoVWidth": 640,
+                "smartDetectSnapshots": [{
+                    "clockBestMonotonic": mono,
+                    "clockBestWall": wall,
+                    "confidenceLevel": SMART_CONFIDENCE,
+                    "coord": coord,
+                    "framingRect": [fx, fy, fw, fh],
+                    "reVerifyEligible": false,
+                    "smartDetectSnapshot": format!("smartdetectsnap_zone_{t}{wall}.jpg"),
+                    "smartDetectSnapshotHeight": 360,
+                    "smartDetectSnapshotName": "",
+                    "smartDetectSnapshotType": self.obj,
+                    "smartDetectSnapshotWidth": 360,
+                    "trackerID": t,
+                }],
+                "trackerIDAttrMap": { t.to_string(): { "objectType": self.obj, "zone": [1] } },
+            }),
+        );
+        envelope("EventSmartDetect", 0, Value::Object(p))
+    }
+}
+
+const DURATION_MS: u64 = 6000;
+
+/// The live session's outbound queue. Control messages (replies, pongs,
+/// close) are kept; camera events have their own bounded queue and are
+/// dropped (with a counter) when it fills, so a controller that stops reading
+/// can't grow the bridge's memory.
+#[derive(Clone)]
+pub struct SessionTx {
+    events: mpsc::Sender<Message>,
+    control: mpsc::Sender<Message>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl SessionTx {
+    pub fn new(events: mpsc::Sender<Message>, control: mpsc::Sender<Message>) -> Self {
+        SessionTx {
+            events,
+            control,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Queue a camera event; false if the session is gone. When the queue is
+    /// full the event is dropped and counted.
+    pub fn send_event(&self, m: Message) -> bool {
+        match self.events.try_send(m) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(100) {
+                    tracing::warn!(
+                        dropped = n,
+                        "controller not reading: dropping camera events"
+                    );
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Queue a control message; false if the session is gone or its bounded
+    /// queue is full.
+    pub fn send_control(&self, m: Message) -> bool {
+        self.control.try_send(m).is_ok()
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn test_pair(capacity: usize) -> (Self, mpsc::Receiver<Message>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (SessionTx::new(tx.clone(), tx), rx)
+    }
+}
+
+/// Where the camera's events go: the live Protect session, when there is
+/// one, with the ids and state that outlive a session. Clones share it.
+#[derive(Clone)]
+pub struct Events(Arc<Inner>);
+
+struct Inner {
+    /// Presenting as a doorbell: rings count.
+    doorbell: bool,
+    /// Smart-detect object types advertised to Protect.
+    objects: Vec<&'static str>,
+    /// Sender of the live session (None while disconnected).
+    session: Mutex<Option<SessionTx>>,
+    // Event ids: motion +1 per start/stop; smart +1 per message (real cameras).
+    motion_id: AtomicU64,
+    smart_id: AtomicU64,
+    tracker: AtomicU64,
+    /// Best box (0-1000 scale) of the last detection, for cropping its thumbnail.
+    last_box: Mutex<Option<[u32; 4]>>,
+    /// Last day/night state the camera reported (true = night); None until then.
+    scene: Mutex<Option<bool>>,
+}
+
+fn next(id: &AtomicU64) -> u64 {
+    id.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+impl Events {
+    pub fn new(doorbell: bool, objects: Vec<&'static str>) -> Self {
+        Events(Arc::new(Inner {
+            doorbell,
+            objects,
+            session: Mutex::new(None),
+            motion_id: AtomicU64::new(0),
+            smart_id: AtomicU64::new(0),
+            tracker: AtomicU64::new(0),
+            last_box: Mutex::new(None),
+            scene: Mutex::new(None),
+        }))
+    }
+
+    pub fn doorbell(&self) -> bool {
+        self.0.doorbell
+    }
+
+    fn supports(&self, obj: &str) -> bool {
+        self.0.objects.contains(&obj)
+    }
+
+    /// The live session's sender, or None when it ends.
+    pub fn set_session(&self, tx: Option<SessionTx>) {
+        let connected = tx.is_some();
+        *self.0.session.lock().unwrap() = tx;
+        // A new session doesn't know whether it's dark: tell it what we last saw.
+        if connected {
+            if let Some(night) = *self.0.scene.lock().unwrap() {
+                self.send_scene(night);
+            }
+        }
+    }
+
+    pub fn connected(&self) -> bool {
+        self.0.session.lock().unwrap().is_some()
+    }
+
+    /// Best box of the last detection (0-1000 scale).
+    pub fn last_box(&self) -> Option<[u32; 4]> {
+        *self.0.last_box.lock().unwrap()
+    }
+
+    /// Remember `coord` (if any) for the next thumbnail crop.
+    fn remember_box(&self, coord: Option<[u32; 4]>) {
+        if let Some(coord) = coord {
+            *self.0.last_box.lock().unwrap() = Some(coord);
+        }
+    }
+
+    fn send(&self, v: Value) -> bool {
+        match &*self.0.session.lock().unwrap() {
+            Some(tx) => tx.send_event(frame(&v)),
+            None => false,
+        }
+    }
+
+    fn motion_id(&self) -> u64 {
+        next(&self.0.motion_id)
+    }
+
+    fn smart_id(&self) -> u64 {
+        next(&self.0.smart_id)
+    }
+
+    fn track(&self, obj: &str) -> SmartTrack {
+        SmartTrack::new(obj, next(&self.0.tracker))
+    }
+
+    /// The track's leave message; its best box becomes the thumbnail's.
+    fn leave(&self, t: &SmartTrack) -> bool {
+        *self.0.last_box.lock().unwrap() = Some(t.best_or_default().0);
+        self.send(t.leave(self.smart_id()))
+    }
+
+    /// One detection as a real camera reports it: motion start, then (for an
+    /// object) enter / moving every 400 ms / leave, or one packageDetected;
+    /// motion stop. `obj` None = plain motion.
+    pub async fn fire(&self, obj: Option<String>) -> bool {
+        let obj = match obj {
+            Some(o) if !self.supports(&o) => {
+                tracing::warn!(
+                    object = %o,
+                    "ignoring smart-detect event for an unadvertised type"
+                );
+                None
+            }
+            other => other,
+        };
+        let mid = self.motion_id();
+        tracing::info!(motion_id = mid, object = ?obj, "-> EVENT motion start");
+        if !self.send(motion_msg("start", mid, Some(80))) {
+            return false;
+        }
+        match obj.as_deref() {
+            Some("package") => {
+                let mut t = self.track("package");
+                tracing::info!(tracker = t.tracker, "-> EVENT package detected");
+                if !self.send(t.package(self.smart_id(), None)) {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            Some(o) => {
+                let mut t = self.track(o);
+                let steps = DURATION_MS / 400;
+                for i in 0..=steps {
+                    let edge = if i == 0 { "enter" } else { "moving" };
+                    if !self.send(t.moving(edge, self.smart_id(), i as f32 / steps as f32, None)) {
+                        return false;
+                    }
+                    if i % 5 == 0 {
+                        self.send(motion_msg("unknown", u64::MAX, Some(80)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                }
+                tracing::info!(tracker = t.tracker, "-> EVENT smart {o} leave");
+                if !self.leave(&t) {
+                    return false;
+                }
+            }
+            None => {
+                for _ in 0..DURATION_MS / 2000 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    self.send(motion_msg("unknown", u64::MAX, Some(80)));
+                }
+            }
+        }
+        let mid = self.motion_id();
+        tracing::info!(motion_id = mid, "-> EVENT motion stop");
+        self.send(motion_msg("stop", mid, None))
+    }
+
+    /// The camera switched day/night (or told us its state). Protect sets the
+    /// camera's at-darkness state from `EventIspSceneStatus {scene: DAY|NIGHT}`
+    /// (Protect 7.4.114 `handleEventIspSceneStatus`; other values are
+    /// ignored). Sent when the state changes and again at session start.
+    pub fn scene(&self, night: bool) {
+        let changed = self.0.scene.lock().unwrap().replace(night) != Some(night);
+        if changed {
+            self.send_scene(night);
+        }
+    }
+
+    fn send_scene(&self, night: bool) {
+        let scene = if night { "NIGHT" } else { "DAY" };
+        tracing::info!("-> EVENT scene {scene}");
+        self.send(envelope(
+            "EventIspSceneStatus",
+            0,
+            json!({ "scene": scene }),
+        ));
+    }
+}
+
+/// The type a parked object keeps reporting: a parked car stays a "vehicle"
+/// for hours. People and animals at the door move or leave.
+const PARKABLE: &str = "vehicle";
+
+/// How long a parked vehicle must go undetected before the next sighting
+/// counts as a new one: the detector drops objects for a poll or two.
+const GONE_AFTER: Duration = Duration::from_secs(10);
+
+/// What one poll of a real detector changes (see `Live::plan`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    MotionStart,
+    MotionUpdate,
+    MotionStop,
+    Enter(&'static str),
+    Moving(&'static str),
+    Leave(&'static str),
+    Package,
+}
+
+/// Events driven by a real detector (the Reolink poller), not a script:
+/// motion and smart tracks follow the source's on/off states. Motion spans
+/// every object (it starts before the first enter and stops after the last
+/// leave); a package is one packageDetected per rising edge.
+#[derive(Default)]
+pub struct Live {
+    motion: bool,
+    active: std::collections::BTreeSet<&'static str>,
+    package: bool,
+    last_moving: Option<std::time::Instant>,
+    last_motion: Option<std::time::Instant>,
+    tracks: HashMap<&'static str, SmartTrack>,
+    /// After this long continuously detected, a vehicle is taken as parked:
+    /// its track leaves and it isn't reported again until the camera stops
+    /// detecting it (`--stationary-secs`). None = off.
+    stationary: Option<Duration>,
+    /// When the vehicle in view was first and last seen.
+    vehicle_since: Option<std::time::Instant>,
+    vehicle_last: Option<std::time::Instant>,
+    /// The vehicle in view is parked: ignored until it's gone.
+    parked: bool,
+}
+
+impl Live {
+    pub fn new(stationary: Option<Duration>) -> Self {
+        Live {
+            stationary,
+            ..Default::default()
+        }
+    }
+
+    /// Pure state step: the actions for detector state (`md`, `objs`) at `now`.
+    pub fn plan(
+        &mut self,
+        md: bool,
+        objs: &[(&'static str, bool)],
+        now: std::time::Instant,
+    ) -> Vec<Action> {
+        let on = |o: &str| objs.iter().any(|(k, a)| *k == o && *a);
+        let mut active: std::collections::BTreeSet<&'static str> = objs
+            .iter()
+            .filter(|(k, a)| *a && *k != "package")
+            .map(|(k, _)| *k)
+            .collect();
+        self.drop_parked(&mut active, now);
+        let package_rising = on("package") && !self.package;
+        self.package = on("package");
+        let want_motion = md || !active.is_empty() || package_rising;
+        let mut out = Vec::new();
+        if want_motion && !self.motion {
+            out.push(Action::MotionStart);
+            self.last_motion = Some(now);
+        }
+        let fresh: Vec<_> = active.difference(&self.active).copied().collect();
+        out.extend(fresh.iter().map(|o| Action::Enter(o)));
+        for o in self.active.difference(&active) {
+            out.push(Action::Leave(o));
+        }
+        if self
+            .last_moving
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(400))
+        {
+            for o in active.iter().filter(|o| !fresh.contains(o)) {
+                out.push(Action::Moving(o));
+            }
+            self.last_moving = Some(now);
+        }
+        if package_rising {
+            out.push(Action::Package);
+        }
+        if want_motion
+            && self.motion
+            && self
+                .last_motion
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(2))
+        {
+            out.push(Action::MotionUpdate);
+            self.last_motion = Some(now);
+        }
+        if !want_motion && self.motion {
+            out.push(Action::MotionStop);
+        }
+        self.motion = want_motion;
+        self.active = active;
+        out
+    }
+
+    /// Take a parked vehicle out of `active` (see [`Live::stationary`]).
+    fn drop_parked(
+        &mut self,
+        active: &mut std::collections::BTreeSet<&'static str>,
+        now: std::time::Instant,
+    ) {
+        let Some(limit) = self.stationary else {
+            return;
+        };
+        if active.contains(PARKABLE) {
+            self.vehicle_last = Some(now);
+            let since = *self.vehicle_since.get_or_insert(now);
+            if !self.parked && now.duration_since(since) >= limit {
+                self.parked = true;
+                tracing::info!(
+                    secs = limit.as_secs(),
+                    "vehicle detected without a break; treating it as parked"
+                );
+            }
+            if self.parked {
+                active.remove(PARKABLE);
+            }
+        } else if self
+            .vehicle_last
+            .is_some_and(|t| now.duration_since(t) >= GONE_AFTER)
+        {
+            // Gone for good: the next sighting is a new vehicle.
+            self.vehicle_since = None;
+            self.vehicle_last = None;
+            if std::mem::take(&mut self.parked) {
+                tracing::info!("parked vehicle gone; reporting vehicles again");
+            }
+        }
+    }
+
+    /// Apply one poll: plan, then send the matching Protect messages.
+    /// `boxes` are the camera's boxes for this state (empty: keep the
+    /// simulated fixed box, as the HTTP poller and tests do).
+    pub fn update(
+        &mut self,
+        ev: &Events,
+        md: bool,
+        objs: &[(&'static str, bool)],
+        boxes: &[(&'static str, BBox)],
+    ) {
+        for a in self.plan(md, objs, std::time::Instant::now()) {
+            match a {
+                Action::MotionStart => {
+                    let mid = ev.motion_id();
+                    tracing::info!(motion_id = mid, "-> EVENT motion start (live)");
+                    ev.send(motion_msg("start", mid, Some(80)));
+                }
+                Action::MotionUpdate => {
+                    ev.send(motion_msg("unknown", u64::MAX, Some(80)));
+                }
+                Action::MotionStop => {
+                    let mid = ev.motion_id();
+                    tracing::info!(motion_id = mid, "-> EVENT motion stop (live)");
+                    ev.send(motion_msg("stop", mid, None));
+                }
+                Action::Enter(o) => {
+                    let mut t = ev.track(o);
+                    let coord = largest_box(boxes, o);
+                    tracing::info!(tracker = t.tracker, "-> EVENT smart {o} enter (live)");
+                    ev.send(t.moving("enter", ev.smart_id(), 0.5, coord));
+                    self.tracks.insert(o, t);
+                }
+                Action::Moving(o) => {
+                    if let Some(t) = self.tracks.get_mut(o) {
+                        let coord = largest_box(boxes, o);
+                        ev.send(t.moving("moving", ev.smart_id(), 0.5, coord));
+                    }
+                }
+                Action::Leave(o) => {
+                    if let Some(t) = self.tracks.remove(o) {
+                        tracing::info!(tracker = t.tracker, "-> EVENT smart {o} leave (live)");
+                        ev.leave(&t);
+                    }
+                }
+                Action::Package => {
+                    let mut t = ev.track("package");
+                    let coord = largest_box(boxes, "package");
+                    tracing::info!(tracker = t.tracker, "-> EVENT package detected (live)");
+                    ev.send(t.package(ev.smart_id(), coord));
+                    ev.remember_box(coord);
+                }
+            }
+        }
+    }
+}
+
+impl Events {
+    /// Turn the camera's events into Protect's, for as long as it sends them.
+    /// A ring counts only when presenting as a doorbell.
+    pub async fn run(self, mut rx: UnboundedReceiver<Event>, stationary: Option<Duration>) {
+        let mut live = Live::new(stationary);
+        while let Some(e) = rx.recv().await {
+            match e {
+                Event::Detect {
+                    motion,
+                    objects,
+                    boxes,
+                } => {
+                    let objects: Vec<_> = objects
+                        .into_iter()
+                        .filter(|(k, _)| self.supports(k))
+                        .collect();
+                    let boxes: Vec<_> = boxes
+                        .into_iter()
+                        .filter(|(k, _)| self.supports(k))
+                        .collect();
+                    live.update(&self, motion, &objects, &boxes);
+                }
+                Event::Ring if self.doorbell() => {
+                    self.ring();
+                }
+                Event::Ring => tracing::debug!("doorbell pressed; not presenting as a doorbell"),
+                Event::Night(night) => self.scene(night),
+            }
+        }
+    }
+
+    /// Doorbell button press: the whole message Protect needs. Seen on
+    /// Protect 7.4.114: "Ring started", a ring event and its snapshot.
+    pub fn ring(&self) -> bool {
+        tracing::info!("-> RING (MCUEventMessage EventRingButtonPressed)");
+        self.send(envelope(
+            "MCUEventMessage",
+            0,
+            json!({ "eventType": "EventRingButtonPressed" }),
+        ))
+    }
+
+    /// Close the live session cleanly (WebSocket Close), for shutdown.
+    pub async fn close_session(&self) {
+        let tx = self.0.session.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            tracing::info!("shutting down: closing the Protect session");
+            let _ = tx.send_control(Message::Close(None));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A camera's events, through `run`, as the messages Protect gets.
+    #[tokio::test]
+    async fn camera_events_become_protect_messages() {
+        let (to_protect, mut sent) = SessionTx::test_pair(1024);
+        let events = Events::new(true, vec!["person"]);
+        events.set_session(Some(to_protect));
+        let (cam, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(events.clone().run(rx, None));
+        let person = |on| Event::Detect {
+            motion: on,
+            objects: vec![("person", on)],
+            boxes: vec![],
+        };
+        for e in [person(true), Event::Ring, Event::Night(true), person(false)] {
+            cam.send(e).unwrap();
+        }
+        drop(cam);
+        task.await.unwrap();
+        events.set_session(None);
+
+        let mut got = Vec::new();
+        while let Ok(Message::Binary(b)) = sent.try_recv() {
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            let edge = v["payload"]["edgeType"].as_str().map(String::from);
+            got.push((v["functionName"].as_str().unwrap().to_string(), edge));
+        }
+        let f = |n: &str, e: Option<&str>| (n.to_string(), e.map(String::from));
+        assert_eq!(
+            got,
+            vec![
+                f("EventSmartMotion", Some("start")),
+                f("EventSmartDetect", Some("enter")),
+                f("MCUEventMessage", None),
+                f("EventIspSceneStatus", None),
+                f("EventSmartDetect", Some("leave")),
+                f("EventSmartMotion", Some("stop")),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_event_queue_is_bounded_and_counted() {
+        let (tx, mut rx) = SessionTx::test_pair(2);
+        let probe = tx.clone();
+        let events = Events::new(true, vec!["person"]);
+        events.set_session(Some(tx));
+        for _ in 0..5 {
+            assert!(events.ring());
+        }
+        let mut got = 0;
+        while rx.try_recv().is_ok() {
+            got += 1;
+        }
+        assert_eq!(got, 2, "only the queue capacity is kept");
+        assert_eq!(probe.dropped(), 3, "dropped events are counted");
+    }
+
+    #[tokio::test]
+    async fn unadvertised_objects_never_reach_protect() {
+        let (to_protect, mut sent) = SessionTx::test_pair(1024);
+        let events = Events::new(false, vec!["person"]);
+        events.set_session(Some(to_protect));
+        let (cam, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(events.clone().run(rx, None));
+        cam.send(Event::Detect {
+            motion: false,
+            objects: vec![("person", true), ("package", true), ("vehicle", true)],
+            boxes: vec![
+                (
+                    "package",
+                    BBox {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.5,
+                        h: 0.5,
+                    },
+                ),
+                (
+                    "person",
+                    BBox {
+                        x: 0.1,
+                        y: 0.1,
+                        w: 0.2,
+                        h: 0.2,
+                    },
+                ),
+            ],
+        })
+        .unwrap();
+        cam.send(Event::Detect {
+            motion: false,
+            objects: vec![],
+            boxes: vec![],
+        })
+        .unwrap();
+        drop(cam);
+        task.await.unwrap();
+        events.set_session(None);
+
+        let mut types = Vec::new();
+        while let Ok(Message::Binary(b)) = sent.try_recv() {
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            if v["functionName"] == "EventSmartDetect" {
+                for o in v["payload"]["objectTypes"].as_array().unwrap() {
+                    types.push(o.as_str().unwrap().to_string());
+                }
+                if let Some(d) = v["payload"]["descriptors"][0]["objectType"].as_str() {
+                    types.push(d.to_string());
+                }
+            }
+        }
+        assert!(!types.is_empty());
+        assert!(types.iter().all(|t| t == "person"), "{types:?}");
+    }
+
+    #[test]
+    fn live_plan_follows_detector_edges() {
+        use std::time::{Duration as D, Instant};
+        use Action::*;
+        let mut l = Live::new(None);
+        let t0 = Instant::now();
+        let at = |ms| t0 + D::from_millis(ms);
+        // quiet: nothing
+        assert_eq!(l.plan(false, &[("person", false)], at(0)), vec![]);
+        // a person appears: motion starts first, then the enter
+        assert_eq!(
+            l.plan(false, &[("person", true)], at(500)),
+            vec![MotionStart, Enter("person")]
+        );
+        // still there: moving updates (>= 400 ms apart), motion update every 2 s
+        assert_eq!(
+            l.plan(true, &[("person", true)], at(1000)),
+            vec![Moving("person")]
+        );
+        assert_eq!(l.plan(true, &[("person", true)], at(1200)), vec![]);
+        assert_eq!(
+            l.plan(true, &[("person", true)], at(2600)),
+            vec![Moving("person"), MotionUpdate]
+        );
+        // person leaves but motion persists: leave, motion keeps going
+        assert_eq!(
+            l.plan(true, &[("person", false)], at(3000)),
+            vec![Leave("person")]
+        );
+        // motion clears: stop
+        assert_eq!(
+            l.plan(false, &[("person", false)], at(3500)),
+            vec![MotionStop]
+        );
+        // a package: one packageDetected per rising edge, wrapped in motion
+        assert_eq!(
+            l.plan(false, &[("package", true)], at(4000)),
+            vec![MotionStart, Package]
+        );
+        assert_eq!(
+            l.plan(false, &[("package", true)], at(4500)),
+            vec![MotionStop]
+        );
+        assert_eq!(l.plan(false, &[("package", true)], at(5000)), vec![]);
+    }
+
+    #[test]
+    fn parked_vehicle_leaves_and_stays_quiet() {
+        use std::time::{Duration as D, Instant};
+        use Action::*;
+        let mut l = Live::new(Some(D::from_secs(60)));
+        let t0 = Instant::now();
+        let at = |s| t0 + D::from_secs(s);
+        let car = |on| [("vehicle", on), ("person", false)];
+        assert_eq!(
+            l.plan(false, &car(true), at(0)),
+            vec![MotionStart, Enter("vehicle")]
+        );
+        assert_eq!(
+            l.plan(false, &car(true), at(30)),
+            vec![Moving("vehicle"), MotionUpdate]
+        );
+        // A minute without a break: parked.
+        assert_eq!(
+            l.plan(false, &car(true), at(60)),
+            vec![Leave("vehicle"), MotionStop]
+        );
+        assert_eq!(l.plan(false, &car(true), at(600)), vec![]);
+        // A person still gets through while the car stays parked.
+        assert_eq!(
+            l.plan(false, &[("vehicle", true), ("person", true)], at(601)),
+            vec![MotionStart, Enter("person")]
+        );
+        assert_eq!(
+            l.plan(false, &car(true), at(602)),
+            vec![Leave("person"), MotionStop]
+        );
+        // A missed detection or two doesn't un-park it.
+        assert_eq!(l.plan(false, &car(false), at(603)), vec![]);
+        assert_eq!(l.plan(false, &car(true), at(605)), vec![]);
+        // Gone for 10 s: the next one is reported again.
+        assert_eq!(l.plan(false, &car(false), at(606)), vec![]);
+        assert_eq!(l.plan(false, &car(false), at(700)), vec![]);
+        assert_eq!(
+            l.plan(false, &car(true), at(800)),
+            vec![MotionStart, Enter("vehicle")]
+        );
+    }
+
+    #[test]
+    fn stationary_off_by_default_in_new() {
+        use std::time::{Duration as D, Instant};
+        let mut l = Live::new(None);
+        let t0 = Instant::now();
+        l.plan(false, &[("vehicle", true)], t0);
+        let a = l.plan(false, &[("vehicle", true)], t0 + D::from_secs(3600));
+        assert_eq!(a, vec![Action::Moving("vehicle"), Action::MotionUpdate]);
+    }
+
+    #[test]
+    fn real_boxes_scale_and_pick_the_largest() {
+        let b = |x, y, w, h| BBox { x, y, w, h };
+        let boxes = vec![
+            ("person", b(0.1, 0.2, 0.3, 0.4)),
+            ("person", b(0.5, 0.5, 0.1, 0.1)),
+            ("vehicle", b(0.0, 0.0, 1.0, 1.0)),
+        ];
+        assert_eq!(largest_box(&boxes, "person"), Some([100, 200, 300, 400]));
+        assert_eq!(largest_box(&boxes, "vehicle"), Some([0, 0, 1000, 1000]));
+        assert_eq!(largest_box(&boxes, "animal"), None);
+    }
+}

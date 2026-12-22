@@ -1,0 +1,57 @@
+#!/bin/sh
+# ringer-device: start device as start_app did and restart it when it
+# exits. Started in the background from /etc/init.d/start_app. The stock
+# start_app starts device once (`(sleep 3; echo 3 > /proc/sys/vm/drop_caches;
+# free; ./device) &`) and nothing else restarts it. This does the same first
+# start (from /mnt/app, no arguments, start_app's environment) and keeps it
+# running with a backoff.
+#
+# A clean exit (status 0) is how device stops on MSG_MOD_EXIT_NOTIFY (1001),
+# which router broadcasts before a reboot and upgrade broadcasts before a
+# firmware update: leave it stopped. A pending update marker also stops the
+# supervisor instead of restarting device. Otherwise a restart is logged and
+# delayed, then repeated with an exponential backoff (15 s, up to 120 s) while
+# device keeps exiting quickly.
+#   log: /mnt/tmp/ringer/device/current, device's output and this
+#        script's lines, one older file (RAM, 256 KB each)
+cd /mnt/app || exit 1
+logdir=/mnt/tmp/ringer/device
+mkdir -p "$logdir"
+printf 's262144\nn1\n' > "$logdir/config"
+log() { echo "ringer-device: $*"; }
+
+update_pending() {
+    [ -e /mnt/tmp/update ] || [ -e /mnt/tmp/update_img ] || [ -e /mnt/tmp/img ]
+}
+
+{
+    # The stock start_app line: let router start and drop caches first.
+    sleep 3
+    echo 3 > /proc/sys/vm/drop_caches
+    free
+    delay=15
+    while :; do
+        started=$(date +%s)
+        ./device 2>&1 < /dev/null &
+        pid=$!
+        log "started device (pid $pid)"
+        wait "$pid"
+        status=$?
+        if [ "$status" -eq 0 ]; then
+            log "device exited cleanly (status 0: reboot or update); not restarting"
+            exit 0
+        fi
+        if [ $(( $(date +%s) - started )) -ge 10 ]; then
+            delay=15
+        else
+            delay=$((delay * 2))
+            [ "$delay" -gt 120 ] && delay=120
+        fi
+        log "device exited (status $status); restarting in ${delay}s"
+        sleep "$delay"
+        if update_pending; then
+            log "firmware update pending; not restarting device"
+            exit 0
+        fi
+    done
+} 2>&1 | svlogd "$logdir"

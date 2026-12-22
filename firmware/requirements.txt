@@ -1,0 +1,5 @@
+# PAK container packer/unpacker (pure Python; works on 3.12-3.15)
+pakler==0.2.0
+# UBI/UBIFS unpacker + geometry. Pin <0.8.10: newer renames a symbol and
+# breaks on these images.
+ubi_reader<0.8.10

@@ -1,0 +1,53 @@
+# ringer config: `ringer --config <this file>`.
+#
+# Every key is a command-line option's long name, with `_` or `-` (see
+# --help). An option given on the command line overrides the same key here.
+# Relative paths are relative to this file.
+#
+# On the camera every key is optional: each has a default. Copy this and
+# give it to firmware/install.py with --config (README.md).
+#
+# For testing (the test-pattern camera, AGENTS.md): copy this to
+# ringer.toml (gitignored) and set `mac`.
+
+# --- Options ---------------------------------------------------------------
+# name = "Front Door"          # name in Protect; default: the camera's own
+                               # name (renaming it in Protect sets that)
+# preset = "g4doorbell"        # what Protect sees: g4doorbell (ring button,
+                               # speaker, two-way talk) or g5pro (a camera);
+                               # default: g4doorbell on a Reolink doorbell,
+                               # else g5pro. Changing it needs a new adoption.
+
+# Wi-Fi, set without the Reolink app. Both or neither; never on the command
+# line. This file ends up in the .pak: give the password on the SD card
+# instead (README.md, "Recovery").
+# wifi_ssid = "..."
+# wifi_password = "..."
+
+# stationary_secs = 60         # a vehicle detected this long without a break
+                               # is parked: its event ends, and it isn't
+                               # reported again until gone for 10 s; 0 = never
+# opus_complexity = 0          # live-view audio encoder effort, 0-10;
+                               # higher costs more of the one CPU core
+# log = "ringer=debug,info"    # log filter (target=level, as RUST_LOG);
+                               # default: RUST_LOG, else this
+# ip = "192.168.1.20"          # address reported to Protect; default: the
+                               # camera's address on the route to the console
+
+# --- Adopting with a token -------------------------------------------------
+# Only when Protect can't reach the camera on port 443 (README.md).
+# host = "192.168.1.1"         # the console
+# token = "..."                # from /proxy/protect/api/cameras/manage-payload
+
+# --- Testing ---------------------------------------------------------------
+# mac = "AABBCCDDEE02"         # a made-up MAC, one per test camera, no
+                               # separators; required for the test pattern
+# cert = "ringer.pem"          # key and certificate, the identity Protect
+                               # pins; default: ringer-<MAC>.pem here, made
+                               # at first start. Leave unset on the camera.
+# state = "ringer.json"        # the adoption; default: ringer-<MAC>.json
+                               # here. Leave unset on the camera.
+# talkback_port = 7004         # UDP port for talk from Protect (default 7004);
+                               # one per bridge on a host
+# control_port = 8090          # HTTP on 127.0.0.1 to ring and send test
+                               # events (AGENTS.md)

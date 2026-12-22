@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# boot.sh [--fresh] [--net] [--scene <image|dir>] [--sd <card.img>] <image.pak>
+#         [seconds [command...]]:
+# boot a firmware update in qemu-bench's emulated NT98566, the doorbell's SoC:
+# the update's own loader, U-Boot, kernel, rootfs and app, from an emulated
+# SPI NAND laid out as on the camera (flash.py). The vendor drivers load, the
+# sensor is an OS05A10 that sends a test pattern (or the image(s) from
+# --scene, converted with scene.py), and device, the router and the bridge run
+# (AGENTS.md, "The emulated camera").
+#
+# The flash is work/qemu/flash.bin. Each boot writes the update into it and
+# keeps para, sp and ext_para from the last run, as a camera keeps them
+# across an update; --fresh erases them (a reset camera with no factory
+# data). --net lets the camera reach the network (to adopt it in Protect);
+# without it, it reaches only this host's forwarded ports.
+#
+# Emulator only, in the flash and not the image: a root shell on the serial
+# console and the generated key (work/qemu/ssh/id_ed25519, made if missing, no
+# passphrase) in root's authorized_keys. The AI models run (qemu-bench-ai.patch).
+# An image built with --ssh then takes
+# `ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1`.
+#
+# With [seconds], runs each command in the serial shell after that long,
+# then stops; without, runs until Ctrl-C. The console is logged to
+# work/qemu/run/console.log.
+# Forwarded: 127.0.0.1:2222 -> 22 (SSH), 8443 -> 443 (the bridge's adoption
+# endpoint), 9000 -> 9000 (Baichuan). QEMU_TALKBACK_PORT also forwards that
+# UDP port to the guest, for the bridge's talkback listener.
+# --sd puts a card in the SD slot: the image, a raw disk, made by sdcard.sh
+# when the file doesn't exist. The camera's device tree has the slot on the
+# second host (mmc@f0500000, -drive index 1; the first is disabled), and it
+# mounts the card at /mnt/sda as the camera does. Under 1 GB, Reolink's
+# recorder doesn't record to it. Card detect (gpio171, H_GPIO 11, low with a
+# card in) reads low with or without --sd: the camera always looks as if it
+# has a card.
+# Files go on and off it with mtools while the emulator isn't running:
+# `mcopy -i card.img@@1M file ::/ringer/recover/`.
+# QEMU_AUDIO_WAV records the emulated audio codec's speaker output (TX1) to
+# that WAV file.
+# Needs: uv, fakeroot, mtd-utils; for --sd, sfdisk and dosfstools; to build
+# qemu-bench, setup.sh's.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+fw="$(cd "$here/.." && pwd)"
+die() { echo "boot.sh: $*" >&2; exit 1; }
+fresh=; net=restrict=on,; scene=; sd=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fresh) fresh=--fresh; shift ;;
+        --net) net=; shift ;;
+        --sd)
+            [ $# -ge 2 ] || die "--sd needs a card image"
+            sd="$(realpath -m "$2")"; shift 2 ;;
+        --scene)
+            [ $# -ge 2 ] || die "--scene needs an image or directory"
+            scene="$2"; shift 2 ;;
+        *) break ;;
+    esac
+done
+[ $# -ge 1 ] || { sed -n '2,/^[^#]/{/^#/p}' "$0"; exit 1; }
+pak="$(realpath "$1")"; shift
+secs=-; [ $# -ge 1 ] && { secs=$1; shift; }
+bench="${QEMU_BENCH:-$fw/work/qemu-bench}"
+qemu="$bench/qemu-src/build/qemu-system-arm"
+# setup.sh builds qemu-bench with qemu-bench-ai.patch the first time and after
+# either changes; QEMU_BENCH names one built elsewhere, used as it is.
+if [ -z "${QEMU_BENCH:-}" ]; then
+    "$here/setup.sh" || die "building qemu-bench failed"
+else
+    # Without the AI patch, device's AI post-processor overflows into the
+    # stream buffer objects and the encoder crashes (AGENTS.md, "The emulated
+    # camera").
+    git -C "$bench" apply --reverse --check "$here/qemu-bench-ai.patch" 2>/dev/null ||
+        die "$bench lacks qemu-bench-ai.patch"
+fi
+[ -x "$qemu" ] || die "no emulator at $qemu"
+
+key="$fw/work/qemu/ssh/id_ed25519"
+if [ ! -f "$key" ]; then
+    mkdir -p "$(dirname "$key")"
+    ssh-keygen -q -t ed25519 -N '' -C ringer-qemu -f "$key"
+fi
+# A dropbear-format host key for the emulated camera. On a fresh flash the
+# guest kernel's CRNG can be unseeded, so making the key on the camera
+# (dropbear -R, at the first connection) blocks in getrandom(); make one on the
+# host with qemu-arm and give it to dropbear with -r (QEMU_DROPBEAR_HOST_KEY
+# overrides the path).
+dbkey="${QEMU_DROPBEAR_HOST_KEY:-$fw/work/qemu/ssh/dropbear_host_key}"
+if [ ! -s "$dbkey" ] && [ -z "${QEMU_DROPBEAR_HOST_KEY:-}" ] &&
+        command -v qemu-arm > /dev/null && [ -f "$fw/work/dropbearmulti" ]; then
+    mkdir -p "$(dirname "$dbkey")"
+    qemu-arm "$fw/work/dropbearmulti" dropbearkey -t ed25519 -f "$dbkey" > /dev/null 2>&1 || true
+fi
+
+# A boot.sh killed outright leaves its qemu running on the flash: stop it
+# before writing the flash again. QEMU_FLASH, QEMU_RUN_DIR, QEMU_PIDFILE and
+# QEMU_*_PORT let parallel runs (tests) use their own flash, console and host
+# port forwards without touching the default ones.
+pidfile="${QEMU_PIDFILE:-$fw/work/qemu/qemu.pid}"
+run="${QEMU_RUN_DIR:-$fw/work/qemu/run}"
+flash="${QEMU_FLASH:-$fw/work/qemu/flash.bin}"
+ssh_port="${QEMU_SSH_PORT:-2222}"
+adopt_port="${QEMU_ADOPT_PORT:-8443}"
+bc_port="${QEMU_BC_PORT:-9000}"
+talkback_port="${QEMU_TALKBACK_PORT:-}"
+audio_wav="${QEMU_AUDIO_WAV:-}"
+old=$(cat "$pidfile" 2> /dev/null || true)
+if [ -n "$old" ] && grep -qa qemu-system "/proc/$old/cmdline" 2> /dev/null &&
+        kill "$old"; then
+    echo "boot.sh: stopped the last run's qemu"
+    sleep 1
+fi
+rm -rf "$run"; mkdir -p "$run"
+# The emulator-only changes, in a copy of the update's rootfs.
+"$fw/pakfs.sh" unpack "$pak" "$run/pak" > /dev/null
+root=$(echo "$run"/pak/rootfs_tree/*/rootfs)
+echo '::respawn:-/bin/sh' >> "$root/etc/inittab"
+install -d -m 700 "$root/root" "$root/root/.ssh"
+cat "$key.pub" >> "$root/root/.ssh/authorized_keys"
+chmod 600 "$root/root/.ssh/authorized_keys"
+# The bridge logs its protocol traffic in full at debug by default; an
+# override goes in the image's config as `log`. dropbear takes the host key
+# made above, if there is one.
+if [ -n "${RINGER_RUST_LOG:-}" ]; then
+    install -d -m 755 "$root/etc/ringer"
+    cfg="$root/etc/ringer/ringer.toml"
+    if [ -s "$cfg" ] && [ -n "$(tail -c 1 "$cfg")" ]; then
+        printf '\n' >> "$cfg"
+    fi
+    printf 'log = "%s"\n' "$RINGER_RUST_LOG" >> "$cfg"
+fi
+inittab="$root/etc/inittab"
+ssh_line='::respawn:/usr/libexec/ringer/dropbear -F -R -p 22'
+# A stock image has no dropbear line: it boots unchanged but for the shell.
+if [ -s "$dbkey" ] && grep -qxF "$ssh_line" "$inittab"; then
+    install -m 600 "$dbkey" "$root/etc/ringer/emulator_host_key"
+    sed -i "s|^$ssh_line\$|$ssh_line -r /etc/ringer/emulator_host_key|" "$inittab"
+fi
+if [ -n "${QEMU_FRESH_SYNC:-}" ]; then
+    # For a fresh-flash prep boot: wait for the router to create para's config
+    # files, flush them and tell the host (the fresh boot has no network, so
+    # the test cannot SSH in to run sync).
+    echo '(while [ ! -f /mnt/para/service.cfg ] || [ ! -f /mnt/para/usr_v2.cfg ] || [ ! -f /mnt/para/link.cfg ]; do sleep 1; done; sleep 25; sync; echo FRESH_SYNC_DONE) &' \
+        >> "$root/etc/init.d/start_app"
+fi
+# The flash takes sections, not a .pak: swap in the rebuilt rootfs.
+"$fw/pakfs.sh" repack "$pak" "$run/pak" > /dev/null
+mv "$run/pak/new_rootfs.bin" "$run/pak/sections/06_rootfs.bin"
+python3 -I "$here/flash.py" "$run/pak/sections" "$flash" $fresh
+
+fwd=hostfwd=tcp:127.0.0.1:$ssh_port-:22,hostfwd=tcp:127.0.0.1:$adopt_port-:443
+fwd=$fwd,hostfwd=tcp:127.0.0.1:$bc_port-:9000
+if [ -n "$talkback_port" ]; then
+    fwd=$fwd,hostfwd=udp:127.0.0.1:$talkback_port-:$talkback_port
+fi
+# --scene: a picture, or a directory of them (a sequence), converted to an
+# NVTS scene that replaces the sensor's test pattern. A bare name is a
+# directory in qemu/scenes/.
+scene_arg=
+if [ -n "$scene" ]; then
+    if [ -d "$scene" ]; then
+        scene_imgs=("$scene"/*)
+    elif [ -f "$scene" ]; then
+        scene_imgs=("$scene")
+    elif [ -d "$here/scenes/$scene" ]; then
+        scene_imgs=("$here/scenes/$scene"/*)
+    else
+        die "no scene $scene"
+    fi
+    python3 -I "$here/scene.py" "$run/scene.raw" "${scene_imgs[@]}"
+    scene_arg=",sensor-image=$run/scene.raw"
+fi
+# The doorbell's U-Boot reads its reset key on C_GPIO 14, active low behind
+# a pull-up; at 0 it erases para. The watchdog resets the SoC as on the
+# camera (router stops feeding it once every module has exited for a firmware
+# update, and U-Boot then installs it); QEMU_WATCHDOG=none ignores it.
+machine="nt98566,sensor=os05a10,flash-file=$flash$scene_arg"
+sd_args=()
+if [ -n "$sd" ]; then
+    if [ ! -e "$sd" ]; then
+        "$here/sdcard.sh" "$sd" || die "making the SD card $sd failed"
+        echo "boot.sh: made an empty SD card $sd"
+    fi
+    sd_args=(-drive "file=$sd,if=sd,index=1,format=raw")
+fi
+audio_args=()
+if [ -n "$audio_wav" ]; then
+    audio_args=(-audiodev "wav,id=snd,path=$audio_wav")
+    machine="$machine,audiodev=snd"
+fi
+"$qemu" -M "$machine" "${audio_args[@]}" "${sd_args[@]}" \
+    -global nvt-gpio.pull-up=14 -action "watchdog=${QEMU_WATCHDOG:-reset}" \
+    -nic "user,${net}$fwd" \
+    -chardev "socket,id=con,path=$run/console.sock,server=on,wait=off" \
+    -serial chardev:con -monitor "unix:$run/monitor.sock,server=on,wait=off" \
+    -display none -d unimp,guest_errors -D "$run/qemu.log" -pidfile "$pidfile" &
+qemu_pid=$!
+trap 'kill $qemu_pid 2>/dev/null' EXIT
+[ "$secs" = - ] && echo "boot.sh: running; console in $run/console.log, Ctrl-C stops"
+python3 -I "$here/console.py" "$run/console.sock" "$run/console.log" "$secs" "$@"
+echo "boot.sh: console log in $run/console.log"
