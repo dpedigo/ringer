@@ -23,7 +23,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::bus::Bus;
-use super::config;
+use super::{chime, config};
 use crate::camera::settings::{
     Change, Corner, DetectZone, Encoding, Image, IrMode, MotionZone, Overlay, Polygon, Sound,
 };
@@ -45,6 +45,18 @@ pub struct Applied {
     pub image: Option<Image>,
 }
 
+impl Applied {
+    fn record(&mut self, note: String, r: Result<()>) {
+        match r {
+            Ok(()) => {
+                tracing::info!("reolink: set {note}");
+                self.set.push(note);
+            }
+            Err(e) => self.failed.push(format!("{note}: {e:#}")),
+        }
+    }
+}
+
 /// Read what `change` touches from the camera and set what differs.
 pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
     let mut out = Applied::default();
@@ -63,6 +75,13 @@ pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
         Change::Sound(s) => {
             let led = cfg(bus, "PowerLed").await?;
             let audio = cfg(bus, "AudioCfg").await?;
+            if let Some(on) = s.chime {
+                match chime::set_button(bus, on).await {
+                    Ok(Some(note)) => out.record(note, Ok(())),
+                    Ok(None) => {}
+                    Err(e) => out.record("chime button ring".into(), Err(e)),
+                }
+            }
             plan_sound(s, &led, &audio)
         }
         Change::Name(n) => plan_name(n, &cfg(bus, "DevName").await?),
@@ -86,25 +105,14 @@ pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
             };
             if want != cur {
                 let note = format!("AiCfg detect_type {want} (was {cur})");
-                match config::set_detect_type(bus, want).await {
-                    Ok(()) => {
-                        tracing::info!("reolink: set {note}");
-                        out.set.push(note);
-                    }
-                    Err(e) => out.failed.push(format!("{note}: {e:#}")),
-                }
+                out.record(note, config::set_detect_type(bus, want).await);
             }
             steps
         }
     };
     for s in steps {
-        match config::set(bus, s.key, &s.obj).await {
-            Ok(()) => {
-                tracing::info!("reolink: set {}", s.note);
-                out.set.push(s.note);
-            }
-            Err(e) => out.failed.push(format!("{}: {e:#}", s.note)),
-        }
+        let r = config::set(bus, s.key, &s.obj).await;
+        out.record(s.note, r);
     }
     Ok(out)
 }
@@ -387,7 +395,8 @@ pub fn plan_osd(o: &Overlay, cam: &Value) -> Vec<Step> {
 }
 
 /// Sound -> status light: PowerLed.eDoorbellLightState On/Off (state stays);
-/// speaker volume -> AudioCfg.volume; chime -> AudioCfg.visitorLoudspeaker.
+/// speaker volume -> AudioCfg.volume; chime -> AudioCfg.visitorLoudspeaker
+/// (and the paired chimes, `chime::set_button`).
 pub fn plan_sound(s: &Sound, led: &Value, audio: &Value) -> Vec<Step> {
     let mut l = Edit::new("PowerLed", led);
     if let Some(on) = s.status_light {

@@ -65,7 +65,7 @@ pub struct Sound {
     pub status_light: Option<bool>,
     /// Talk volume, 0..100; 0 is off.
     pub speaker_volume: Option<u8>,
-    /// A doorbell's own chime when pressed.
+    /// Whether a press rings: the doorbell's own speaker and its chimes.
     pub chime: Option<bool>,
 }
 

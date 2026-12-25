@@ -1,31 +1,35 @@
-//! The bridge's local Unix control socket: `ringer upgrade` and
-//! `ringer store-get` send requests to the running bridge over this
-//! socket, so the bridge uses its own bus connection instead of a second
-//! client registering as module 144.
+//! The bridge's local Unix control socket: `ringer upgrade`,
+//! `ringer store-get` and `ringer chime` send requests to the running bridge
+//! over this socket, so the bridge uses its own bus connection instead of a
+//! second client registering as module 144.
 //!
 //! The protocol is line-based: one request line, then reply lines.
 //! - `upgrade <absolute path>`: `progress <sent> <total> <percent>` lines,
 //!   then `ok` or `error <message>`.
 //! - `store-get <key>`: one JSON object line, or `error <message>`.
+//! - `chime <JSON array of arguments>`: `out <text>` lines, then `ok` or
+//!   `error <message>`.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::path::Path;
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{unix::OwnedWriteHalf, UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
 use super::bus::Bus;
+use super::chime;
 use super::config::{self, wait_connected};
 use super::store;
 use super::upgrade;
 
 pub const DEFAULT_CTL_SOCKET: &str = "/mnt/tmp/ringer/ctl.sock";
 
-/// `ringer store-get [--bus /dev/ROUT] [--ctl-socket ...] KEY...`: read
-/// the camera's bus config store (`store::get`) and print each object as JSON.
+// How a command reaches the camera (not a doc comment: clap would show it as
+// the command's help).
 #[derive(clap::Args, Debug)]
-pub struct StoreGetArgs {
+pub struct BridgeArgs {
     /// The camera's internal message bus socket (used only if no bridge is
     /// listening on --ctl-socket)
     #[arg(long, default_value = "/dev/ROUT")]
@@ -33,6 +37,14 @@ pub struct StoreGetArgs {
     /// The running bridge's local control socket
     #[arg(long, default_value = DEFAULT_CTL_SOCKET)]
     pub ctl_socket: String,
+}
+
+/// `ringer store-get [--bus /dev/ROUT] [--ctl-socket ...] KEY...`: read
+/// the camera's bus config store (`store::get`) and print each object as JSON.
+#[derive(clap::Args, Debug)]
+pub struct StoreGetArgs {
+    #[command(flatten)]
+    pub bridge: BridgeArgs,
     #[arg(required = true)]
     pub keys: Vec<String>,
 }
@@ -43,12 +55,12 @@ pub async fn store_get(args: StoreGetArgs) -> Result<Vec<Value>> {
     let mut direct = None;
     let mut values = Vec::with_capacity(args.keys.len());
     for key in &args.keys {
-        if let Some(v) = get_via_ctl(&args.ctl_socket, key).await? {
+        if let Some(v) = get_via_ctl(&args.bridge.ctl_socket, key).await? {
             values.push(v);
             continue;
         }
         if direct.is_none() {
-            direct = Some(config::connect(&args.bus, config::BUS_WAIT).await?);
+            direct = Some(config::connect(&args.bridge.bus, config::BUS_WAIT).await?);
         }
         let bus = direct.as_ref().unwrap();
         values.push(store::get(bus, key, &json!({})).await?);
@@ -57,33 +69,49 @@ pub async fn store_get(args: StoreGetArgs) -> Result<Vec<Value>> {
 }
 
 async fn get_via_ctl(socket: &str, key: &str) -> Result<Option<Value>> {
-    let Some(mut s) = connect_if_running(socket).await? else {
+    let Some(text) = request(socket, &format!("store-get {key}"), |l| Some(l.to_string())).await?
+    else {
         return Ok(None);
     };
-    let request = format!("store-get {key}\n");
-    s.write_all(request.as_bytes())
-        .await
-        .context("sending the store-get request")?;
-    s.shutdown().await.context("closing the control request")?;
-    let mut r = BufReader::new(s);
-    let mut line = String::new();
-    let n = r
-        .read_line(&mut line)
-        .await
-        .context("reading the control socket")?;
-    if n == 0 {
-        bail!("control socket {socket} closed without a result");
-    }
-    let text = line.trim_end_matches(['\r', '\n']);
-    if let Some(msg) = text.strip_prefix("error ") {
-        bail!("{msg}");
-    }
-    let v = serde_json::from_str(text)
+    let v = serde_json::from_str(&text)
         .with_context(|| format!("control socket {socket} returned invalid JSON: {text}"))?;
     Ok(Some(v))
 }
 
-pub async fn connect_if_running(socket: &str) -> Result<Option<UnixStream>> {
+/// Send one request line to a running bridge and pass each reply line to
+/// `on_line` until it returns a result; an `error` line is passed on too, then
+/// fails the request. Ok(None) if no bridge is listening, so the caller can
+/// use the bus.
+pub async fn request<T>(
+    socket: &str,
+    line: &str,
+    mut on_line: impl FnMut(&str) -> Option<T>,
+) -> Result<Option<T>> {
+    let Some(mut s) = connect_if_running(socket).await? else {
+        return Ok(None);
+    };
+    s.write_all(format!("{line}\n").as_bytes())
+        .await
+        .context("sending the control request")?;
+    s.shutdown().await.context("closing the control request")?;
+    let mut lines = BufReader::new(s).lines();
+    while let Some(text) = lines
+        .next_line()
+        .await
+        .context("reading the control socket")?
+    {
+        let done = on_line(&text);
+        if let Some(msg) = text.strip_prefix("error ") {
+            bail!("{msg}");
+        }
+        if done.is_some() {
+            return Ok(done);
+        }
+    }
+    bail!("control socket {socket} closed without a result")
+}
+
+async fn connect_if_running(socket: &str) -> Result<Option<UnixStream>> {
     match UnixStream::connect(socket).await {
         Ok(s) => Ok(Some(s)),
         Err(e)
@@ -98,7 +126,7 @@ pub async fn connect_if_running(socket: &str) -> Result<Option<UnixStream>> {
     }
 }
 
-async fn send_line<W: AsyncWrite + Unpin>(w: &mut W, line: &str) -> std::io::Result<()> {
+async fn send_line(w: &mut OwnedWriteHalf, line: &str) -> std::io::Result<()> {
     w.write_all(line.as_bytes()).await?;
     w.write_all(b"\n").await
 }
@@ -139,71 +167,64 @@ async fn handle_ctl(stream: UnixStream, bus: Bus) -> Result<()> {
         return Ok(());
     }
     let line = line.trim_end_matches(['\r', '\n']);
-    if let Some(rest) = line.strip_prefix("store-get ") {
-        let key = rest.trim();
-        if key.is_empty() {
-            let _ = send_line(&mut w, "error expected: store-get <key>").await;
-            return Ok(());
-        }
-        let res = async {
-            wait_connected(&bus).await?;
-            store::get(&bus, key, &json!({})).await
-        }
-        .await;
-        match res {
-            Ok(v) => match serde_json::to_string(&v) {
-                Ok(s) => {
-                    let _ = send_line(&mut w, &s).await;
-                }
-                Err(e) => {
-                    let _ = send_line(&mut w, &format!("error {e:#}")).await;
-                }
-            },
-            Err(e) => {
-                let msg = format!("{e:#}").replace(['\n', '\r'], " ");
-                let _ = send_line(&mut w, &format!("error {msg}")).await;
-            }
-        }
-        return Ok(());
-    }
-    let Some(rest) = line.strip_prefix("upgrade ") else {
-        let _ = send_line(&mut w, "error expected: upgrade <path> or store-get <key>").await;
-        return Ok(());
+    let res = match line.split_once(' ') {
+        Some(("store-get", key)) => store_get_request(&bus, key.trim()).await,
+        Some(("chime", args)) => chime_request(&bus, args, &mut w).await,
+        Some(("upgrade", path)) => upgrade_request(&bus, Path::new(path), &mut w).await,
+        _ => Err(anyhow!(
+            "expected: upgrade <path>, store-get <key> or chime <args>"
+        )),
     };
-    let path = std::path::PathBuf::from(rest);
-    if !path.is_absolute() || rest.is_empty() {
-        let _ = send_line(&mut w, "error path must be absolute").await;
-        return Ok(());
-    }
-    if let Err(e) = upgrade::wait_connected(&bus).await {
-        let _ = send_line(&mut w, &format!("error {e:#}")).await;
-        return Ok(());
-    }
-    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, u64, u32)>();
-    let writer = tokio::spawn(async move {
-        while let Some((sent, total, percent)) = rx.recv().await {
-            if send_line(&mut w, &format!("progress {sent} {total} {percent}"))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        w
-    });
-    let res = upgrade::stage_progress(&bus, &path, move |sent, total, percent| {
-        let _ = tx.send((sent, total, percent));
-    })
-    .await;
-    let mut w = writer.await.context("control socket writer")?;
-    match res {
-        Ok(()) => {
-            let _ = send_line(&mut w, "ok").await;
-        }
-        Err(e) => {
-            let msg = format!("{e:#}").replace(['\n', '\r'], " ");
-            let _ = send_line(&mut w, &format!("error {msg}")).await;
-        }
-    }
+    let last =
+        res.unwrap_or_else(|e| format!("error {}", format!("{e:#}").replace(['\n', '\r'], " ")));
+    let _ = send_line(&mut w, &last).await;
     Ok(())
+}
+
+// Each request returns its last reply line.
+
+async fn store_get_request(bus: &Bus, key: &str) -> Result<String> {
+    ensure!(!key.is_empty(), "expected: store-get <key>");
+    wait_connected(bus).await?;
+    Ok(store::get(bus, key, &json!({})).await?.to_string())
+}
+
+async fn chime_request(bus: &Bus, args: &str, w: &mut OwnedWriteHalf) -> Result<String> {
+    let cmd = chime::ChimeCommand::from_line(args)?;
+    relay(w, |tx| async move {
+        chime::execute(bus, &cmd, |l| {
+            let _ = tx.send(format!("out {l}"));
+        })
+        .await
+    })
+    .await
+}
+
+async fn upgrade_request(bus: &Bus, path: &Path, w: &mut OwnedWriteHalf) -> Result<String> {
+    ensure!(path.is_absolute(), "path must be absolute");
+    upgrade::wait_connected(bus).await?;
+    relay(w, |tx| async move {
+        upgrade::stage_progress(bus, path, |sent, total, percent| {
+            let _ = tx.send(format!("progress {sent} {total} {percent}"));
+        })
+        .await
+    })
+    .await
+}
+
+/// Run a request, sending on the reply lines it produces. It runs to the end
+/// even if the client goes away: pairing mode must be left again, and an
+/// upgrade finished.
+async fn relay<F: Future<Output = Result<()>>>(
+    w: &mut OwnedWriteHalf,
+    run: impl FnOnce(mpsc::UnboundedSender<String>) -> F,
+) -> Result<String> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let send = async {
+        while let Some(l) = rx.recv().await {
+            let _ = send_line(w, &l).await;
+        }
+    };
+    tokio::join!(run(tx), send).0?;
+    Ok("ok".into())
 }

@@ -170,7 +170,7 @@ ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1
   exact frames. `dog` needs animal detection on (Protect's setting);
   `package` never reports on this firmware.
 - Not modelled, so only the real camera can verify them: audio input, the
-  button and chime (the th1520 companion chip), Wi-Fi (the network is
+  button, the Reolink Chime's radio, Wi-Fi (the network is
   `eth0`), face boxes.
 
 ## The real camera

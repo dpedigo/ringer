@@ -32,6 +32,21 @@ process unit runs 2-plane SHDR. Replacing `device` would mean rebuilding
 against Novatek's closed HDAL with per-sensor ISP tuning and no access to
 the AI models.
 
+**Board versions.** The device tree's `/bc_info/board_id` (the bench camera's
+is 2, though the device tree in its image says 0):
+
+- 0 and 1: `start_app` loads a `th1520` audio input processor on `ttyS2`.
+- 0: `device` pulls GPIO 132 low for 3 s after each press; what it drives is
+  unknown.
+- Others: holding the button for 3 s starts chime pairing instead, and GPIO 132
+  stays high.
+
+The button is GPIO 9, active low, polled by `device`. Nothing found drives a
+wired chime: `support_wired_chime_detect` isn't set in this model's `dvr.xml`,
+and Reolink has the wired chime bypassed. The Reolink Chime's radio is in
+`bridge/src/reolink/chime.rs`; `alarmcenter` also updates the firmware of the
+CC1311 and of paired chimes from `/mnt/app/sub1g`.
+
 A microSD card inserted after boot needs `modprobe mmc_na51055` before
 `/mnt/sda` mounts: `S99` loads the driver only at boot, and only when GPIO
 171 is 0.
@@ -62,7 +77,7 @@ starts the stock processes from `/mnt/app`:
 |---|---|
 | router | message bus, config store, `/dev/watchdog` |
 | device | sensor, ISP, encoder, audio, AI, NTP, Wi-Fi, talk playback |
-| alarmcenter | PIR, chime radio, doorbell button, AI alarms |
+| alarmcenter | PIR, chime radio, alarms on motion, AI and the button |
 | rtsp | live555 RTSP server |
 | nginx + cgiserver.cgi | HTTP API and web UI |
 | netserver | Baichuan for the Reolink app (TCP 9000, UDP 2000, 2018 and an ephemeral port): preview, playback, settings, talk, firmware upload, Wi-Fi provisioning |

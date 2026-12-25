@@ -410,6 +410,72 @@ async fn wifi_config_over_bus() {
     .await;
 }
 
+/// Protect's ring volume switches a paired chime's button rule in the stock
+/// router's config store, and the stock cgiserver's GetDingDongCfg reads the
+/// struct the way `chime.rs` lays it out.
+#[tokio::test]
+async fn chime_rules_over_bus() {
+    common::sandbox::run(
+        "chime_rules_over_bus",
+        Opts {
+            cgiserver: true,
+            ..Default::default()
+        },
+        |ctx| async move {
+            use ringer::reolink::{chime, le};
+            let bus = config::connect(&ctx.bus, STEP).await.unwrap();
+            assert_eq!(
+                chime::set_button(&bus, false).await.unwrap(),
+                None,
+                "no chime is paired: nothing to change"
+            );
+
+            // A paired chime, with a different tune for each rule.
+            let mut cfg = store::read(&bus, &chime::CONFIG).await.unwrap();
+            let id = 1066941247u32;
+            le::put(&mut cfg, 4, id).unwrap();
+            for rule in 0..6usize {
+                let at = 40 + rule * 8;
+                le::put(&mut cfg, at, 1).unwrap();
+                le::put(&mut cfg, at + 4, rule as u32 + 1).unwrap();
+            }
+            store::write(&bus, &chime::CONFIG, cfg).await.unwrap();
+
+            let api_base = ctx.api.clone().unwrap();
+            let mut client = Client::new(&api_base, "admin", "").unwrap();
+            for on in [false, true] {
+                assert!(chime::set_button(&bus, on).await.unwrap().is_some());
+                let deadline = tokio::time::Instant::now() + STEP;
+                let chime = loop {
+                    let v = client.get("GetDingDongCfg", json!({})).await.unwrap();
+                    let c = v["DingDongCfg"]["pairedlist"][0].clone();
+                    if c["type"]["visitor"]["switch"] == i64::from(on) {
+                        println!("GetDingDongCfg: {c}");
+                        break c;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "button rule not {on}: {v}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                };
+                assert_eq!(chime["ringId"], id);
+                // The other rules, and the button's tune, are left alone.
+                assert_eq!(chime["type"]["visitor"]["musicId"], 1);
+                for (event, tune) in [("people", 2), ("md", 4), ("vehicle", 5), ("dogcat", 6)] {
+                    let rule = &chime["type"][event];
+                    if !rule.is_null() {
+                        assert_eq!(rule["switch"], 1, "{event}: {chime}");
+                        assert_eq!(rule["musicId"], tune, "{event}: {chime}");
+                    }
+                }
+                assert!(!chime["type"]["people"].is_null(), "{chime}");
+            }
+        },
+    )
+    .await;
+}
+
 /// `ai.cfg` `detect_type` bit 22 (dog/cat) is set when Protect's smart-detect
 /// settings have an animal zone and cleared when they don't, leaving the other
 /// bits and the rest of the AI config as read. The stock router stores and

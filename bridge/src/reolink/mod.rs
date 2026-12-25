@@ -9,6 +9,7 @@
 
 pub mod adpcm;
 pub mod bus;
+pub mod chime;
 pub mod config;
 pub mod ctl;
 pub mod le;

@@ -44,11 +44,11 @@
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::bus::Bus;
-use super::ctl::{connect_if_running, DEFAULT_CTL_SOCKET};
+use super::ctl::{self, DEFAULT_CTL_SOCKET};
 use super::store::AUTO;
 
 const MSG_UPDATE_PREPARE: u32 = 23001;
@@ -106,34 +106,12 @@ pub async fn cli(args: UpgradeArgs) -> Result<()> {
 /// Ask a running bridge to do the upgrade over its control socket. Returns
 /// Ok(false) if no bridge is listening there, so the caller can use the bus.
 async fn try_ctl(socket: &str, path: &Path) -> Result<bool> {
-    let Some(mut s) = connect_if_running(socket).await? else {
-        return Ok(false);
-    };
-    let request = format!("upgrade {}\n", path.display());
-    s.write_all(request.as_bytes())
-        .await
-        .context("sending the upgrade request")?;
-    s.shutdown().await.context("closing the control request")?;
-    let mut r = BufReader::new(s);
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let n = r
-            .read_line(&mut line)
-            .await
-            .context("reading the control socket")?;
-        if n == 0 {
-            bail!("control socket {socket} closed without a result");
-        }
-        let text = line.trim_end_matches(['\r', '\n']);
-        println!("{text}");
-        if text == "ok" {
-            return Ok(true);
-        }
-        if let Some(msg) = text.strip_prefix("error ") {
-            bail!("{msg}");
-        }
-    }
+    let done = ctl::request(socket, &format!("upgrade {}", path.display()), |l| {
+        println!("{l}");
+        (l == "ok").then_some(())
+    })
+    .await?;
+    Ok(done.is_some())
 }
 
 /// Wait for the bus; longer than a config call, as `upgrade` from the

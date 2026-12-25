@@ -1,6 +1,6 @@
 //! Little-endian fields in the firmware's structs and messages. The `_at`
-//! readers panic past the end (callers have checked the length); `get` and
-//! `put` fail instead, for payloads that may be short.
+//! readers and `cstr` panic past the end (callers have checked the length);
+//! `get` and `put` fail instead, for payloads that may be short.
 
 use anyhow::{Context, Result};
 
@@ -30,6 +30,13 @@ pub fn put(b: &mut [u8], at: usize, v: u32) -> Result<()> {
         .with_context(|| format!("field at {at} past the end ({len} bytes)"))?;
     w.copy_from_slice(&v.to_le_bytes());
     Ok(())
+}
+
+/// The text in a `len`-byte field, up to its first NUL.
+pub fn cstr(b: &[u8], off: usize, len: usize) -> String {
+    let s = &b[off..off + len];
+    let end = s.iter().position(|&c| c == 0).unwrap_or(len);
+    String::from_utf8_lossy(&s[..end]).into_owned()
 }
 
 #[cfg(test)]

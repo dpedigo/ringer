@@ -1501,7 +1501,8 @@ mod tests {
 #[cfg(test)]
 pub mod fake_router {
     use super::*;
-    use tokio::net::UnixListener;
+    use std::future::Future;
+    use tokio::net::{unix::OwnedReadHalf, UnixListener};
 
     /// What the bridge sent to module 105.
     #[derive(Default, Debug)]
@@ -1522,6 +1523,38 @@ pub mod fake_router {
         match rx {
             Some(rx) => rx.recv().await,
             None => std::future::pending().await,
+        }
+    }
+
+    async fn accept(path: &std::path::Path) -> Result<(OwnedReadHalf, Writer)> {
+        let (s, _) = UnixListener::bind(path)?.accept().await?;
+        let (r, w) = s.into_split();
+        let w = Writer {
+            w,
+            seq: 0,
+            log: None,
+        };
+        Ok((r, w))
+    }
+
+    /// Serve one connection on `path`, answering each request to a module with
+    /// `answer(to, msg, data)`: the ack's `ret` and data, or None for no ack.
+    pub async fn serve_answers<F: Future<Output = Option<(i32, Vec<u8>)>>>(
+        path: std::path::PathBuf,
+        mut answer: impl FnMut(u32, u32, &[u8]) -> F,
+    ) -> Result<()> {
+        let (mut r, mut w) = accept(&path).await?;
+        loop {
+            let f = read_frame(&mut r).await?;
+            let reply = match f.to {
+                ROUTER => Some((0, Vec::new())),
+                to => answer(to, f.msg, &f.data).await,
+            };
+            if let (Some((ret, data)), FLAG_REQUEST) = (reply, f.flag) {
+                let mut ack = Frame::ack_for(&f);
+                (ack.ret, ack.data) = (ret, data);
+                w.send(&ack).await?;
+            }
         }
     }
 
@@ -1551,14 +1584,7 @@ pub mod fake_router {
         mut press: mpsc::UnboundedReceiver<()>,
         mut extra: Option<mpsc::UnboundedReceiver<Frame>>,
     ) -> Result<()> {
-        let l = UnixListener::bind(&path)?;
-        let (s, _) = l.accept().await?;
-        let (mut r, w) = s.into_split();
-        let mut w = Writer {
-            w,
-            seq: 0,
-            log: None,
-        };
+        let (mut r, mut w) = accept(&path).await?;
         loop {
             let f = tokio::select! {
                 f = read_frame(&mut r) => f?,

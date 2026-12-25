@@ -36,6 +36,8 @@ rings and audio to Protect as well.
 
 - **Video:** live view and recording in all three qualities, with audio
 - **Doorbell:** rings, and two-way talk from the web UI and the phone app
+- **Reolink Chime:** rings when the button is pressed, and can play its own tunes
+  for people, vehicles, animals and motion ([below](#reolink-chime))
 - **Detections:** motion, people, vehicles and animals, with motion and smart
   detection zones and their sensitivity
 - **Internal Storage:** recording to the camera's microSD card (always, on
@@ -121,6 +123,35 @@ to Protect, open
 `https://<console>/proxy/protect/api/cameras/manage-payload`. Put its `token`
 (valid for about 60 minutes) and the console's address in the config, as `token`
 and `host`.
+
+## Reolink Chime
+
+A Reolink Chime that came with the doorbell is already paired: plug it in and it
+rings when someone presses the button. It talks to the doorbell by its own
+radio, so it doesn't need the network or Protect.
+
+Setting the ring volume to 0 in Protect stops the button from ringing the chime
+as well as the doorbell. Any other volume turns both back on; the chime has its
+own volume.
+
+Everything else is a command on the doorbell, over
+[SSH](#troubleshooting):
+
+```sh
+ringer chime list                    # paired chimes, their settings and tunes
+ringer chime ring                    # ring it now; --tune picks another tune
+ringer chime set --volume 2          # 0 to 4; also --led on|off, --name "Hall"
+ringer chime tune button moonlight   # the tune for a press
+ringer chime tune person pianokey    # ring for people too; "off" stops it
+ringer chime pair                    # then put the chime in pairing mode
+ringer chime remove <id>             # the id from "list"
+```
+
+`ringer chime tune --help` lists the events and tunes. The doorbell can have up
+to five chimes; with more than one, say which with `--id`. The tunes for people,
+vehicles, animals and motion are separate from Protect's ring volume.
+
+A doorbell's existing mechanical chime isn't supported.
 
 ## Update the bridge
 

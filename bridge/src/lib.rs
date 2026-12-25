@@ -70,6 +70,7 @@ pub enum Command {
     /// Read the camera's bus config store and print each object as JSON
     #[command(name = "store-get")]
     StoreGet(reolink::ctl::StoreGetArgs),
+    Chime(reolink::chime::ChimeArgs),
 }
 
 #[derive(Parser, Debug, Clone)]

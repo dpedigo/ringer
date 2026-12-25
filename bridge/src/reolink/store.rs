@@ -365,8 +365,7 @@ pub fn decode(kind: Kind, b: &[u8], off: usize) -> Result<Value> {
             let s = b
                 .get(off..off + n)
                 .context("field past the end of the struct")?;
-            let end = s.iter().position(|&c| c == 0).unwrap_or(n);
-            json!(String::from_utf8_lossy(&s[..end]))
+            json!(le::cstr(s, 0, n))
         }
         Kind::Grid => {
             ensure!(
@@ -596,6 +595,21 @@ pub async fn write(bus: &Bus, f: &Family, data: Vec<u8>) -> Result<Vec<u8>> {
     Ok(a.data)
 }
 
+/// Change a family's struct, writing it only if `change` changed it.
+pub async fn edit(
+    bus: &Bus,
+    f: &Family,
+    change: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let was = read(bus, f).await?;
+    let mut data = was.clone();
+    change(&mut data)?;
+    if data != was {
+        write(bus, f, data).await?;
+    }
+    Ok(())
+}
+
 fn cmd(key: &str) -> Option<&'static Cmd> {
     CMDS.iter().find(|c| c.key == key)
 }
@@ -738,12 +752,6 @@ impl DeviceInfo {
 
 const DVR_XML: &str = "/mnt/app/dvr.xml";
 
-fn cstr(b: &[u8], off: usize, len: usize) -> String {
-    let s = &b[off..off + len];
-    let end = s.iter().position(|&c| c == 0).unwrap_or(len);
-    String::from_utf8_lossy(&s[..end]).into_owned()
-}
-
 fn dvr_attr(xml: &str, key: &str) -> Option<String> {
     let pat = format!("{key}=\"");
     for (i, _) in xml.match_indices(&pat) {
@@ -820,7 +828,7 @@ async fn read_or_notify(bus: &Bus, f: &Family) -> Result<Vec<u8>> {
 /// The camera's own name (`DEV_NAME`), trimmed. Empty if the camera has none.
 pub async fn device_name(bus: &Bus) -> Result<String> {
     let name = read_or_notify(bus, &DEV_NAME).await?;
-    Ok(cstr(&name, 0, 32).trim().to_string())
+    Ok(le::cstr(&name, 0, 32).trim().to_string())
 }
 
 pub async fn device_info(bus: &Bus) -> Result<DeviceInfo> {
@@ -831,15 +839,15 @@ pub async fn device_info(bus: &Bus) -> Result<DeviceInfo> {
     let model = dvr_attr(&dvr, "display_type_info").unwrap_or_default();
     let supported_ai = dvr_ai_types(&dvr);
     Ok(DeviceInfo {
-        name: cstr(&name, 0, 32),
+        name: le::cstr(&name, 0, 32),
         model,
-        hardware_version: cstr(&ver, 0x00, 32),
-        build_day: cstr(&ver, 0x40, 32),
-        detail: cstr(&ver, 0x60, 32),
-        serial: cstr(&ver, 0x80, 32),
-        firmware_version: cstr(&ver, 0xe0, 32),
-        cfg_version: cstr(&ver, 0x140, 32),
-        item_no: cstr(&ver, 0x160, 32),
+        hardware_version: le::cstr(&ver, 0x00, 32),
+        build_day: le::cstr(&ver, 0x40, 32),
+        detail: le::cstr(&ver, 0x60, 32),
+        serial: le::cstr(&ver, 0x80, 32),
+        firmware_version: le::cstr(&ver, 0xe0, 32),
+        cfg_version: le::cstr(&ver, 0x140, 32),
+        item_no: le::cstr(&ver, 0x160, 32),
         channel_count: u32::from(info[0]),
         audio_num: u32::from(info[2]),
         b485: u32::from(info[3]),
