@@ -40,7 +40,10 @@ engine=$(command -v podman || command -v docker) || die "needs podman or docker"
 case "$image" in
     build)
         file="$fw/image/Containerfile"
-        inputs=("$file" "$fw/requirements.txt") ;;
+        inputs=("$file" "$fw/requirements.txt")
+        # cargo's: podman's network helper looks for libraries in
+        # the directories it names, and SELinux reports each try.
+        unset LD_LIBRARY_PATH ;;
     qemu)
         file="$fw/qemu/Containerfile"
         inputs=("$file" "$fw/requirements.txt" "$fw/sandbox/mtdshim.c")
