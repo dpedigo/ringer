@@ -7,7 +7,10 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Copy)]
 pub struct Ports {
@@ -182,13 +185,46 @@ fn try_lock(f: File) -> Option<File> {
     f.try_lock().is_ok().then_some(f)
 }
 
+/// How long to wait for something the camera does in a second or two: an
+/// emulated one has little CPU to spare.
+pub const SLOW: Duration = Duration::from_secs(60);
+
+/// CPU threads an emulator slot takes: up to three used, and some left over.
+const SLOT_CPUS: f64 = 5.0;
+/// CPU threads an emulator uses, about.
+const EMULATOR_CPUS: f64 = 2.5;
+
+/// How many CPU threads nothing used over the last second; None without a
+/// /proc/stat.
+fn idle_cpus() -> Option<f64> {
+    let read = || {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let t: Vec<f64> = stat
+            .lines()
+            .next()?
+            .split_whitespace()
+            .skip(1)
+            .take(8) // the rest is counted in these
+            .map_while(|v| v.parse().ok())
+            .collect();
+        Some((t.get(3)? + t.get(4)?, t.iter().sum::<f64>()))
+    };
+    let (idle, total) = read()?;
+    std::thread::sleep(Duration::from_secs(1));
+    let (idle2, total2) = read()?;
+    let cpus = std::thread::available_parallelism().ok()?.get() as f64;
+    Some((idle2 - idle) / (total2 - total).max(1.0) * cpus)
+}
+
 /// Wait for one of this machine's emulator slots, shared by every test process.
-/// An emulator takes up to three CPUs, and one short of CPU misses the tests'
-/// timeouts. `REOLINK_EMU_JOBS` sets how many there are.
+/// One short of CPU misses the tests' timeouts, so there are as many as fit
+/// next to what else is running, and always one. `REOLINK_EMU_JOBS` sets how
+/// many there are.
 fn emulator_slot() -> File {
-    let jobs = match std::env::var("REOLINK_EMU_JOBS") {
-        Ok(v) => v.parse().expect("REOLINK_EMU_JOBS is a number"),
-        Err(_) => std::thread::available_parallelism().map_or(1, |n| n.get() / 5),
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (jobs, fixed) = match std::env::var("REOLINK_EMU_JOBS") {
+        Ok(v) => (v.parse().expect("REOLINK_EMU_JOBS is a number"), true),
+        Err(_) => ((threads as f64 / SLOT_CPUS) as usize, false),
     };
     let uid = unsafe { libc::getuid() };
     let slot = |n: usize| {
@@ -197,11 +233,22 @@ fn emulator_slot() -> File {
     };
     let mut told = false;
     loop {
-        if let Some(f) = (0..jobs.max(1)).find_map(|n| try_lock(slot(n))) {
+        let fit = match idle_cpus() {
+            Some(idle) if !fixed => {
+                let running = (0..jobs).filter(|&n| try_lock(slot(n)).is_none()).count();
+                let free = idle + running as f64 * EMULATOR_CPUS;
+                jobs.min((free / SLOT_CPUS) as usize)
+            }
+            _ => jobs,
+        };
+        if let Some(f) = (0..fit.max(1)).find_map(|n| try_lock(slot(n))) {
             return f;
         }
         if !told {
-            eprintln!("waiting for another emulator test to end");
+            eprintln!(
+                "waiting for another emulator test to end, or for free CPUs \
+                 (REOLINK_EMU_JOBS=<n> runs n at a time regardless)"
+            );
             told = true;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -282,6 +329,7 @@ fn ssh_cmd(key: &Path, port: u16, cmd: &str) -> Option<String> {
     // `timeout`: qemu's host forward accepts TCP before the guest's
     // dropbear listens, so ssh would otherwise wait for a banner for a
     // long time and never retry.
+    let control = std::env::temp_dir().join(format!("ringer-ssh-{port}"));
     let out = Command::new("timeout")
         .args([
             "20",
@@ -298,11 +346,24 @@ fn ssh_cmd(key: &Path, port: u16, cmd: &str) -> Option<String> {
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=2",
+            // One connection for all of a test's commands: a login takes the
+            // busy guest seconds, and the tests poll its log.
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ControlPersist=yes",
+            "-o",
+            &format!("ControlPath={}", control.display()),
+            // Gives up a connection from before the camera reset.
+            "-o",
+            "ServerAliveInterval=5",
             "-p",
             &port.to_string(),
             "root@127.0.0.1",
             cmd,
         ])
+        // The connection outlives the command, and would keep a pipe open.
+        .stderr(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -471,11 +532,45 @@ impl Emu {
         }
     }
 
-    pub fn bridge_log(&self) -> String {
+    /// The bridge's log; None when the camera doesn't answer.
+    fn try_bridge_log(&self) -> Option<String> {
         // The bridge keeps its current log plus the one before it; include
         // the old file first so markers survive a rotation.
         self.ssh("cat /mnt/tmp/ringer/previous /mnt/tmp/ringer/current 2>/dev/null; true")
-            .unwrap_or_default()
+    }
+
+    /// The bridge's log, empty when the camera doesn't answer for a minute
+    /// (one unanswered try would make a test count too few lines).
+    pub fn bridge_log(&self) -> String {
+        let deadline = Instant::now() + SLOW;
+        loop {
+            if let Some(log) = self.try_bridge_log() {
+                return log;
+            }
+            if Instant::now() >= deadline {
+                eprintln!("the emulator doesn't answer SSH: no bridge log");
+                return String::new();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    /// Keep the bridge's logs, and what its threads were doing, next to the
+    /// console log.
+    fn save_bridge_state(&self) {
+        const STATE: &str = "date; uptime; \
+            for t in /proc/$(pidof ringer)/task/*; do \
+            cat $t/stat; cat $t/wchan; echo; done; \
+            cat /mnt/tmp/ringer/previous /mnt/tmp/ringer/current 2>/dev/null; true";
+        let Some(out) = self.ssh(STATE) else {
+            eprintln!("the emulator doesn't answer SSH: bridge log not kept");
+            return;
+        };
+        let path = self.log.with_file_name("bridge.log");
+        match std::fs::write(&path, out) {
+            Ok(()) => eprintln!("bridge log kept in {}", path.display()),
+            Err(e) => eprintln!("bridge log not kept: {e}"),
+        }
     }
 
     pub fn console_log(&self) -> String {
@@ -522,6 +617,10 @@ impl Drop for RunGuard {
 
 impl Drop for Emu {
     fn drop(&mut self) {
+        // The bridge logs to the camera's RAM, gone once the emulator stops.
+        if std::thread::panicking() {
+            self.save_bridge_state();
+        }
         if let Some(pid) = read_pid(&self.pidfile) {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
@@ -535,7 +634,7 @@ impl Drop for Emu {
 pub fn wait_log(emu: &Emu, what: &str, timeout: Duration, pred: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + timeout;
     loop {
-        let log = emu.bridge_log();
+        let log = emu.try_bridge_log().unwrap_or_default();
         if pred(&log) {
             return log;
         }
@@ -576,13 +675,115 @@ pub async fn adopt_and_hello(ports: Ports, protect: &FakeProtect) -> (String, Co
         .expect("adoption reply MAC")
         .to_string();
     assert_eq!(mac.len(), 12, "camera MAC: {mac}");
-    let mut c = tokio::time::timeout(Duration::from_secs(20), protect.accept())
+    let mut c = tokio::time::timeout(SLOW, protect.accept())
         .await
         .expect("timed out waiting for the bridge's Protect connection");
     let hello = c.recv("ubnt_avclient_hello").await;
     assert_eq!(hello["payload"]["mac"], mac);
     let agreement = c.request("ubnt_avclient_paramAgreement", json!({})).await;
     (mac, c, hello, agreement)
+}
+
+#[derive(Default)]
+pub struct MediaCounts {
+    pub video: AtomicU64,
+    pub keyframes: AtomicU64,
+    pub audio: AtomicU64,
+    pub bytes: AtomicU64,
+    pub connections: AtomicU64,
+}
+
+/// Accept stream connections and count complete extended-FLV video/keyframe
+/// and audio tags, across reconnects.
+pub fn spawn_media_drain(listener: tokio::net::TcpListener) -> Arc<MediaCounts> {
+    let counts = Arc::new(MediaCounts::default());
+    let c2 = counts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let c = c2.clone();
+            c.connections.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                let mut pending = Vec::new();
+                let mut started = false;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    c.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    pending.extend_from_slice(&buf[..n]);
+                    if !started {
+                        if pending.len() < 13 {
+                            continue;
+                        }
+                        assert_eq!(&pending[..3], b"FLV", "media stream is not FLV");
+                        pending.drain(..13);
+                        started = true;
+                    }
+                    let mut off = 0;
+                    while pending.len() >= off + 11 {
+                        let kind = pending[off];
+                        let size = u32::from_be_bytes([
+                            0,
+                            pending[off + 1],
+                            pending[off + 2],
+                            pending[off + 3],
+                        ]) as usize;
+                        let body_end = off + 11 + size;
+                        let end = body_end + 4 + 16;
+                        if pending.len() < end {
+                            break;
+                        }
+                        let body = &pending[off + 11..body_end];
+                        if kind == 9 {
+                            c.video.fetch_add(1, Ordering::Relaxed);
+                            if body.len() >= 2 && body[0] >> 4 == 1 && body[1] == 1 {
+                                c.keyframes.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if kind == 8 {
+                            c.audio.fetch_add(1, Ordering::Relaxed);
+                        }
+                        off = end;
+                    }
+                    if off > 0 {
+                        pending.drain(..off);
+                    }
+                }
+            });
+        }
+    });
+    counts
+}
+
+/// Start video1 to `media` from Protect's ChangeVideoSettings.
+pub async fn start_video(c: &mut Conn, media_port: u16, name: &str) {
+    let dest = format!("tcp://10.0.2.2:{media_port}");
+    let reply = c
+        .request(
+            "ChangeVideoSettings",
+            json!({
+                "audio": {"bitRate": 64000, "volume": 100},
+                "video": {
+                    "video1": {
+                        "fps": 15,
+                        "bitRateVbrMax": 5_000_000,
+                        "avSerializer": {
+                            "destinations": [dest],
+                            "parameters": {"streamName": name},
+                            "type": "extendedFlv"
+                        }
+                    }
+                }
+            }),
+        )
+        .await;
+    assert!(reply["video"]["video1"]["enabled"]
+        .as_bool()
+        .unwrap_or(false));
 }
 
 pub fn sp_populated(flash: &Path) -> bool {

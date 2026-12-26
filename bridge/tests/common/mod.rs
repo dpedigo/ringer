@@ -96,8 +96,9 @@ pub fn tail(s: &str, n: usize) -> String {
 
 pub const MAC: &str = "AABBCCDDEE7E";
 pub const TOKEN: &str = "fake-protect-adoption-token";
-/// How long any one step may take.
-pub const STEP: Duration = Duration::from_secs(10);
+/// How long any one step may take: most take milliseconds, but not in an
+/// emulated camera.
+pub const STEP: Duration = Duration::from_secs(30);
 
 pub fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -14,8 +14,8 @@
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, test_dir,
-    wait_bridge_ready, wait_log, Boot, Emu,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator,
+    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu,
 };
 use common::{repo_dir, FakeProtect};
 use serde_json::{json, Value};
@@ -210,6 +210,23 @@ async fn start_scene(dir: &Path, pak: &Path, scene: &Path) -> (Emu, common::Conn
     (emu, c, hello)
 }
 
+/// `x1, y1, x2, y2` in the 544x416 AI frame of the person in the two pictures
+/// of scenes/person.
+const FRAME_PERSON: [[u32; 4]; 2] = [[190, 60, 427, 364], [41, 60, 278, 364]];
+
+const FRAME_BOXES_LOG: &str = "/mnt/tmp/ai-boxes.log";
+const FRAME_BOXES_SECS: u64 = 60;
+
+/// `obj`'s boxes in what `ringer ai-boxes` printed.
+fn frame_boxes(log: &str, obj: &str) -> Vec<Vec<u32>> {
+    log.lines()
+        .filter_map(|l| l.split_once("AI boxes [")?.1.split_once(']'))
+        .flat_map(|(boxes, _)| boxes.split("; "))
+        .filter_map(|b| b.strip_prefix(obj)?.trim_start().split(' ').next())
+        .map(|b| b.split([',', '-']).filter_map(|v| v.parse().ok()).collect())
+        .collect()
+}
+
 fn scene_dir(repo: &Path, name: &str) -> PathBuf {
     repo.join("firmware/qemu/scenes").join(name)
 }
@@ -239,6 +256,64 @@ async fn emulated_scene_person_reaches_protect() {
         "Protect box {coord:?} is not near the person in either scene frame ({expected:?})"
     );
     println!("emulated scene person box on Protect: {coord:?}");
+
+    // The main stream's frame headers carry the same boxes, and follow the
+    // person between the two pictures.
+    // Only the lines needed are fetched: with the AI running the emulated
+    // camera takes longer to send the whole log than `Emu::ssh` waits.
+    emu.ssh_async(&format!(
+        "/usr/bin/ringer ai-boxes {FRAME_BOXES_SECS} > {FRAME_BOXES_LOG} 2>&1 < /dev/null &"
+    ))
+    .await
+    .expect("starting ringer ai-boxes");
+    let deadline = Instant::now() + Duration::from_secs(FRAME_BOXES_SECS + 90);
+    let log = loop {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let log = emu
+            .ssh_async(&format!("cat {FRAME_BOXES_LOG}"))
+            .await
+            .unwrap_or_default();
+        if log.contains(" done frames=") {
+            break log;
+        }
+        assert!(Instant::now() < deadline, "ringer ai-boxes: {log:?}");
+    };
+    println!("{log}");
+    let bus = emu
+        .ssh_async("grep msg=8011 /mnt/tmp/ringer/current | tail -n 20")
+        .await;
+    println!("{}", bus.unwrap_or_default());
+    let boxes = frame_boxes(&log, "Person");
+    for e in FRAME_PERSON {
+        assert!(
+            boxes.iter().any(|b| box_close(b, e, 25)),
+            "no frame header box near {e:?}: {boxes:?}"
+        );
+    }
+
+    // With the main stream read, they move the person in Protect too.
+    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let media_port = media.local_addr().unwrap().port();
+    spawn_media_drain(media);
+    start_video(&mut c, media_port, "scene-person").await;
+    for e in expected {
+        let m = c
+            .recv_where_timeout(
+                &format!("the person moving to {e:?} with the detector's score"),
+                Duration::from_secs(120),
+                |m| {
+                    let d = &m["payload"]["descriptors"][0];
+                    let coord: Vec<u32> =
+                        serde_json::from_value(d["coord"].clone()).unwrap_or_default();
+                    m["functionName"] == "EventSmartDetect"
+                        && m["payload"]["edgeType"] == "moving"
+                        && d["confidenceLevel"].as_u64().is_some_and(|s| s > 90)
+                        && box_close(&coord, e, 50)
+                },
+            )
+            .await;
+        println!("moving: {}", m["payload"]["descriptors"][0]);
+    }
 
     emu.stop();
 }

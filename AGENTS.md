@@ -8,18 +8,16 @@ what's known about the stock firmware beyond that.
 
 ## Rules
 
-- **The camera is small.** One Cortex-A9 core, 75 MB of RAM, ~12 MB of it free
-  with everything running, no swap. No ffmpeg, no OpenSSL, nothing dynamically
-  linked: the bridge is a static musl binary. Bound any buffer that scales
-  with picture size.
+- **The camera is small.** One Cortex-A9 core, 75 MB of RAM, ~17 MB of it available
+  with everything running. No ffmpeg, no OpenSSL, nothing dynamically linked:
+  the bridge is a static musl binary. Bound any buffer that scales with
+  picture size.
 - **One backend on the camera: the message bus.** Events, settings, talk,
   snapshots and firmware updates go over the bus; video and audio come from
-  `device`'s stream buffers. The image has no HTTP API, nginx or RTSP, so
-  never add an HTTP or RTSP fallback. Without `reolink_bus` the bridge runs
-  the test pattern, for development only.
+  `device`'s stream buffers. The image has no HTTP API, nginx or RTSP.
 - **Log all protocol traffic in full,** both directions, by default: every
-  message to and from Protect, the adoption endpoint and the bus. A new
-  protocol path logs what it sends and receives. Keep secrets out.
+  message to and from Protect, the adoption endpoint and the bus. Keep secrets
+  out.
 - **Removing a stock process** from the image needs both its `start_app` line
   and its binary in `/mnt/app` gone. A binary left in place but not started
   stops `router`'s watchdog feed and resets the camera after ~4 minutes
@@ -65,11 +63,8 @@ Each script's header or `--help` has its full usage.
 ```sh
 cd bridge
 cargo build --release                                      # test pattern; needs ffmpeg to run
-cross build --release --target armv7-unknown-linux-musleabihf   # camera, by hand
+cross build --release --target armv7-unknown-linux-musleabihf   # camera; image/build.sh does it too
 ```
-
-`firmware/image/build.sh` builds the camera binary itself, in a container
-(podman or docker).
 
 Before handing work back, these must pass (Claude Code's stop hook,
 `.claude/hooks/stop.sh`, runs them, but not `cargo test`):
@@ -84,9 +79,7 @@ python3 -m unittest discover -s firmware/re/probe -p 'test_*.py'
 
 ## Tests
 
-`cargo test` in `bridge/` runs the unit and integration tests: `protect.rs`
-against a fake Protect, `sandbox.rs` against the camera's own bus processes
-under qemu-user.
+`cargo test` in `bridge/` runs the unit and integration tests.
 
 **Tests whose tools are missing print `skipped: ...` and pass:** run with
 `-- --nocapture` and read the output, a green run can mean nothing ran. The
@@ -104,13 +97,8 @@ cargo test --test emulated_sd -- --ignored --nocapture      # SD recovery, updat
 REOLINK_EMU_SOAK_SECS=1200 cargo test --test emulated soak_in_the_emulated_camera -- --ignored --nocapture
 ```
 
-An emulator short of CPU misses the tests' timeouts, so only one test per five
-CPU threads runs at a time, across all suites; the rest wait
-(`REOLINK_EMU_JOBS` changes the number).
-
-A failed one keeps its flash and logs in `$TMPDIR/rp-emu-*` (~550 MB);
-`REOLINK_EMU_KEEP=1` always does. The next test removes all but the newest
-three.
+A failed one keeps its flash and logs in `$TMPDIR/rp-emu-*`;
+`REOLINK_EMU_KEEP=1` always does.
 
 ## Run the test pattern against a real Protect
 
@@ -138,11 +126,8 @@ curl http://127.0.0.1:8090/event/person        # or motion, vehicle, animal, pac
 `firmware/qemu/boot.sh` boots a `.pak` on qemu-bench's `nt98566` machine, with
 the image's own U-Boot, kernel, `device`, `router` and bridge. It runs in a
 container (podman or docker), which the first boot builds (several minutes).
-`QEMU_BENCH=<dir>` runs a qemu-bench built on the host instead.
-
-That container also has every tool the firmware scripts and tests use. A new
-one goes in `firmware/qemu/Containerfile`, not on the host;
-`firmware/container.sh` runs a command in it.
+Tools the firmware scripts and tests need go in that container
+(`firmware/qemu/Containerfile`), not on the host.
 
 ```sh
 cd firmware
@@ -164,10 +149,9 @@ ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1
   firmware update gets installed (`QEMU_WATCHDOG=none` turns it off).
 - Emulator-only changes (root shell, SSH key, debug logging) go into the
   emulated flash, never the image.
-- Scenes are in `qemu/scenes/`. A still image detects, but `device`
-  broadcasts 8011 only for a moving sequence, so each scene is one photo and
-  the same photo shifted; `emulated_scene.rs` checks boxes measured on those
-  exact frames. `dog` needs animal detection on (Protect's setting);
+- Scenes are in `qemu/scenes/`, each one photo and the same photo shifted:
+  `device` broadcasts 8011 only for a moving sequence. `emulated_scene.rs`
+  checks boxes measured on those exact frames. `dog` needs animal detection on (Protect's setting);
   `package` never reports on this firmware.
 - Not modelled, so only the real camera can verify them: audio input, the
   button, the Reolink Chime's radio, Wi-Fi (the network is
@@ -180,8 +164,9 @@ ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1
   with `scp -O` (dropbear has no SFTP).
 - Before flashing anything new, have a NAND backup (`probe.py --backup`) and
   ideally serial access (firmware/re/FIRMWARE.md, "Getting in").
-- Install an image with `firmware/install.py <camera> <image.pak>`.
 - A config or certificate in `/mnt/para/ringer/` overrides the image's.
+- `ringer ai-boxes 60` on the camera (or the emulator) prints the detection
+  boxes in the main stream as they change.
 - `firmware/re/probe/probe.py root@<camera>` answers the `Open:` notes in one
   run. Its output holds Wi-Fi settings: keep it private.
 

@@ -16,13 +16,14 @@
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, test_dir,
-    wait_bridge_ready, wait_log, Boot, Emu, Ports,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator,
+    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu, MediaCounts,
+    Ports, SLOW,
 };
-use common::{fixture, flv_bodies, FakeProtect};
+use common::{fixture, flv_bodies, tail, FakeProtect};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -137,10 +138,15 @@ async fn snapshot_server() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
     (port, handle)
 }
 
-async fn upload(h: tokio::task::JoinHandle<Vec<u8>>, what: &str) -> Vec<u8> {
-    tokio::time::timeout(Duration::from_secs(40), h)
+async fn upload(emu: &Emu, h: tokio::task::JoinHandle<Vec<u8>>, what: &str) -> Vec<u8> {
+    tokio::time::timeout(SLOW, h)
         .await
-        .unwrap_or_else(|_| panic!("timed out waiting for the {what} upload"))
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out waiting for the {what} upload; bridge log:\n{}",
+                tail(&emu.bridge_log(), 60)
+            )
+        })
         .expect("snapshot upload task")
 }
 
@@ -455,10 +461,7 @@ async fn check_snapshots(
             json!({"what": "snapshot", "uri": snap_uri, "formFields": {}}),
         )
         .await;
-    let uploaded = tokio::time::timeout(Duration::from_secs(20), snap_upload)
-        .await
-        .expect("timed out waiting for snapshot upload")
-        .expect("snapshot upload task");
+    let uploaded = upload(emu, snap_upload, "snapshot").await;
     assert!(
         uploaded.windows(2).any(|w| w == [0xff, 0xd8]) && uploaded.len() > 10_000,
         "snapshot upload wasn't a JPEG ({} bytes)",
@@ -466,7 +469,7 @@ async fn check_snapshots(
     );
     // The snapshot came over the real SNAP module: the reply's u32 @128 is
     // the JPEG's size.
-    let log = wait_log(emu, "a bus snapshot", Duration::from_secs(20), |l| {
+    let log = wait_log(emu, "a bus snapshot", SLOW, |l| {
         l.contains("bus <- snapshot")
     });
     let snap_line = log
@@ -499,10 +502,7 @@ async fn check_snapshots(
             json!({"what": "motionSnapshot", "uri": motion_uri, "formFields": {}}),
         )
         .await;
-    let motion = tokio::time::timeout(Duration::from_secs(20), motion_upload)
-        .await
-        .expect("timed out waiting for the motion snapshot upload")
-        .expect("motion snapshot upload task");
+    let motion = upload(emu, motion_upload, "motion snapshot").await;
     assert_eq!(
         jpeg_size(&motion),
         Some((360, 360)),
@@ -538,9 +538,9 @@ async fn check_overlapping_snapshots(c: &mut common::Conn, emu: &Emu) {
             .await;
     }
     let (zone, full, motion_full) = tokio::join!(
-        upload(zone_upload, "zone"),
-        upload(full_upload, "full FoV"),
-        upload(motion_full_upload, "motion full FoV"),
+        upload(emu, zone_upload, "zone"),
+        upload(emu, full_upload, "full FoV"),
+        upload(emu, motion_full_upload, "motion full FoV"),
     );
     for (what, jpeg, size) in [
         ("smartDetectZoneSnapshot", &zone, (360, 360)),
@@ -559,12 +559,9 @@ async fn check_overlapping_snapshots(c: &mut common::Conn, emu: &Emu) {
             jpeg.len()
         );
     }
-    let log = wait_log(
-        emu,
-        "the overlapping snapshot uploads",
-        Duration::from_secs(20),
-        |l| l.matches("uploaded snapshot").count() >= uploaded_before + 3,
-    );
+    let log = wait_log(emu, "the overlapping snapshot uploads", SLOW, |l| {
+        l.matches("uploaded snapshot").count() >= uploaded_before + 3
+    });
     let bus_taken = log.matches("bus <- snapshot").count() - bus_before;
     assert_eq!(
         bus_taken, 1,
@@ -628,12 +625,9 @@ async fn check_talkback(
         )
         .await;
     assert_eq!(tb["bindPort"], ports.talkback, "talkback reply: {tb}");
-    wait_log(
-        emu,
-        "the talkback UDP listener",
-        Duration::from_secs(20),
-        |l| l.contains("TALKBACK: listening on udp"),
-    );
+    wait_log(emu, "the talkback UDP listener", SLOW, |l| {
+        l.contains("TALKBACK: listening on udp")
+    });
 
     // Send the 440 Hz ADTS fixture one frame per datagram at real time, as
     // Protect does, to the forwarded UDP port.
@@ -1062,81 +1056,6 @@ talkback_port = {}
     (emu, ports)
 }
 
-#[derive(Default)]
-struct MediaCounts {
-    video: AtomicU64,
-    keyframes: AtomicU64,
-    audio: AtomicU64,
-    bytes: AtomicU64,
-    connections: AtomicU64,
-}
-
-/// Accept stream connections and count complete extended-FLV video/keyframe
-/// and audio tags, across reconnects.
-fn spawn_media_drain(listener: tokio::net::TcpListener) -> Arc<MediaCounts> {
-    let counts = Arc::new(MediaCounts::default());
-    let c2 = counts.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let c = c2.clone();
-            c.connections.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 16384];
-                let mut pending = Vec::new();
-                let mut started = false;
-                loop {
-                    let n = match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    c.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    pending.extend_from_slice(&buf[..n]);
-                    if !started {
-                        if pending.len() < 13 {
-                            continue;
-                        }
-                        assert_eq!(&pending[..3], b"FLV", "media stream is not FLV");
-                        pending.drain(..13);
-                        started = true;
-                    }
-                    let mut off = 0;
-                    while pending.len() >= off + 11 {
-                        let kind = pending[off];
-                        let size = u32::from_be_bytes([
-                            0,
-                            pending[off + 1],
-                            pending[off + 2],
-                            pending[off + 3],
-                        ]) as usize;
-                        let body_end = off + 11 + size;
-                        let end = body_end + 4 + 16;
-                        if pending.len() < end {
-                            break;
-                        }
-                        let body = &pending[off + 11..body_end];
-                        if kind == 9 {
-                            c.video.fetch_add(1, Ordering::Relaxed);
-                            if body.len() >= 2 && body[0] >> 4 == 1 && body[1] == 1 {
-                                c.keyframes.fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if kind == 8 {
-                            c.audio.fetch_add(1, Ordering::Relaxed);
-                        }
-                        off = end;
-                    }
-                    if off > 0 {
-                        pending.drain(..off);
-                    }
-                }
-            });
-        }
-    });
-    counts
-}
-
 async fn wait_media(
     counts: &MediaCounts,
     what: &str,
@@ -1205,33 +1124,6 @@ fn wait_device_log(
     }
 }
 
-/// Start video1 to `media` from Protect's ChangeVideoSettings.
-async fn start_video(c: &mut common::Conn, media_port: u16, name: &str) {
-    let dest = format!("tcp://10.0.2.2:{media_port}");
-    let reply = c
-        .request(
-            "ChangeVideoSettings",
-            json!({
-                "audio": {"bitRate": 64000, "volume": 100},
-                "video": {
-                    "video1": {
-                        "fps": 15,
-                        "bitRateVbrMax": 5_000_000,
-                        "avSerializer": {
-                            "destinations": [dest],
-                            "parameters": {"streamName": name},
-                            "type": "extendedFlv"
-                        }
-                    }
-                }
-            }),
-        )
-        .await;
-    assert!(reply["video"]["video1"]["enabled"]
-        .as_bool()
-        .unwrap_or(false));
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn device_restart_in_the_emulated_camera() {
@@ -1266,7 +1158,7 @@ async fn device_restart_in_the_emulated_camera() {
     let media_conn_before = before.matches("stream buffer media connected").count();
     c.clear_backlog();
     assert!(kill_named(&emu, "device"), "could not kill device");
-    wait_process(&emu, "device", false, Duration::from_secs(20));
+    wait_process(&emu, "device", false, SLOW);
     // A snapshot asked for while device is down fails (an error or the 28 s
     // SNAPPIC timeout).
     let _ = c
@@ -1278,7 +1170,7 @@ async fn device_restart_in_the_emulated_camera() {
     let dlog = wait_device_log(
         &emu,
         "the supervisor logging device's exit and restart delay",
-        Duration::from_secs(20),
+        SLOW,
         |l| {
             l.contains("device exited (status 137)")
                 && l.contains("device exited (status 137); restarting in 15s")
@@ -1300,7 +1192,7 @@ async fn device_restart_in_the_emulated_camera() {
     let dlog = wait_device_log(
         &emu,
         "the supervisor logging the restarted device",
-        Duration::from_secs(20),
+        SLOW,
         |l| l.contains(&format!("started device (pid {new_pid})")),
     );
     println!("device restart supervisor log:\n{dlog}");
@@ -1456,6 +1348,21 @@ async fn protect_reconnect_in_the_emulated_camera() {
         counts.audio.load(Ordering::Relaxed),
         counts.connections.load(Ordering::Relaxed)
     );
+
+    // Protect lost track of the stream and asks again, though it's running.
+    let connections0 = counts.connections.load(Ordering::Relaxed);
+    let kf0 = counts.keyframes.load(Ordering::Relaxed);
+    start_video(&mut c, media_port, "emulated-reconnect").await;
+    wait_media(
+        &counts,
+        "a new connection with video after asking again",
+        Duration::from_secs(90),
+        |c| {
+            c.connections.load(Ordering::Relaxed) > connections0
+                && c.keyframes.load(Ordering::Relaxed) > kf0 + 1
+        },
+    )
+    .await;
     drop(c);
     emu.stop();
 }
