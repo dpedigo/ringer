@@ -2,7 +2,10 @@
 //! (ffmpeg test pattern and the Reolink stream buffer): connect, bootstrap, write muxer
 //! output, notice the server closing, and log progress every 10 s.
 
+use crate::camera::Tracked;
 use anyhow::{Context, Result};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -38,6 +41,10 @@ pub struct Target {
     pub info: xflv::StreamInfo,
     /// Called once the source knows which video codec it carries.
     pub on_codec: Option<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
+    /// Called with the objects in each picture whose source knows them.
+    pub on_objects: Option<std::sync::Arc<dyn Fn(Vec<Tracked>) + Send + Sync>>,
+    /// Whether the media server has the stream: set while a [`Sink`] is open.
+    pub connected: Arc<AtomicBool>,
 }
 
 impl Target {
@@ -58,6 +65,13 @@ pub struct Sink {
     sent: u64,
     from_server: u64,
     cbuf: [u8; 256],
+    connected: Arc<AtomicBool>,
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.connected.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Sink {
@@ -82,8 +96,10 @@ impl Sink {
             sent: 0,
             from_server: 0,
             cbuf: [0; 256],
+            connected: t.connected.clone(),
         };
         sink.write(&mux.bootstrap(&t.info)).await?;
+        sink.connected.store(true, Ordering::Relaxed);
         Ok(sink)
     }
 

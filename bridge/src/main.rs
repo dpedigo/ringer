@@ -75,6 +75,7 @@ async fn main() -> Result<()> {
                 }
                 return Ok(());
             }
+            Command::AiBoxes(args) => return ringer::reolink::aiboxes::cli(args),
             Command::Chime(args) => return ringer::reolink::chime::cli(args).await,
             Command::Upgrade(args) => return ringer::reolink::upgrade::cli(args).await,
         }

@@ -11,6 +11,7 @@ use tokio::sync::mpsc;
 
 use super::bus::Bus;
 use super::store;
+use crate::camera::Encoder;
 
 /// How long a bus config call waits for the bus to register.
 pub const BUS_WAIT: Duration = Duration::from_secs(5);
@@ -47,21 +48,34 @@ pub async fn connect(path: &str, limit: Duration) -> Result<Bus> {
     Ok(bus)
 }
 
-/// The allowed `bitRate` and `frameRate` per stream, from the `range` block of
+/// The size and the allowed `bitRate` and `frameRate` per stream, from the `range` block of
 /// the stock `cgiserver`'s `GetEnc` (action 1) answer under qemu. The bus
 /// store has no range; this is the camera's.
 pub static ENC_RANGE: LazyLock<Value> = LazyLock::new(|| {
     json!({
         "mainStream": {
+            "width": 2560, "height": 1920,
             "bitRate": [1024, 1536, 2048, 3072, 4096, 5120, 6144],
             "frameRate": [20, 18, 16, 15, 12, 10, 8, 6, 4, 2]
         },
         "subStream": {
+            "width": 640, "height": 480,
             "bitRate": [64, 128, 160, 192, 256, 384, 512],
             "frameRate": [15, 10, 7, 4]
         }
     })
 });
+
+/// [`ENC_RANGE`]'s `stream`, as Protect is told of it.
+pub fn encoder(stream: &str) -> Option<Encoder> {
+    let r = &ENC_RANGE[stream];
+    let n = |v: &Value| v.as_u64().and_then(|v| u32::try_from(v).ok());
+    Some(Encoder {
+        width: n(&r["width"])?,
+        height: n(&r["height"])?,
+        max_bitrate: r["bitRate"].as_array()?.iter().filter_map(n).max()? * 1000,
+    })
+}
 
 /// The config object `key` (`store::get`), once the bus is up. `param` picks
 /// one where there are several (`ai_type`).

@@ -66,6 +66,8 @@ async fn stream_buffer_h265_reaches_media_server() {
         on_codec: Some(Arc::new(move |c| {
             *seen.lock().unwrap() = Some(c);
         })),
+        on_objects: None,
+        connected: Default::default(),
     };
     let task = tokio::spawn(async move { media_streambuf::stream_once(channel, 0, &target).await });
 

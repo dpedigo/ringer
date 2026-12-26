@@ -9,12 +9,16 @@
 //! snapshot. On the bench camera the cuts from the 640x480 sub stream take
 //! 0.9-1.4 s with live view and AI running (from the full frame: 1.7-2.8 s).
 
+use super::events::Events;
+use crate::camera::Camera;
 use jpeg_decoder::{Decoder, PixelFormat};
 use std::sync::Arc;
 
 /// Largest picture the decoder is asked for: bounds the memory a cut takes.
 const MAX_DECODE: (u32, u32) = (640, 480);
 const QUALITY: u8 = 80;
+/// The size of a *FullFoV picture, large enough for the square cuts too.
+const FULL_FOV: (u32, u32) = (640, 360);
 
 /// A rectangle in pixels: x, y, width, height.
 type Rect = (u32, u32, u32, u32);
@@ -34,7 +38,7 @@ impl Cut {
     /// snapshot = full; Protect 7.4.114 on the bench takes each of them.
     fn for_what(what: &str, last_box: Option<[u32; 4]>) -> Option<Cut> {
         if what.ends_with("FullFoV") {
-            Some(Cut::Whole(640, 360))
+            Some(Cut::Whole(FULL_FOV.0, FULL_FOV.1))
         } else if what.contains("Zone") {
             Some(Cut::Square(last_box))
         } else if what == "motionSnapshot" {
@@ -85,17 +89,87 @@ pub fn source_size(what: &str, last_box: Option<[u32; 4]>) -> Option<(u32, u32)>
     Cut::for_what(what, last_box).map(|cut| cut.out_size())
 }
 
+/// Whether `what` is a detection's thumbnail, which the picture kept from
+/// that detection answers ([`keep_pictures`]).
+pub fn of_detection(what: &str) -> bool {
+    what.starts_with("smartDetect") || what.starts_with("motionSnapshot")
+}
+
+/// The nice value of a thread working on a picture.
+const PICTURE_NICE: libc::c_int = 5;
+
+/// Run `work` on a thread of its own, one at a time and at a lower priority
+/// than the video. After a detection Protect asks for three cuts at once, and
+/// together they kept the bench camera's one core from the video for over a
+/// second, so frames were dropped. None if `work` panicked.
+async fn behind_the_video<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let one = ONE.lock().await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // Not tokio's pool: its threads go on to read video at the same priority.
+    std::thread::spawn(move || {
+        let _one = one;
+        // Linux sets the calling thread's priority only.
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, PICTURE_NICE) };
+        let _ = tx.send(work());
+    });
+    rx.await.ok()
+}
+
+/// Take the pictures [`Events`] wants of the objects in view. Protect asks
+/// for a detection's thumbnails right after its leave message (within 50 ms,
+/// Protect 7.4.114), when the object has gone.
+pub async fn keep_pictures<C: Camera>(cam: Arc<C>, events: Events) {
+    loop {
+        let wanted = events.wanted().await;
+        let Some(jpeg) = cam.snapshot_sized(FULL_FOV.0, FULL_FOV.1).await else {
+            tracing::debug!("no picture of the detection");
+            continue;
+        };
+        match behind_the_video(move || shrink(jpeg)).await {
+            Some(Ok(jpeg)) => events.keep(wanted, jpeg),
+            Some(Err(e)) => tracing::debug!("the detection's picture: {e:#}; not kept"),
+            None => {}
+        }
+    }
+}
+
+/// `jpeg` made to fit [`MAX_DECODE`], in its own proportions: kept pictures
+/// stay in memory until the next motion, and a camera that refuses a sized
+/// snapshot gives the full frame.
+fn shrink(jpeg: Vec<u8>) -> anyhow::Result<Vec<u8>> {
+    let mut d = Decoder::new(&jpeg[..]);
+    d.read_info()?;
+    let info = d.info().ok_or_else(|| anyhow::anyhow!("no JPEG header"))?;
+    let (w, h) = (u32::from(info.width), u32::from(info.height));
+    if w <= MAX_DECODE.0 && h <= MAX_DECODE.1 {
+        return Ok(jpeg);
+    }
+    let (ow, oh) = if w * MAX_DECODE.1 >= h * MAX_DECODE.0 {
+        (MAX_DECODE.0, (h * MAX_DECODE.0 / w).max(1))
+    } else {
+        ((w * MAX_DECODE.1 / h).max(1), MAX_DECODE.1)
+    };
+    cut_jpeg(&jpeg, &Cut::Whole(ow, oh))
+}
+
 /// JPEG for a GetRequest `what`, cut from `frame`. `last_box` is the last
 /// detection's best box. A frame that can't be cut is sent whole.
-pub async fn snapshot_for(what: &str, frame: Vec<u8>, last_box: Option<[u32; 4]>) -> Vec<u8> {
+pub async fn snapshot_for(
+    what: &str,
+    frame: impl Into<Arc<Vec<u8>>>,
+    last_box: Option<[u32; 4]>,
+) -> Vec<u8> {
+    let src = frame.into();
     let Some(cut) = Cut::for_what(what, last_box) else {
-        return frame;
+        return Arc::unwrap_or_clone(src);
     };
-    let src = Arc::new(frame);
     let input = src.clone();
     let started = std::time::Instant::now();
-    match tokio::task::spawn_blocking(move || cut_jpeg(&input, &cut)).await {
-        Ok(Ok(jpeg)) => {
+    match behind_the_video(move || cut_jpeg(&input, &cut)).await {
+        Some(Ok(jpeg)) => {
             tracing::debug!(
                 what,
                 from = src.len(),
@@ -105,11 +179,11 @@ pub async fn snapshot_for(what: &str, frame: Vec<u8>, last_box: Option<[u32; 4]>
             );
             jpeg
         }
-        Ok(Err(e)) => {
+        Some(Err(e)) => {
             tracing::debug!(what, "snapshot cut: {e:#}; sending the whole frame");
             Arc::unwrap_or_clone(src)
         }
-        Err(_) => Arc::unwrap_or_clone(src),
+        None => Arc::unwrap_or_clone(src),
     }
 }
 
@@ -193,6 +267,31 @@ fn resample(rgb: &[u8], width: u32, (rx, ry, rw, rh): Rect, ow: u32, oh: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pictures_are_made_one_at_a_time_behind_the_video() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let own = nice();
+        let work = move || {
+            let others = RUNNING.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            (others, nice())
+        };
+        let (a, b, c) = tokio::join!(
+            behind_the_video(work),
+            behind_the_video(work),
+            behind_the_video(work)
+        );
+        let want = Some((0, own.max(PICTURE_NICE)));
+        assert_eq!((a, b, c), (want, want, want));
+        assert_eq!(nice(), own, "the caller keeps its priority");
+        // One that panics doesn't block the next.
+        assert_eq!(behind_the_video(|| panic!("bad picture")).await, None::<()>);
+        assert_eq!(behind_the_video(|| 1).await, Some(1));
+    }
 
     #[test]
     fn box_square_stays_inside_frame() {
@@ -286,6 +385,17 @@ mod tests {
         // Not a JPEG: sent as it is.
         let junk = snapshot_for("motionSnapshot", vec![1, 2, 3], None).await;
         assert_eq!(junk, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn a_kept_picture_is_small() {
+        let size = |w, h| look(&shrink(halves(w, h)).unwrap()).0;
+        assert_eq!(size(2560, 1920), (640, 480));
+        assert_eq!(size(1920, 1080), (640, 360));
+        assert_eq!(size(480, 960), (240, 480));
+        let small = halves(640, 480);
+        assert_eq!(shrink(small.clone()).unwrap(), small);
+        assert!(shrink(vec![1, 2, 3]).is_err());
     }
 
     #[tokio::test]

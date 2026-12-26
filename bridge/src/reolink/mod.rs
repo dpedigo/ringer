@@ -8,6 +8,7 @@
 //! upgrade control socket. It never uses the HTTP API or RTSP.
 
 pub mod adpcm;
+pub mod aiboxes;
 pub mod bus;
 pub mod chime;
 pub mod config;

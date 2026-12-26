@@ -150,6 +150,8 @@ impl Camera for Device {
             // before the first hello.
             objects: detect_objects(&store::dvr_supported_ai()),
             main_codec,
+            main: config::encoder("mainStream"),
+            sub: config::encoder("subStream"),
             sd_card: self.sd_card().is_some(),
         }
     }
@@ -275,8 +277,10 @@ impl Camera for Device {
         VideoSource::StreamBuffer { channel: 0, stream }
     }
 
-    /// Taken when Protect asks: `device` encodes a JPEG on each request,
-    /// which pauses its bus task, so there's no polling.
+    /// Taken when Protect asks, and for a detection's thumbnail
+    /// (`protect::snapshot::keep_pictures`): `device` encodes a JPEG on each
+    /// request, which pauses its bus task (0.14-0.41 s on the bench camera),
+    /// the button's messages included, so there's no polling.
     async fn snapshot(&self) -> Option<Vec<u8>> {
         let mut last = self.last_snap.lock().await;
         if let Some((at, jpeg)) = &last.full {

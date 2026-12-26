@@ -38,10 +38,11 @@
 //! others without detections on the bench camera (192-272 with the emulated
 //! person scene); the sub streams carry only the 8-byte keyframe prefix. It
 //! has no day/night, exposure or motion grid, and its last 8-byte record is
-//! undecoded. Its writer in `device` is `Na_thread_avencoder`
+//! undecoded. The bench camera's AI runs at 10 frames/s, its timestamp 49 ms
+//! before the video frame's. Its writer in `device` is `Na_thread_avencoder`
 //! (`FUN_0009c1ec`), slots from `FUN_0009be94`, metadata `FUN_000b3984`.
-//! Open: nothing uses [`Frame::ai`] yet; it could give Protect a box every
-//! frame and frame the snapshot crops.
+//! [`Frame::ai`] moves and extends Protect's detections (`aiboxes`,
+//! `protect::events`).
 
 use super::le;
 use anyhow::{bail, Context, Result};
@@ -335,7 +336,8 @@ pub struct AiDetection {
     pub score: u16,
     /// Class/type field from the tracked record (0 when the record omits it).
     pub class: u16,
-    /// The tracker's motion/state byte (0 when the record omits it).
+    /// 8011's state byte (0 when the record omits it). A 1 starts or extends
+    /// 8011's detection by 5 s; a person in view mostly has 0.
     pub flag: u8,
 }
 
@@ -458,8 +460,12 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
 // An inner payload has tag 2 len 0 when there is no data, otherwise tag 1
 // (u64 AI timestamp us), tag 5 (u64 frame counter), tag 3 (u16 width, height)
 // and tag 4 (or tag 6 for `other`) box records: five u16 x1,y1,x2,y2,score,
-// then optionally u16 class and a flag byte. The active group only contains
-// records whose tracked state byte is 0.
+// then optionally u16 class and a flag byte. The active group's
+// records equal 8011's for the same AI frame (box, counter, timestamp; bench
+// camera and emulator), and the flag is 8011's state byte. It is 1 only now and
+// then while a person walks: `device` broadcasts 8011 on a 1 and clears it 5 s
+// after the last one. The group lists objects with flag 0 too, a person in view
+// after 8011 cleared among them.
 
 const AI_WRAPPER_LEN: usize = 30;
 const AI_MAX_EXTRA: usize = 4096;

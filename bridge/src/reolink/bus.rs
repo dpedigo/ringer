@@ -109,11 +109,8 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
     if buf.len() < AI_BUFFER_LEN {
         return Vec::new();
     }
-    let w = le::u16_at(buf, AI_WIDTH) as f32;
-    let h = le::u16_at(buf, AI_HEIGHT) as f32;
-    if w <= 0.0 || h <= 0.0 {
-        return Vec::new();
-    }
+    let w = le::u16_at(buf, AI_WIDTH);
+    let h = le::u16_at(buf, AI_HEIGHT);
     let count = u32::from_le_bytes(buf[AI_COUNT..AI_COUNT + 4].try_into().unwrap()) as usize;
     let mut out = Vec::new();
     for i in 0..count.min(AI_MAX_RECORDS) {
@@ -125,23 +122,8 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
         if r[AI_STATE] == 0 {
             continue;
         }
-        let x1 = le::u16_at(r, 0) as f32;
-        let y1 = le::u16_at(r, 2) as f32;
-        let x2 = le::u16_at(r, 4) as f32;
-        let y2 = le::u16_at(r, 6) as f32;
-        let xmin = x1.min(x2).clamp(0.0, w);
-        let xmax = x1.max(x2).clamp(0.0, w);
-        let ymin = y1.min(y2).clamp(0.0, h);
-        let ymax = y1.max(y2).clamp(0.0, h);
-        if xmax <= xmin || ymax <= ymin {
-            continue;
-        }
-        out.push(BBox {
-            x: xmin / w,
-            y: ymin / h,
-            w: (xmax - xmin) / w,
-            h: (ymax - ymin) / h,
-        });
+        let corners = [0, 2, 4, 6].map(|at| le::u16_at(r, at));
+        out.extend(BBox::from_corners(corners, w, h));
     }
     out
 }

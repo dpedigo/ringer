@@ -70,6 +70,8 @@ pub enum Command {
     /// Read the camera's bus config store and print each object as JSON
     #[command(name = "store-get")]
     StoreGet(reolink::ctl::StoreGetArgs),
+    #[command(name = "ai-boxes")]
+    AiBoxes(reolink::aiboxes::AiBoxesArgs),
     Chime(reolink::chime::ChimeArgs),
 }
 
@@ -484,13 +486,17 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
     let objects = hello::smart_types(bridge.doorbell, &caps);
     let events = events::Events::new(bridge.doorbell, objects.clone());
     let settings = protect::settings::Settings::default();
-    let video = protect::video::Video::default();
     let talkback = protect::talkback::Talkback::default();
     // Unbounded but can't build up: `run` never awaits anything but the next
     // event, and dropping one (a ring, a detector state) would be wrong.
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(events.clone().run(rx, stationary));
+    let video = protect::video::Video::new(tx.clone(), &caps);
     cam.start(tx);
+    tokio::spawn(protect::snapshot::keep_pictures(
+        cam.clone(),
+        events.clone(),
+    ));
     if let Some(path) = &bridge.ctl_socket {
         cam.serve_control(path);
     }

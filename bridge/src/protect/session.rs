@@ -698,14 +698,24 @@ pub async fn session<C: Camera>(
                     .unwrap_or("")
                     .to_string();
                 let cam = cam.clone();
-                let last_box = events.last_box();
+                let filename = p.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+                let thumbnail = snapshot::of_detection(&what)
+                    .then(|| events.thumbnail(filename))
+                    .flatten();
+                let last_box = thumbnail
+                    .as_ref()
+                    .map_or_else(|| events.last_box(), |t| Some(t.coord));
+                let kept = thumbnail.and_then(|t| t.jpeg);
                 match snapshots.clone().try_acquire_owned() {
                     Ok(permit) => {
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let frame = match snapshot::source_size(&what, last_box) {
-                                Some((w, h)) => cam.snapshot_sized(w, h).await,
-                                None => cam.snapshot().await,
+                            let frame = match (kept, snapshot::source_size(&what, last_box)) {
+                                (Some(jpeg), _) => Some(jpeg),
+                                (None, Some((w, h))) => {
+                                    cam.snapshot_sized(w, h).await.map(Arc::new)
+                                }
+                                (None, None) => cam.snapshot().await.map(Arc::new),
                             };
                             let Some(frame) = frame else {
                                 tracing::info!(%what, "no frame for the snapshot; not sent");
@@ -782,8 +792,18 @@ pub async fn session<C: Camera>(
                                 tracing::info!(key, "stopping video stream");
                             }
                         }
-                        VideoCmd::Start { .. } if streams.contains_key(key) => {}
+                        VideoCmd::Start { dests, name }
+                            if streams
+                                .get(key)
+                                .is_some_and(|r| !r.needs_restart(&dests, name.as_deref())) => {}
                         VideoCmd::Start { dests, name } => {
+                            // Closed first: both have the same name.
+                            if streams.remove(key).is_some() {
+                                tracing::info!(
+                                    key,
+                                    "Protect asked for the stream again; reconnecting it"
+                                );
+                            }
                             if let Some(r) = Running::start(
                                 video.clone(),
                                 cam.video(key),

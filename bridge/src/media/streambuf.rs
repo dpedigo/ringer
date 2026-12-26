@@ -14,6 +14,7 @@
 
 use super::hevc::{self, annex_b_nals};
 use super::{audio::AAC_RATES, sink, xflv};
+use crate::reolink::aiboxes::tracked;
 use crate::reolink::streambuf::{Frame, FrameKind, Reader, VideoCodec};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
@@ -312,6 +313,12 @@ pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<
         FrameKind::Audio { .. } => bail!("{}: first frame was audio", ctx()),
     };
     t.set_codec(codec.name());
+    let objects = |frame: &Frame| {
+        if let (Some(ai), Some(f)) = (&frame.ai, &t.on_objects) {
+            f(tracked(ai));
+        }
+    };
+    objects(&first);
     let mut feed = VideoFeed::new(codec, &info);
     let (au, ts, keyframe) = feed
         .prepare(&first)
@@ -336,6 +343,9 @@ pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<
     let mut audio = AudioFeed::new();
     let mut frames = Box::pin(reader.into_stream());
     loop {
+        // Behind, the next frame is always ready, and this loop would keep the
+        // only thread for seconds at a time: pings, events and the bus wait.
+        tokio::task::yield_now().await;
         tokio::select! {
             item = frames.next() => {
                 let Some(item) = item else { bail!("stream buffer reader ended"); };
@@ -354,6 +364,7 @@ pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<
                         }
                     }
                     FrameKind::Video { .. } => {
+                        objects(&frame);
                         let Some((au, ts, keyframe)) = feed.prepare(&frame)? else { continue; };
                         let header = if keyframe { feed.new_header(&mut mux) } else { None };
                         let mut out = feed.tags(&mut mux, &au, ts, keyframe);

@@ -431,7 +431,8 @@ fn snap(list: &Value, want: i64) -> Option<i64> {
 
 /// Encoding -> Enc: high -> mainStream, medium -> subStream; fps -> the
 /// nearest allowed frameRate, max bitrate (bps) -> the nearest allowed
-/// bitRate (kbps); audio -> Enc.audio. `range` has the allowed lists
+/// bitRate (kbps); audio -> Enc.audio. Protect 7.4.114 sends a bitrate only for
+/// video1, so the subStream gets its highest. `range` has the allowed lists
 /// ([`config::ENC_RANGE`]). Each change restarts the camera's
 /// encoder, so only a snapped value that differs is set.
 pub fn plan_enc(p: &Encoding, cam: &Value, range: &Value) -> Vec<Step> {
@@ -442,8 +443,13 @@ pub fn plan_enc(p: &Encoding, cam: &Value, range: &Value) -> Vec<Step> {
                 e.set(&[sk, "frameRate"], json!(f));
             }
         }
-        if let Some(bps) = v.max_bitrate {
-            if let Some(b) = snap(&range[sk]["bitRate"], (i64::from(bps) + 500) / 1000) {
+        let highest = sk == "subStream" && v.fps.is_some();
+        let kbps = v
+            .max_bitrate
+            .map(|bps| (i64::from(bps) + 500) / 1000)
+            .or(highest.then_some(i64::from(u32::MAX)));
+        if let Some(kbps) = kbps {
+            if let Some(b) = snap(&range[sk]["bitRate"], kbps) {
                 e.set(&[sk, "bitRate"], json!(b));
             }
         }
@@ -1000,8 +1006,12 @@ mod tests {
         assert_eq!(e["audio"], 1);
         // Snapped to what it has already: no SetEnc.
         let p = json!({"video":{"video1":{"fps":21,"bitRateVbrMax":4_000_000},
-            "video2":{"fps":9,"bitRateVbrMax":null}}});
+            "video2":{"fps":9,"bitRateVbrMax":256_000}}});
         assert!(enc(&p, &cam_enc()).is_empty());
+        let p = json!({"video":{"video1":{"fps":20},"video2":{"fps":10}}});
+        let e = &enc(&p, &cam_enc())[0].obj;
+        assert_eq!(e["mainStream"]["bitRate"], 4096);
+        assert_eq!(e["subStream"]["bitRate"], 512, "Protect doesn't choose it");
     }
 
     #[test]

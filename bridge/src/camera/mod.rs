@@ -24,6 +24,36 @@ pub struct BBox {
     pub h: f32,
 }
 
+impl BBox {
+    /// The box between two opposite corners `[x1, y1, x2, y2]`, in the pixels
+    /// of a `w` x `h` frame and cut to it; None if nothing is left.
+    pub fn from_corners([x1, y1, x2, y2]: [u16; 4], w: u16, h: u16) -> Option<BBox> {
+        let (left, right) = (x1.min(x2).min(w), x1.max(x2).min(w));
+        let (top, bottom) = (y1.min(y2).min(h), y1.max(y2).min(h));
+        let of = |v: u16, max: u16| f32::from(v) / f32::from(max);
+        (right > left && bottom > top).then(|| BBox {
+            x: of(left, w),
+            y: of(top, h),
+            w: of(right - left, w),
+            h: of(bottom - top, h),
+        })
+    }
+
+    pub fn area(&self) -> f32 {
+        self.w * self.h
+    }
+}
+
+/// An object in one picture of the main stream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tracked {
+    /// As in [`Capabilities::objects`].
+    pub object: &'static str,
+    pub bbox: BBox,
+    /// The detector's confidence, 0..100.
+    pub score: u32,
+}
+
 /// What the camera's detector and buttons report. Send it as it changes;
 /// the Protect side turns it into Protect's events (tracks, motion spans,
 /// the parked-vehicle filter, rings) in `protect::events`.
@@ -39,11 +69,24 @@ pub enum Event {
         objects: Vec<(&'static str, bool)>,
         boxes: Vec<(&'static str, BBox)>,
     },
+    /// Every object in the newest picture, sent while the main stream is
+    /// read, several times a second. It moves and extends the detections
+    /// that [`Event::Detect`] starts, and never starts one.
+    Track(Vec<Tracked>),
     /// The doorbell button was pressed (a rising edge, once per press).
     Ring,
     /// The camera switched between day and night (true = night), or said
     /// which it is.
     Night(bool),
+}
+
+/// What one of the camera's encoders makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Encoder {
+    pub width: u32,
+    pub height: u32,
+    /// The most it can be set to, bits per second.
+    pub max_bitrate: u32,
 }
 
 /// What the camera can do beyond what every camera does.
@@ -61,6 +104,10 @@ pub struct Capabilities {
     /// The codec the main stream (`video1`) carries at hello time: "h264" or
     /// "h265". Protect is told H.265 is available only when this is "h265".
     pub main_codec: &'static str,
+    /// The encoder of the main stream (`video1`); None = a test pattern's.
+    pub main: Option<Encoder>,
+    /// The encoder of the second stream (`video2` and `video3`).
+    pub sub: Option<Encoder>,
     /// An SD card with the camera's recordings is attached (direct backend).
     /// Protect is told `hasEdgeRecording` and `hotplug.sdCardAttached` only
     /// then, and asks for storage details and downloads.
@@ -74,6 +121,8 @@ impl Default for Capabilities {
             privacy_masks: None,
             objects: Vec::new(),
             main_codec: "h264",
+            main: None,
+            sub: None,
             sd_card: false,
         }
     }

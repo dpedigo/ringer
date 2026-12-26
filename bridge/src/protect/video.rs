@@ -2,15 +2,18 @@
 //! OSD settings it pushes (ChangeVideoSettings / ChangeOsdSettings), the
 //! reply describing them, and the streams we push to its media server.
 
-use crate::camera::VideoSource;
+use crate::camera::{Capabilities, Encoder, Event, VideoSource};
 use crate::media::{sink, streambuf, testpattern, xflv};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 
-/// The three H.264 channels a UniFi camera offers.
+/// The three channels a UniFi camera offers.
+#[derive(Clone, Copy)]
 pub struct Profile {
     pub key: &'static str,
     pub width: u32,
@@ -19,8 +22,10 @@ pub struct Profile {
     pub stream_id: u32,
     /// streamOrdinal / sourceId, and channelId in the FLV metadata.
     pub ordinal: u32,
-    /// Default bitrate (bps) and IDR interval (Protect's own defaults).
+    /// Highest and default bitrate (bps). Protect 7.4.114 keeps the one it has
+    /// saved, cut to this, and offers up to this.
     pub bitrate: u32,
+    /// Default IDR interval (Protect's own default).
     pub idr_secs: u32,
 }
 
@@ -75,19 +80,25 @@ pub struct Enc {
 /// Defaults per stream (see `PROFILES`); the IDR interval matches Protect's
 /// own defaults so a fresh connection doesn't restart streams to match them.
 pub fn default_enc(key: &str) -> Enc {
-    let p = profile(key);
-    Enc {
-        fps: 15,
-        bitrate: p.bitrate,
-        idr_secs: p.idr_secs,
+    Enc::of(profile(key))
+}
+
+impl Enc {
+    fn of(p: &Profile) -> Enc {
+        Enc {
+            fps: 15,
+            bitrate: p.bitrate,
+            idr_secs: p.idr_secs,
+        }
     }
 }
 
 /// The Protect-side video state: each stream's encoder and OSD settings.
 /// Clones share it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Video(Arc<Inner>);
 
+#[derive(Default)]
 struct Inner {
     /// Encoder settings per stream key; absent = [`default_enc`].
     enc: Mutex<HashMap<String, Enc>>,
@@ -97,17 +108,10 @@ struct Inner {
     codecs: Mutex<HashMap<String, &'static str>>,
     /// The codec Protect last asked for per stream in ChangeVideoSettings.
     requested_codecs: Mutex<HashMap<String, &'static str>>,
-}
-
-impl Default for Video {
-    fn default() -> Self {
-        Video(Arc::new(Inner {
-            enc: Mutex::new(HashMap::new()),
-            osd: Mutex::new(HashMap::new()),
-            codecs: Mutex::new(HashMap::new()),
-            requested_codecs: Mutex::new(HashMap::new()),
-        }))
-    }
+    /// The camera's main and second encoders, in place of the [`PROFILES`]'.
+    encoders: [Option<Encoder>; 2],
+    /// Where the objects in the main stream's pictures go ([`Event::Track`]).
+    events: Option<UnboundedSender<Event>>,
 }
 
 fn requested_codec(v: &Value) -> Option<&'static str> {
@@ -120,6 +124,25 @@ fn requested_codec(v: &Value) -> Option<&'static str> {
 }
 
 impl Video {
+    /// The streams of a camera with `caps`; sends the objects in their pictures
+    /// to `events`.
+    pub fn new(events: UnboundedSender<Event>, caps: &Capabilities) -> Self {
+        Video(Arc::new(Inner {
+            events: Some(events),
+            encoders: [caps.main, caps.sub],
+            ..Inner::default()
+        }))
+    }
+
+    /// Stream `key` as the camera encodes it.
+    fn profile(&self, key: &str) -> Profile {
+        let mut p = *profile(key);
+        if let Some(e) = self.0.encoders[usize::from(p.ordinal > 0)] {
+            (p.width, p.height, p.bitrate) = (e.width, e.height, e.max_bitrate);
+        }
+        p
+    }
+
     /// The video codec stream `key` carries (default h264 until a source says
     /// otherwise).
     pub fn codec(&self, key: &str) -> &'static str {
@@ -161,7 +184,7 @@ impl Video {
             .unwrap()
             .get(key)
             .cloned()
-            .unwrap_or_else(|| default_enc(key))
+            .unwrap_or_else(|| Enc::of(&self.profile(key)))
     }
 
     /// Apply the fields Protect set in one stream's ChangeVideoSettings entry.
@@ -249,7 +272,7 @@ impl Video {
     /// One video stream descriptor, reporting the encoder settings and the
     /// actual source codec, and where we stream (not running → /dev/null).
     fn vstream(&self, key: &str, running: Option<&Running>) -> Value {
-        let p = profile(key);
+        let p = self.profile(key);
         let e = self.enc(key);
         let codec = self.codec(key);
         let (dests, params) = match running {
@@ -282,7 +305,7 @@ impl Video {
             "minMotionAdaptiveBitRate": 0, "nMultiplier": e.idr_secs, "name": key,
             "sourceId": p.ordinal, "streamId": p.stream_id, "streamOrdinal": p.ordinal, "type": codec,
             "codec": codec,
-            "validBitrateRangeMax": e.bitrate, "validBitrateRangeMin": 32000,
+            "validBitrateRangeMax": p.bitrate, "validBitrateRangeMin": 32000,
             "validFpsValues": [1,2,3,4,5,6,8,9,10,12,15,16,18,20,24,25,30],
             "verticalFlip": false, "width": p.width,
         })
@@ -335,9 +358,8 @@ impl Video {
     }
 }
 
-/// The onMetaData Protect is told for stream `key` encoded with `e`.
-fn stream_info(key: &str, name: &str, e: &Enc) -> xflv::StreamInfo {
-    let p = profile(key);
+/// The onMetaData Protect is told for stream `p` encoded with `e`.
+fn stream_info(p: &Profile, name: &str, e: &Enc) -> xflv::StreamInfo {
     xflv::StreamInfo {
         name: name.to_string(),
         stream_id: p.ordinal,
@@ -370,6 +392,8 @@ pub struct Running {
     name: Option<String>,
     host: String,
     port: u16,
+    /// The media server has the stream ([`sink::Target::connected`]).
+    connected: Arc<AtomicBool>,
 }
 
 impl Running {
@@ -399,15 +423,31 @@ impl Running {
             name,
             host,
             port,
+            connected: Arc::default(),
         };
         r.spawn(key);
         Some(r)
+    }
+
+    /// Whether Protect's request to send the stream to `dests` as `name` needs
+    /// a new connection. It does when this one is already open: Protect (7.4.114)
+    /// asks again after it dropped its entry for a stream
+    /// (`ensureCameraStreams: clearing stale _inStreams`, seconds after the
+    /// camera reconnects), then waits for a new connection, asking every 10 s,
+    /// and shows no video until it gets one. One still connecting will do.
+    pub fn needs_restart(&self, dests: &[String], name: Option<&str>) -> bool {
+        self.connected.load(Ordering::Relaxed)
+            || self.dests != dests
+            || self.name.as_deref() != name
     }
 
     /// (Re)start the task that keeps pushing the stream (Protect asks for
     /// retryInterval=1). Aborting it drops the ffmpeg child, which kills it.
     fn spawn(&mut self, key: &str) {
         self.handle.abort();
+        // The aborted task clears its own flag when it's dropped, maybe later.
+        self.connected = Arc::default();
+        let connected = self.connected.clone();
         let (video, src, mac, key) = (
             self.video.clone(),
             self.src.clone(),
@@ -428,12 +468,18 @@ impl Running {
                     host: host.clone(),
                     port,
                     key: key.clone(),
-                    info: stream_info(&key, &name, &e),
+                    info: stream_info(&video.profile(&key), &name, &e),
                     on_codec: Some({
                         let video = video.clone();
                         let key = key.clone();
                         std::sync::Arc::new(move |codec| video.set_codec(&key, codec))
                     }),
+                    on_objects: video.0.events.clone().map(|tx| {
+                        std::sync::Arc::new(move |o| {
+                            let _ = tx.send(Event::Track(o));
+                        }) as std::sync::Arc<dyn Fn(_) + Send + Sync>
+                    }),
+                    connected: connected.clone(),
                 };
                 let r = match &src {
                     // In-process, no ffmpeg: the on-device path.
@@ -524,15 +570,18 @@ mod tests {
         let dest = format!("tcp://127.0.0.1:{}", l.local_addr().unwrap().port());
         let video = Video::default();
         video.apply_video_settings("video3", &json!({"fps": 10}));
+        let dests = vec![dest];
         let r = Running::start(
             video,
             VideoSource::TestPattern,
             "AABBCCDDEE0F",
             "video3",
-            vec![dest],
+            dests.clone(),
             Some("test".into()),
         )
         .unwrap();
+        assert!(!r.needs_restart(&dests, Some("test")), "still connecting");
+        assert!(r.needs_restart(&dests, Some("other")));
         let (mut c, _) = tokio::time::timeout(Duration::from_secs(10), l.accept())
             .await
             .unwrap()
@@ -546,6 +595,7 @@ mod tests {
                 _ => break,
             }
         }
+        assert!(r.needs_restart(&dests, Some("test")), "asked again");
         drop(r);
         assert_eq!(&got[..3], b"FLV");
         // onMetaData carries the stream's settings: fps 10 as an AMF double.
@@ -559,6 +609,34 @@ mod tests {
             "only {} bytes from the test pattern",
             got.len()
         );
+    }
+
+    #[test]
+    fn protect_is_told_what_the_camera_encodes() {
+        let caps = Capabilities {
+            main: Some(Encoder {
+                width: 2560,
+                height: 1920,
+                max_bitrate: 6_144_000,
+            }),
+            sub: Some(Encoder {
+                width: 640,
+                height: 480,
+                max_bitrate: 512_000,
+            }),
+            ..Capabilities::default()
+        };
+        let video = Video::new(tokio::sync::mpsc::unbounded_channel().0, &caps);
+        // Turned down, it can be turned up again.
+        video.apply_video_settings("video1", &json!({"bitRateVbrMax": 2_800_000}));
+        let p = video.video_payload(&HashMap::new(), 100);
+        let told = |k: &str| {
+            ["width", "height", "bitRateVbrMax", "validBitrateRangeMax"]
+                .map(|f| p["video"][k][f].as_u64().unwrap())
+        };
+        assert_eq!(told("video1"), [2560, 1920, 2_800_000, 6_144_000]);
+        assert_eq!(told("video2"), [640, 480, 512_000, 512_000]);
+        assert_eq!(told("video3"), [640, 480, 512_000, 512_000]);
     }
 
     #[test]
