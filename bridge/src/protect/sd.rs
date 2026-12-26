@@ -182,7 +182,8 @@ pub fn nvr_settings(req: &Value) -> RecordingSettings {
 
 /// Upload the selected recordings to Protect's `baseUploadUrl`, one
 /// multipart POST per file, marking all but the last `next=true`. Each file
-/// is streamed from the card into its multipart part, never read whole.
+/// is streamed from the card into its multipart part, never read whole. A
+/// file the recorder has deleted since the listing is skipped.
 pub async fn upload_recordings(
     client: &reqwest::Client,
     base_url: &str,
@@ -191,15 +192,16 @@ pub async fn upload_recordings(
 ) -> Result<()> {
     let base = url::Url::parse(base_url).context("GetEdgeRecordingFiles: bad baseUploadUrl")?;
     let deadline = tokio::time::Instant::now() + timeout;
-    for (i, rec) in files.iter().enumerate() {
-        let last = i + 1 == files.len();
+    let mut files = files.iter();
+    let mut current = open_next(&mut files).await?;
+    while let Some((rec, file)) = current {
+        // Opened ahead: `next` must be false on the last file there is.
+        let following = open_next(&mut files).await?;
+        let last = following.is_none();
         let mut url = base.clone();
         url.query_pairs_mut()
             .append_pair("filename", &rec.name)
             .append_pair("next", if last { "false" } else { "true" });
-        let file = tokio::fs::File::open(&rec.path)
-            .await
-            .with_context(|| format!("opening recording {}", rec.path.display()))?;
         let len = file
             .metadata()
             .await
@@ -234,8 +236,27 @@ pub async fn upload_recordings(
         if !status.is_success() {
             bail!("uploading {} failed: {status} {body}", rec.name);
         }
+        current = following;
     }
     Ok(())
+}
+
+/// The next recording that still exists, opened.
+async fn open_next<'a>(
+    files: &mut std::slice::Iter<'a, Recording>,
+) -> Result<Option<(&'a Recording, tokio::fs::File)>> {
+    for rec in files {
+        match tokio::fs::File::open(&rec.path).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %rec.path.display(), "recording deleted; skipped");
+            }
+            f => {
+                let f = f.with_context(|| format!("opening recording {}", rec.path.display()))?;
+                return Ok(Some((rec, f)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! Where Protect's settings are read from and written to on a Reolink: the
 //! camera's config store over the message bus (`store.rs`).
 
+use std::future::Future;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -18,6 +19,28 @@ pub const BUS_WAIT: Duration = Duration::from_secs(5);
 
 pub async fn wait_connected(bus: &Bus) -> Result<()> {
     wait_connected_for(bus, BUS_WAIT).await
+}
+
+/// `f`'s result, once the bus is up and `f` succeeds: tried again after 5 s,
+/// doubling up to 5 minutes. `what` is for the log.
+pub async fn retry<T, F: Future<Output = Result<T>>>(
+    bus: &Bus,
+    what: &str,
+    f: impl Fn() -> F,
+) -> T {
+    let mut wait = Duration::from_secs(5);
+    loop {
+        let r = match wait_connected(bus).await {
+            Ok(()) => f().await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(v) => return v,
+            Err(e) => tracing::warn!("could not {what}, trying again: {e:#}"),
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(300));
+    }
 }
 
 pub async fn wait_connected_for(bus: &Bus, limit: Duration) -> Result<()> {
@@ -48,9 +71,9 @@ pub async fn connect(path: &str, limit: Duration) -> Result<Bus> {
     Ok(bus)
 }
 
-/// The size and the allowed `bitRate` and `frameRate` per stream, from the `range` block of
-/// the stock `cgiserver`'s `GetEnc` (action 1) answer under qemu. The bus
-/// store has no range; this is the camera's.
+/// The size and the allowed `bitRate` and `frameRate` per stream, from the
+/// `range` block of the stock `cgiserver`'s `GetEnc` (action 1) answer under
+/// qemu. The bus store has no range.
 pub static ENC_RANGE: LazyLock<Value> = LazyLock::new(|| {
     json!({
         "mainStream": {
@@ -115,23 +138,12 @@ pub async fn set_detect_type(bus: &Bus, bits: u32) -> Result<()> {
     set(bus, "AiCfg", &json!({ "detect_type": bits })).await
 }
 
-/// Keep the camera's automatic firmware updates off, retrying until the bus
-/// answers.
+/// Keep the camera's automatic firmware updates off.
 pub async fn hold_firmware(bus: Bus) {
-    let mut wait = Duration::from_secs(5);
-    loop {
-        match disable_auto_upgrade(&bus).await {
-            Ok(true) => {
-                tracing::info!("turned the camera's automatic firmware updates off");
-                return;
-            }
-            Ok(false) => {
-                tracing::debug!("the camera's automatic firmware updates are off");
-                return;
-            }
-            Err(e) => tracing::warn!("could not check automatic firmware updates: {e:#}"),
-        }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(Duration::from_secs(300));
+    let what = "turn automatic firmware updates off";
+    if retry(&bus, what, || disable_auto_upgrade(&bus)).await {
+        tracing::info!("turned the camera's automatic firmware updates off");
+    } else {
+        tracing::debug!("the camera's automatic firmware updates are off");
     }
 }

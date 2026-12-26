@@ -9,8 +9,8 @@
 //!
 //! The motion table's orientation (row-major from the top left) and the
 //! sensitivity direction (a higher camera value is less sensitive) match
-//! `cgiserver`'s and `device`'s code. The `Set*` shapes the stock `cgiserver` accepts are exercised
-//! under qemu by the sandbox tests (`bridge/tests/sandbox.rs`).
+//! `cgiserver`'s and `device`'s code. The sandbox tests
+//! (`bridge/tests/sandbox.rs`) exercise the `Set*` shapes under qemu.
 //!
 //! Protect's values win. On the bench camera `Enc`, `Osd`, `PowerLed`,
 //! `IrLights`, `Isp`, `Image`, `MdAlarm` and `AiAlarm` visibly apply. Not

@@ -49,7 +49,7 @@ pub fn is_irap(nal: &[u8]) -> bool {
 }
 
 /// VPS, SPS and PPS for one stream. Each is optional until the encoder has
-/// sent it (or the SDP carried it).
+/// sent it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParameterSets {
     pub vps: Option<Vec<u8>>,

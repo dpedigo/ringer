@@ -4,9 +4,9 @@
 //! `crate::reolink::streambuf::Reader`, converts the video to AVC
 //! length-prefixed access units and the audio to raw AAC access units, derives
 //! the avcC (SPS/PPS) and AudioSpecificConfig from the frames, and feeds
-//! `xflv::Muxer` + `sink::Sink`. There is no RTSP fallback: if the buffer
-//! cannot be opened or no keyframe arrives within a few seconds it returns an
-//! error and the stream task retries.
+//! `xflv::Muxer` + `sink::Sink`. If the buffer cannot be opened or no keyframe
+//! arrives within a few seconds it returns an error and the stream task
+//! retries.
 //!
 //! The camera's `device` interleaves audio frames into each video stream
 //! buffer with format index 4 (`'5'`), codec char `'0'`: a 16 kHz mono AAC-LC
@@ -14,6 +14,7 @@
 
 use super::hevc::{self, annex_b_nals};
 use super::{audio::AAC_RATES, sink, xflv};
+use crate::camera::Au;
 use crate::reolink::aiboxes::tracked;
 use crate::reolink::streambuf::{Frame, FrameKind, Reader, VideoCodec};
 use anyhow::{bail, Context, Result};
@@ -179,77 +180,39 @@ impl VideoFeed {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct AdtsFrame<'a> {
-    /// The raw AAC access unit (ADTS header stripped).
-    au: &'a [u8],
-    /// Audio object type (AAC-LC is 2).
-    object_type: u8,
-    /// ISO 14496-3 sampling frequency index.
-    rate_index: u8,
-    /// Sampling frequency in Hz.
-    rate: u32,
-    /// Channel configuration (1 = mono).
-    channels: u8,
-    /// Samples in this frame (1024 per raw data block).
-    samples: u32,
-}
-
-/// The payload is normally exactly one ADTS frame (256 bytes at 16 kHz mono
-/// AAC-LC).
-fn parse_adts(mut data: &[u8]) -> Option<Vec<AdtsFrame<'_>>> {
+/// The ADTS frames in a payload, each with its rate in Hz and its samples
+/// (1024 per raw data block). Normally exactly one frame (256 bytes at 16 kHz
+/// mono AAC-LC).
+fn parse_adts(mut data: &[u8]) -> Option<Vec<(Au, u32, u32)>> {
     let mut out = Vec::new();
     while !data.is_empty() {
-        if data.len() < 7 || data[0] != 0xff || data[1] & 0xf6 != 0xf0 {
+        let (au, rest) = Au::split_adts(data)?;
+        let rate = *AAC_RATES.get(au.rate_idx)?;
+        // The header's layer bits are always 0.
+        if data[1] & 0x06 != 0 || au.channels == 0 {
             return None;
         }
-        let protection_absent = data[1] & 1 != 0;
-        let header_len = if protection_absent { 7 } else { 9 };
-        let profile = (data[2] >> 6) & 3;
-        let rate_index = (data[2] >> 2) & 0x0f;
-        let channels = ((data[2] & 1) << 2) | ((data[3] >> 6) & 3);
-        let len = (((data[3] & 3) as usize) << 11)
-            | ((data[4] as usize) << 3)
-            | ((data[5] as usize) >> 5);
-        let blocks = (data[6] & 3) as u32 + 1;
-        let rate = *AAC_RATES.get(rate_index as usize)?;
-        if data.len() < len || len < header_len || channels == 0 {
-            return None;
-        }
-        out.push(AdtsFrame {
-            au: &data[header_len..len],
-            object_type: profile + 1,
-            rate_index,
-            rate,
-            channels,
-            samples: 1024 * blocks,
-        });
-        data = &data[len..];
+        out.push((au, rate, 1024 * ((data[6] & 3) as u32 + 1)));
+        data = rest;
     }
     Some(out)
-}
-
-/// Build the two-byte AudioSpecificConfig for an AAC-LC stream (object type,
-/// sample rate index, channel configuration).
-fn make_asc(object_type: u8, rate_index: u8, channels: u8) -> Vec<u8> {
-    let v = ((object_type as u16 & 0x1f) << 11)
-        | ((rate_index as u16 & 0x0f) << 7)
-        | (channels as u16 & 0x0f) << 3;
-    v.to_be_bytes().to_vec()
 }
 
 /// Audio state for one stream: the ADTS header from the first frame gives the
 /// AudioSpecificConfig, and frame durations advance the audio clock (the
 /// stream-buffer audio header carries no PTS).
 struct AudioFeed {
-    cfg: Option<(Vec<u8>, u32, u8)>,
+    cfg: Option<AacConfig>,
     next_ts_ms: Option<u32>,
     warned_format: bool,
 }
 
-/// An AAC access unit, its timestamp, and the new (ASC, rate, channels) when
-/// the audio configuration first appears or changes.
-type AacUnit = (Vec<u8>, u32, Option<(Vec<u8>, u32, u8)>);
+/// AudioSpecificConfig, rate in Hz and channels.
+type AacConfig = ([u8; 2], u32, u8);
+
+/// An AAC access unit, its timestamp, and the new configuration when it first
+/// appears or changes.
+type AacUnit = (Vec<u8>, u32, Option<AacConfig>);
 
 impl AudioFeed {
     fn new() -> Self {
@@ -261,8 +224,8 @@ impl AudioFeed {
     }
 
     /// Convert one stream-buffer audio frame to raw AAC access units with
-    /// their timestamps, plus a new (ASC, rate, channels) when the audio
-    /// configuration first appears or changes.
+    /// their timestamps, plus the configuration when it first appears or
+    /// changes.
     fn prepare(&mut self, format: u8, data: &[u8]) -> Vec<AacUnit> {
         if format != 4 {
             if !self.warned_format {
@@ -279,20 +242,13 @@ impl AudioFeed {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for f in frames {
-            let cfg = (
-                make_asc(f.object_type, f.rate_index, f.channels),
-                f.rate,
-                f.channels,
-            );
-            let new_cfg = (self.cfg.as_ref() != Some(&cfg)).then(|| cfg.clone());
-            if new_cfg.is_some() {
-                self.cfg = Some(cfg);
-            }
+        for (au, rate, samples) in frames {
+            let cfg = (au.asc(), rate, au.channels);
+            let new_cfg = (self.cfg.replace(cfg) != Some(cfg)).then_some(cfg);
             let ts = *self.next_ts_ms.get_or_insert(0);
-            let dur = ((f.samples as u64 * 1000 + f.rate as u64 / 2) / f.rate as u64) as u32;
+            let dur = ((samples as u64 * 1000 + rate as u64 / 2) / rate as u64) as u32;
             self.next_ts_ms = Some(ts.wrapping_add(dur.max(1)));
-            out.push((f.au.to_vec(), ts, new_cfg));
+            out.push((au.data, ts, new_cfg));
         }
         out
     }
@@ -441,21 +397,21 @@ mod tests {
         frame[7..12].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
         let parsed = parse_adts(&frame).unwrap();
         assert_eq!(parsed.len(), 1);
-        let f = &parsed[0];
+        let (au, rate, samples) = &parsed[0];
         assert_eq!(
-            (f.object_type, f.rate_index, f.rate, f.channels, f.samples),
+            (au.obj, au.rate_idx, *rate, au.channels, *samples),
             (2, 8, 16000, 1, 1024)
         );
-        assert_eq!(f.au.len(), 249);
-        assert_eq!(&f.au[..5], &[0x11, 0x22, 0x33, 0x44, 0x55]);
-        assert_eq!(make_asc(2, 8, 1), vec![0x14, 0x08]);
+        assert_eq!(au.data.len(), 249);
+        assert_eq!(&au.data[..5], &[0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(au.asc(), [0x14, 0x08]);
 
         let mut audio = AudioFeed::new();
         let items = audio.prepare(4, &frame);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].0.len(), 249);
         assert_eq!(items[0].1, 0);
-        assert_eq!(items[0].2, Some((vec![0x14, 0x08], 16000, 1)));
+        assert_eq!(items[0].2, Some(([0x14, 0x08], 16000, 1)));
         let next = audio.prepare(4, &frame);
         assert_eq!(next[0].1, 64); // 1024 samples at 16 kHz
         assert_eq!(next[0].2, None);

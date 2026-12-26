@@ -531,7 +531,7 @@ pub async fn session<C: Camera>(
     let hello = envelope("ubnt_avclient_hello", 0, hello_payload(args, &caps));
     ctrl.send(frame(&hello))?;
 
-    // Events (control endpoint, test timer) go to this session.
+    // Events (the camera's, the control endpoint's) go to this session.
     events.set_session(Some(session_tx.clone()));
     // The SD card can be inserted or removed while the session runs. The
     // camera's card state is refreshed over the bus; tell Protect when the
@@ -768,8 +768,7 @@ pub async fn session<C: Camera>(
                 state.adopted = true; // only an adopted camera is asked for video
                 state.save();
                 tracing::info!("marked adopted; later connections go without the token");
-                // Stop answering discovery and free the adoption port (443 is
-                // the Reolink web server's on the camera).
+                // Stop answering discovery and close the adoption port.
                 if listener.take().is_some() {
                     tracing::info!("adoption endpoint and discovery stopped");
                 }

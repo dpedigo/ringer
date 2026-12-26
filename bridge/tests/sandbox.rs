@@ -258,7 +258,6 @@ async fn store_round_trip() {
                 "AiAlarm",
                 json!({"ai_type":"vehicle","sensitivity":33,"scope":{"area":half}}),
             ),
-            ("NetPort", json!({"httpsPort":8443})),
             ("AutoUpgrade", json!({"enable":0})),
             ("Mask", json!({"enable":1,"area":[area(100,200)]})),
         ];

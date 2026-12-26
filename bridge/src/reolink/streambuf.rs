@@ -8,19 +8,15 @@
 //! size and detection boxes), wrapped in a small LZ4-frame TLV; see
 //! [`parse_ai_metadata`].
 //!
-//! The stock processes (`rtsp`, `recorder`, `netserver`, `device`) read and
-//! write encoded frames through this buffer.  A reader here is a drop-in
-//! replacement for the RTSP hop: open channel/stream, register a reader slot,
-//! follow the writer and yield [`Frame`]s. The writer side
+//! `device` writes encoded frames to this buffer and the other stock processes
+//! read them. A reader registers in a slot, follows the writer and yields
+//! [`Frame`]s (`media::streambuf` sends them to Protect). The writer side
 //! (`streambuf_writer.rs`) is built for tests only.
 //!
-//! It is wired into the bridge as `camera::VideoSource::StreamBuffer` for the
-//! direct `reolink::Device` backend: `media::streambuf` reads frames here and
-//! feeds `xflv::Muxer`; if the buffer cannot be opened it returns an error and
-//! the stream task retries. Video payloads are Annex B access units (with
-//! SPS/PPS prepended to keyframes by the stock writer); audio payloads are ADTS
-//! AAC frames (format index 4 / `'5'`, 16 kHz mono AAC-LC, as `device` writes
-//! in the emulated camera).
+//! Video payloads are Annex B access units (with SPS/PPS prepended to
+//! keyframes by the stock writer); audio payloads are ADTS AAC frames (format
+//! index 4 / `'5'`, 16 kHz mono AAC-LC, as `device` writes in the emulated
+//! camera).
 //!
 //! The camera has streams 0, 1, 4, 6 and 7; 0 (`video1`), 1 (`video2/3`) and
 //! 4 carry H.264 and 16 kHz ADTS AAC, the same in the emulated camera (stream
@@ -385,7 +381,7 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
     if h[0] < b'0' || h[0] > b'O' {
         return None;
     }
-    let tag = u16::from_le_bytes([h[2], h[3]]);
+    let tag = le::u16_at(h, 2);
     if tag == 0x6364 {
         // 'd','c' video header
         let keyframe = match h[1] {
@@ -394,18 +390,18 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
             _ => return None,
         };
         let codec = VideoCodec::from_fourcc(&h[4..8])?;
-        let payload_len = u32::from_le_bytes([h[8], h[9], h[10], h[11]]) as usize;
+        let payload_len = le::u32_at(h, 8) as usize;
         if payload_len == 0 || payload_len >= data_size {
             return None;
         }
-        let extra_len = u16::from_le_bytes([h[12], h[13]]) as usize;
+        let extra_len = le::u16_at(h, 12) as usize;
         let total = 24usize
             .checked_add(extra_len)?
             .checked_add(align8(payload_len))?;
         if total > data_size {
             return None;
         }
-        let pts = u64::from_le_bytes(h[16..24].try_into().ok()?);
+        let pts = le::u64_at(h, 16);
         Some(ParsedHeader {
             total,
             kind: FrameKind::Video { codec, keyframe },
@@ -421,7 +417,7 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
         if format > 4 {
             return None;
         }
-        let payload_len = u16::from_le_bytes([h[4], h[5]]) as usize;
+        let payload_len = le::u16_at(h, 4) as usize;
         if payload_len >= data_size {
             return None;
         }
@@ -513,7 +509,7 @@ fn lz4_block(src: &[u8], out: &mut Vec<u8>, max: usize) -> Option<()> {
         if i + 2 > src.len() {
             return None;
         }
-        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        let offset = le::u16_at(src, i) as usize;
         i += 2;
         if offset == 0 || offset > out.len() {
             return None;
@@ -544,7 +540,7 @@ fn lz4_block(src: &[u8], out: &mut Vec<u8>, max: usize) -> Option<()> {
 /// Decompress one standard LZ4 frame (magic 0x184D2204), bounded to `max`
 /// bytes of output. The content/block checksums are skipped, not checked.
 fn lz4_decompress(src: &[u8], max: usize) -> Option<Vec<u8>> {
-    if src.len() < 7 || u32::from_le_bytes(src[0..4].try_into().ok()?) != LZ4_MAGIC {
+    if src.len() < 7 || le::u32_at(src, 0) != LZ4_MAGIC {
         return None;
     }
     let flg = src[4];
@@ -567,7 +563,7 @@ fn lz4_decompress(src: &[u8], max: usize) -> Option<Vec<u8>> {
         if pos.checked_add(4)? > src.len() {
             return None;
         }
-        let block = u32::from_le_bytes(src[pos..pos + 4].try_into().ok()?);
+        let block = le::u32_at(src, pos);
         pos += 4;
         if block == 0 {
             break;
@@ -971,7 +967,7 @@ impl Reader {
             // Stock requires 24 bytes to copy its header scratch, which makes
             // a trailing 16-byte audio frame wait for more data; an audio
             // header only needs 8 bytes, so accept it here too.
-            let audio_tag = u16::from_le_bytes([h[2], h[3]]) == 0x6277;
+            let audio_tag = le::u16_at(&h, 2) == 0x6277;
             if avail < 24 && !audio_tag {
                 return Ok(None);
             }
@@ -1000,7 +996,7 @@ impl Reader {
                         &mut extra,
                     );
                     if keyframe && extra.len() >= 4 {
-                        parsed.time = u32::from_le_bytes(extra[..4].try_into().unwrap());
+                        parsed.time = le::u32_at(&extra, 0);
                     }
                     if keyframe || extra.len() == extra_len {
                         parsed.ai = parse_ai_metadata(&extra, keyframe);

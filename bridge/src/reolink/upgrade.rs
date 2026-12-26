@@ -49,6 +49,7 @@ use tokio::net::UnixStream;
 
 use super::bus::Bus;
 use super::ctl::{self, DEFAULT_CTL_SOCKET};
+use super::le;
 use super::store::AUTO;
 
 const MSG_UPDATE_PREPARE: u32 = 23001;
@@ -201,13 +202,7 @@ where
         .await
         .context("MSG_UPDATE_CHECK_VER")?;
     ensure_ack(&ack, "MSG_UPDATE_CHECK_VER")?;
-    let code = u32::from_le_bytes(
-        ack.data
-            .get(..4)
-            .context("MSG_UPDATE_CHECK_VER: short answer")?
-            .try_into()
-            .unwrap(),
-    );
+    let code = le::get(&ack.data, 0).context("MSG_UPDATE_CHECK_VER: short answer")?;
     match code {
         2 => {}
         0 => bail!("upgrade: {file_name} is the installed version"),
@@ -226,16 +221,13 @@ where
     upload(path, file_name, total, &mut progress).await?;
 
     // 4. MSG_UPDATE_START: 3716 bytes as cgiserver builds it.
-    let mut start = vec![0u8; UPDATE_START_LEN];
-    start[0xc..0x10].copy_from_slice(&2u32.to_le_bytes());
-    start[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+    let start = le::words(&[0, 0, 0, 2, 1], UPDATE_START_LEN);
     let ack = bus
         .request(AUTO, MSG_UPDATE_START, start, TIMEOUT)
         .await
         .context("MSG_UPDATE_START")?;
     ensure_ack(&ack, "MSG_UPDATE_START")?;
-    if let Some(b) = ack.data.get(..4) {
-        let code = u32::from_le_bytes(b.try_into().unwrap());
+    if let Ok(code) = le::get(&ack.data, 0) {
         if code != 0 {
             bail!("upgrade: start failed (code {code})");
         }

@@ -1,15 +1,12 @@
 //! The camera's internal message bus (`router`, `/dev/ROUT`): receive motion,
-//! AI detections and the doorbell button the moment `device` broadcasts them,
-//! instead of polling the HTTP API. Tested against the stock router under qemu
-//! (`firmware/sandbox/`).
-//!
-//! The stock router accepts a plain client only as module 144, and only one
-//! at a time.
+//! AI detections and the doorbell button the moment `device` broadcasts them.
+//! Tested against the stock router under qemu (`firmware/sandbox/`).
 //!
 //! The bridge registers in module slot 144 (`AMEM`), unused by the stock
-//! processes, for the event broadcasts, answers any request with an ack, and
-//! sends the router a heartbeat every 10 s. Other parts of the bridge send
-//! their own requests to stock modules over the same connection with
+//! processes and the only one the router accepts a plain client in, one at a
+//! time. It registers for the event broadcasts, answers any request with an
+//! ack, and sends the router a heartbeat every 10 s. Other parts of the bridge
+//! send their own requests to stock modules over the same connection with
 //! [`Bus::request`] and [`Bus::post`] (two-way talk to `device`, the config
 //! store).
 //!
@@ -66,6 +63,8 @@ pub const MSG_CBW: u32 = 9103;
 /// colour while dark (colour forced); 4 is the uninitialised sentinel and is
 /// not broadcast.
 const CBW_NIGHT: u32 = 1;
+/// The events we register for. On the bench camera other modules' broadcasts
+/// come without registering for them (`MSG_STG_STAT_NOTIFY` among them).
 const WANT: [u32; 5] = [
     MSG_AI,
     MSG_MD,
@@ -111,7 +110,7 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
     }
     let w = le::u16_at(buf, AI_WIDTH);
     let h = le::u16_at(buf, AI_HEIGHT);
-    let count = u32::from_le_bytes(buf[AI_COUNT..AI_COUNT + 4].try_into().unwrap()) as usize;
+    let count = le::u32_at(buf, AI_COUNT) as usize;
     let mut out = Vec::new();
     for i in 0..count.min(AI_MAX_RECORDS) {
         let at = AI_RECORDS + i * AI_RECORD_LEN;
@@ -239,7 +238,7 @@ impl Frame {
             is_ack: le::u32_at(h, 24) == 1,
             ret: le::u32_at(h, 28) as i32,
             msg: le::u32_at(body, 0),
-            mask: u64::from_le_bytes(body[8..16].try_into()?),
+            mask: le::u64_at(body, 8),
             data: body[20..20 + len].to_vec(),
         })
     }
@@ -272,7 +271,7 @@ fn registration(msgs: &[u32]) -> Vec<u8> {
     b
 }
 
-/// `{u32 channel, u32 state}`, the start of all three messages we take.
+/// `{u32 channel, u32 state}`, the start of the motion, AI and doorbell messages.
 fn channel_state(data: &[u8]) -> Option<(u32, u32)> {
     (data.len() >= 8).then(|| (le::u32_at(data, 0), le::u32_at(data, 4)))
 }
@@ -299,14 +298,8 @@ fn ai_objects(state: u32) -> Vec<(&'static str, bool)> {
 /// Payload for the log: hex with trailing zeros trimmed (the 1320-byte AI
 /// message is mostly zeros).
 fn hex(data: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let end = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-    let mut s = String::with_capacity(end * 2);
-    for &b in &data[..end] {
-        s.push(DIGITS[(b >> 4) as usize] as char);
-        s.push(DIGITS[(b & 0x0f) as usize] as char);
-    }
-    s
+    crate::log::hex(&data[..end])
 }
 
 #[derive(Clone, Copy)]
@@ -483,8 +476,8 @@ struct Inner {
     notifies: Mutex<HashMap<u32, Vec<u8>>>,
     /// Registration count, bumped whenever the bus (re)connects.
     connection: watch::Sender<u64>,
-    /// `MSG_STG_MOUNT_INFO_NOTIFY` and `MSG_STG_STAT_NOTIFY` broadcast count.
-    sd_changed: watch::Sender<u64>,
+    /// `MSG_STG_MOUNT_INFO_NOTIFY` and `MSG_STG_STAT_NOTIFY` broadcasts.
+    card_changed: watch::Sender<()>,
     logger: OnceLock<Logger>,
     /// How often we heartbeat the router, in ms (10 s; shorter in tests).
     heartbeat_ms: AtomicU64,
@@ -500,7 +493,7 @@ impl Default for Bus {
             presses: AtomicU64::new(0),
             notifies: Mutex::new(HashMap::new()),
             connection: watch::channel(0).0,
-            sd_changed: watch::channel(0).0,
+            card_changed: watch::channel(()).0,
             logger: OnceLock::new(),
             heartbeat_ms: AtomicU64::new(10_000),
         }))
@@ -533,11 +526,15 @@ impl Bus {
     }
 
     /// Watch SD-card broadcasts (`MSG_STG_MOUNT_INFO_NOTIFY`,
-    /// `MSG_STG_STAT_NOTIFY`): the value increases by one for each. The bus
-    /// doesn't query the card itself; the caller asks the storage module
-    /// (`MSG_STG_INFO_GET`).
-    pub fn sd_changed_watch(&self) -> watch::Receiver<u64> {
-        self.0.sd_changed.subscribe()
+    /// `MSG_STG_STAT_NOTIFY`). The bus doesn't query the card itself; the
+    /// caller asks the storage module (`MSG_STG_INFO_GET`).
+    pub fn card_changed_watch(&self) -> watch::Receiver<()> {
+        self.0.card_changed.subscribe()
+    }
+
+    /// The storage module broadcast something about the card.
+    pub(crate) fn card_changed(&self) {
+        self.0.card_changed.send_replace(());
     }
 
     fn logger(&self) -> Logger {
@@ -703,10 +700,7 @@ struct Detections {
 impl Detections {
     fn apply(&mut self, f: &Frame) {
         if f.msg == MSG_STG_MOUNT_INFO_NOTIFY || f.msg == super::sd::MSG_STG_STAT_NOTIFY {
-            self.bus
-                .0
-                .sd_changed
-                .send_modify(|n| *n = n.wrapping_add(1));
+            self.bus.card_changed();
             return;
         }
         if f.msg == MSG_CBW {

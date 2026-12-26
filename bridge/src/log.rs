@@ -4,9 +4,7 @@
 //! A log sink that falls behind (or a flood of large protocol frames) must
 //! neither block the async runtime nor grow memory without limit: lines are
 //! queued on a writer thread up to a fixed byte budget, then dropped and
-//! counted. Off the camera (and for the `upgrade` / `store-get` subcommands)
-//! the sink is stdout. On the camera it is `/mnt/tmp/ringer/current`,
-//! rotated to `/mnt/tmp/ringer/previous` at 1 MiB, one older file kept.
+//! counted. The file is rotated at 1 MiB, one older file kept.
 
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +12,17 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Lowercase hex, for payloads in the log.
+pub fn hex(data: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(data.len() * 2);
+    for &b in data {
+        s.push(DIGITS[(b >> 4) as usize] as char);
+        s.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    s
+}
 
 /// Largest single formatted log line kept (a 32 KiB bus frame in hex plus
 /// fields fits comfortably).

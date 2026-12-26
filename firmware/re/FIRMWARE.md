@@ -4,7 +4,7 @@ What is known about the stock camera and its firmware that isn't tied to
 one piece of the bridge's code. Facts about something the bridge uses live
 next to that code: the message bus in `bridge/src/reolink/bus.rs`, the
 config store in `store.rs`, the stream buffer in `streambuf.rs`, snapshots in
-`snap.rs`, the SD card in `sd.rs`, Wi-Fi in `wifi.rs`, updates in
+`snap.rs`, the SD card in `sd.rs`, setting Wi-Fi in `wifi.rs`, updates in
 `upgrade.rs` and `firmware/pakfs.sh`, the flash layout in
 `firmware/qemu/flash.py`.
 
@@ -129,3 +129,64 @@ with `snap wait_sdc timeout`. With a card the JPEG goes to
 `MSG_STG_INFO_GET` gets `ret -10009`. Dropping `recorder` would need the
 bridge to answer as module 125, which `router` may not allow a second
 client.
+
+## Wi-Fi
+
+The config is an 804-byte (`0x324`) `cfg_wifi_t` in `router`'s store, saved
+as `/mnt/para/link.cfg` (`link_config_t` XML). The router's validation
+(`FUN_000775e4`) takes an SSID shorter than 32 bytes and a key that is empty
+or 8 to 63 bytes. Layout (little-endian; from router `FUN_00059c6c` load and
+`FUN_0006743c` save, and the captured `SetWifi` payload):
+
+```text
++0x000 u32   wifimode
++0x004 u32   station.freq_policy (1, 3 or 4; cgiserver rejects others)
++0x008 [u8;128] station.ssid   (NUL-padded)
++0x088 [u8;128] station.key    (plain text, NUL-padded; not obfuscated)
++0x108 [u8;32]  country_code
++0x128 u32      station.bdhcp
++0x12c u32      station.bautodns
++0x130 [u8;16]  station.ip
++0x140 [u8;24]  station.mac
++0x158 [u8;16]  station.gateway
++0x168 [u8;16]  station.netmask
++0x178 [u8;16]  station.dns1
++0x188 [u8;16]  station.dns2
++0x19c u32      ap.hide_ssid
++0x1a0 [u8;128] ap.ssid
++0x220 [u8;128] ap.key
++0x2a0 u32      ap.auth_mode
++0x2a4 u32      ap.encrypt_type
++0x2a8 u32      ap.channel
++0x2ac u32      ap.netbase.dhcp
++0x2b0 u32      ap.netbase.auto_dns
++0x2b4 [u8;16]  ap.netbase.ip
++0x2c4 [u8;24]  ap.netbase.mac
++0x2dc [u8;16]  ap.netbase.gateway
++0x2ec [u8;16]  ap.netbase.netmask
++0x2fc [u8;16]  ap.netbase.dns1
++0x30c [u8;16]  ap.netbase.dns2
++0x31c u32      ap.netbase.auto_assign_ip
+```
+
+`cgiserver`'s `GetWifi` masks a non-empty key as `***********` in its JSON.
+
+On `device`, the network module's `MSG_CFG_WIFI_NOTIFY` handler
+(`FUN_00032fd4`) stores the struct and, when the station SSID/key,
+freqPolicy or country change, writes `/mnt/tmp/atheros_config.conf` and
+starts `/sbin/wpa_supplicant -i wlan0 -c ... -B` (the config has
+`ctrl_interface=/mnt/tmp/wpa_supplicant`, `update_config=1`, `ap_scan=1`,
+and a `network` block: `scan_ssid=1`, `ssid="..."`, and for a key shorter
+than 64 bytes `psk='<hex of the key bytes>'`, or `key_mgmt=NONE` when the
+key is empty). It leaves the separate `eth0` net state alone, so Ethernet
+stays up. A wrong key only leaves wlan0 unassociated while wpa_supplicant
+retries; the device monitor's reset/reboot path (`FUN_00037d64`) is for a
+missing `wlan0` interface, not an authentication failure.
+
+On the bench camera, with Wi-Fi set while on Ethernet, `device` started
+`wpa_supplicant` only once the cable was pulled; then, without a reboot,
+`LINK` (110) sent 10003 naming `wlan0`, `CONF` sent
+`MSG_CFG_LINK_CTRL_NOTIFY` (2149) = 1, and `wlan0` had a DHCP address 7 s
+after the link went down. The config `device` wrote had the network twice:
+5 GHz only at priority 10, and any band at priority 1. `netserver` sets
+Wi-Fi through the same store.

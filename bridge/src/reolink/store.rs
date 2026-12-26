@@ -1,5 +1,4 @@
-//! The camera's configuration over the message bus, in place of the HTTP
-//! API's `Get*`/`Set*`.
+//! The camera's configuration over the message bus.
 //!
 //! `router`'s config store (`CONF`) owns the settings as binary structs, one
 //! per family: `MSG_CFG_<X>_GET` returns it, `MSG_CFG_<X>_SET` takes the whole
@@ -7,15 +6,11 @@
 //! registered for it (at registration and after each change). Requests go to
 //! module 1 (`AUTO`), which routes by message id, as `cgiserver` does.
 //!
-//! [`get`] and [`set`] speak the HTTP API's JSON (`GetIsp` -> `{"Isp": {..}}`,
-//! `SetIsp` with the same object) for the fields mapped in [`CMDS`], so a
-//! caller written against the HTTP API can switch over unchanged. Unmapped
-//! bytes are kept as the camera has them. Offsets and encodings are measured
-//! against the stock `cgiserver` under qemu (`firmware/re/bus.py fieldmap`).
-//!
-//! The bridge calls this through [`super::config`] when `reolink_bus`
-//! is set: Protect's settings, the HTTPS port move, automatic
-//! firmware updates and reboot go over the bus.
+//! [`get`] and [`set`] use the stock HTTP API's JSON (`GetIsp` -> `{"Isp":
+//! {..}}`, `SetIsp` with the same object) for the fields mapped in [`CMDS`],
+//! so they can be compared with the stock `cgiserver`. Unmapped bytes are kept
+//! as the camera has them. Offsets and encodings are measured against the
+//! stock `cgiserver` under qemu (`firmware/re/bus.py fieldmap`).
 
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Map, Value};
@@ -60,7 +55,6 @@ macro_rules! fam {
 fam!(UPDATE, "UPDATE", 2012, 2011, None, 12);
 fam!(REC, "REC", 2066, 2064, None, 40);
 fam!(REC_TASK, "REC_TASK", 2065, 2063, None, 688);
-fam!(SERV_BASIC, "SERV_BASIC", 2032, 2031, None, 724);
 fam!(PRIVATE_MASK, "PRIVATE_MASK", 2082, 2081, Some(2084), 108);
 fam!(OSD, "OSD", 2102, 2101, Some(2104), 88);
 fam!(MD, "MD", 2122, 2121, Some(2125), 15740);
@@ -101,11 +95,10 @@ pub const WIFI: Family = Family {
     len: super::wifi::CONFIG_LEN,
 };
 
-pub const FAMILIES: [&Family; 22] = [
+pub const FAMILIES: [&Family; 21] = [
     &UPDATE,
     &REC,
     &REC_TASK,
-    &SERV_BASIC,
     &PRIVATE_MASK,
     &OSD,
     &MD,
@@ -311,10 +304,6 @@ pub const CMDS: &[Cmd] = &[
             f!("newSens.sens.3.priority", MD, 220, Kind::U32),
             f!("scope.table", MD, 236, Kind::Grid),
         ],
-    },
-    Cmd {
-        key: "NetPort",
-        fields: &[f!("httpsPort", SERV_BASIC, 40, Kind::U32)],
     },
     Cmd {
         key: "AutoUpgrade",
@@ -956,10 +945,7 @@ pub fn leaf_paths(v: &Value) -> Vec<String> {
 
 /// Reboot the camera (`MSG_POWER_RESET` to the router, as `cgiserver` does).
 pub fn reboot(bus: &Bus) -> Result<()> {
-    let mut d = vec![0u8; 140];
-    d[0] = 1;
-    d[4] = 1;
-    bus.post(ROTE, MSG_POWER_RESET, d)
+    bus.post(ROTE, MSG_POWER_RESET, le::words(&[1, 1], 140))
 }
 
 #[cfg(test)]

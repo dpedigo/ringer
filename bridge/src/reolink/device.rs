@@ -1,10 +1,5 @@
 //! The on-camera Reolink backend: the bridge runs on the camera and talks to
 //! its hardware through the message bus (`--reolink-bus`).
-//!
-//! Everything goes over the bus: events, settings, reboot, talk, snapshots,
-//! the firmware hold and the upgrade control socket. Video and audio come from
-//! `device`'s shared-memory stream buffers, never RTSP or the camera's HTTP
-//! API.
 
 use super::{bus, config, ctl, recovery, sd, settings, snap, speaker, store, wifi};
 use crate::camera::settings::{Change, Image};
@@ -23,8 +18,7 @@ pub struct Device {
     pub bus_path: String,
     bus: bus::Bus,
     image: Mutex<Image>,
-    /// The SD card state from the storage module over the bus, refreshed on
-    /// connect and on each `MSG_STG_MOUNT_INFO_NOTIFY` (`MSG_STG_INFO_GET`).
+    /// The SD card state from the storage module ([`watch_card`]).
     card: watch::Sender<Option<SdCard>>,
     /// The last full and sized snapshots and when they were taken. Protect
     /// asks for several cuts of one event at once; they share one JPEG, taken
@@ -134,6 +128,30 @@ async fn refresh_card(bus: &bus::Bus, card: &watch::Sender<Option<SdCard>>) {
     }
 }
 
+/// Keep `card` current: ask the storage module when the bus (re)connects and
+/// after its broadcasts (one query for several queued), never on a timer.
+async fn watch_card(bus: bus::Bus, card: watch::Sender<Option<SdCard>>) {
+    let mut changes = bus.card_changed_watch();
+    let mut conn = bus.connection_watch();
+    if *conn.borrow_and_update() == 0 && conn.changed().await.is_err() {
+        return;
+    }
+    loop {
+        // Marked seen before asking: a broadcast that arrives during the query
+        // may be newer than its answer, so it means asking again.
+        conn.borrow_and_update();
+        changes.borrow_and_update();
+        refresh_card(&bus, &card).await;
+        let changed = tokio::select! {
+            r = changes.changed() => r,
+            r = conn.changed() => r,
+        };
+        if changed.is_err() {
+            return;
+        }
+    }
+}
+
 impl Camera for Device {
     fn capabilities(&self) -> Capabilities {
         // The stream buffer header carries the main stream's encoder, so the
@@ -160,24 +178,17 @@ impl Camera for Device {
         tokio::spawn(self.bus.clone().run(self.bus_path.clone(), events));
         let bus = self.bus.clone();
         tokio::spawn(async move {
-            loop {
-                if config::wait_connected(&bus).await.is_ok() {
-                    match store::device_info(&bus).await {
-                        Ok(d) => {
-                            tracing::info!(
-                                model = %d.model,
-                                firmware = %d.firmware_version,
-                                hardware = %d.hardware_version,
-                                serial = %d.serial,
-                                "camera device info"
-                            );
-                            break;
-                        }
-                        Err(e) => tracing::debug!("camera device info: {e:#}"),
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
+            let d = config::retry(&bus, "read the camera's device info", || {
+                store::device_info(&bus)
+            })
+            .await;
+            tracing::info!(
+                model = %d.model,
+                firmware = %d.firmware_version,
+                hardware = %d.hardware_version,
+                serial = %d.serial,
+                "camera device info"
+            );
         });
         // Keep Reolink's firmware updates from replacing ours.
         tokio::spawn(config::hold_firmware(self.bus.clone()));
@@ -190,52 +201,7 @@ impl Camera for Device {
                 recovery::flash_pending(bus, pending).await;
             });
         }
-        // SD card state over the bus: query STG_ MSG_STG_INFO_GET once when
-        // the bus (re)connects and once per wake-up on mount or stat
-        // broadcasts (several queued broadcasts need one query), never on a
-        // timer. The mount point still comes from /proc/mounts.
-        let bus = self.bus.clone();
-        let card = self.card.clone();
-        tokio::spawn(async move {
-            let mut changes = bus.sd_changed_watch();
-            let mut conn = bus.connection_watch();
-            let mut seen_conn = 0u64;
-            loop {
-                let generation = loop {
-                    let g = *conn.borrow_and_update();
-                    if g != seen_conn {
-                        break g;
-                    }
-                    if conn.changed().await.is_err() {
-                        return;
-                    }
-                };
-                seen_conn = generation;
-                refresh_card(&bus, &card).await;
-                // Broadcasts while connecting are covered by this query.
-                changes.borrow_and_update();
-                loop {
-                    tokio::select! {
-                        r = changes.changed() => {
-                            if r.is_err() {
-                                return;
-                            }
-                            changes.borrow_and_update();
-                            refresh_card(&bus, &card).await;
-                        }
-                        r = conn.changed() => {
-                            if r.is_err() {
-                                return;
-                            }
-                            let g = *conn.borrow_and_update();
-                            if g != seen_conn {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        });
+        tokio::spawn(watch_card(self.bus.clone(), self.card.clone()));
     }
 
     /// The camera's own name, `DEV_NAME` over the bus, waited for up to 30 s
@@ -423,13 +389,67 @@ impl Camera for Device {
                 stream,
             )
         })
-        .await?
+        .await
+        .map_err(Into::into)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TestDir;
+    use crate::reolink::bus::fake_router::{serve, Seen};
+    use crate::reolink::bus::TEST_BUS_LOCK;
+    use tokio::sync::mpsc;
+
+    /// Run `cam`'s bus and wait until it is up on the fake router just spawned.
+    async fn run_bus(cam: &Device) -> mpsc::UnboundedReceiver<Event> {
+        while !std::path::Path::new(&cam.bus_path).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (events, rx) = mpsc::unbounded_channel();
+        tokio::spawn(cam.bus.clone().run(cam.bus_path.clone(), events));
+        while !cam.bus.connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rx
+    }
+
+    /// A camera on a fake router that answers snapshots with one JPEG.
+    struct Bench {
+        cam: Device,
+        seen: Arc<Mutex<Seen>>,
+        _events: mpsc::UnboundedReceiver<Event>,
+        _press: mpsc::UnboundedSender<()>,
+        _dir: TestDir,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Bench {
+        async fn new(jpeg: &[u8], refuse_sized: bool) -> Bench {
+            let lock = TEST_BUS_LOCK.lock().await;
+            let dir = TestDir::new("device");
+            let jpeg_path = dir.join("01_20261220052653062.jpg");
+            std::fs::write(&jpeg_path, jpeg).unwrap();
+            let sock = dir.join("bus");
+            let seen = Arc::new(Mutex::new(Seen {
+                snap_path: Some(jpeg_path.to_string_lossy().into_owned()),
+                snap_refuse_sized: refuse_sized,
+                ..Seen::default()
+            }));
+            let (press, press_rx) = mpsc::unbounded_channel();
+            tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
+            let cam = Device::new(sock.to_string_lossy().into_owned());
+            Bench {
+                _events: run_bus(&cam).await,
+                cam,
+                seen,
+                _press: press,
+                _dir: dir,
+                _lock: lock,
+            }
+        }
+    }
 
     #[test]
     fn detect_objects_follow_supported_ai() {
@@ -449,36 +469,47 @@ mod tests {
     /// release deletes it, so the requests must share one snapshot.
     #[tokio::test]
     async fn concurrent_snapshots_share_one_bus_snapshot() {
-        use crate::reolink::bus::fake_router::{serve, Seen};
-        use std::sync::Arc;
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-snaps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let jpeg_path = dir.join("01_20261220052653062.jpg");
         let jpeg = [0xff, 0xd8, 7, 7, 0xff, 0xd9];
-        std::fs::write(&jpeg_path, jpeg).unwrap();
-        let sock = dir.join("bus");
-        let seen = Arc::new(Mutex::new(Seen {
-            snap_path: Some(jpeg_path.to_string_lossy().into_owned()),
-            ..Seen::default()
-        }));
-        let (_press, press_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let cam = Device::new(sock.to_string_lossy().into_owned());
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(cam.bus.clone().run(cam.bus_path.clone(), events));
-        while !cam.bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let bench = Bench::new(&jpeg, false).await;
+        let (cam, seen) = (&bench.cam, &bench.seen);
 
         let (a, b, c) = tokio::join!(cam.snapshot(), cam.snapshot(), cam.snapshot());
         for got in [a, b, c] {
             assert_eq!(got.as_deref(), Some(&jpeg[..]));
         }
         assert_eq!(seen.lock().unwrap().snaps.len(), 1, "one bus snapshot");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A card broadcast during a card query may be newer than its answer: the
+    /// card is asked again.
+    #[tokio::test]
+    async fn card_broadcast_during_a_query_is_not_lost() {
+        use crate::reolink::bus::fake_router::serve_answers;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _test_lock = TEST_BUS_LOCK.lock().await;
+        let dir = TestDir::new("card-watch");
+        let sock = dir.join("bus");
+        let cam = Device::new(sock.to_string_lossy().into_owned());
+        let queries = Arc::new(AtomicUsize::new(0));
+        let (bus, asked) = (cam.bus.clone(), queries.clone());
+        tokio::spawn(serve_answers(sock, move |to, msg, _| {
+            let card_query = (to, msg) == (sd::STG, sd::MSG_STG_INFO_GET);
+            if card_query && asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                bus.card_changed();
+            }
+            async move { card_query.then(|| (0, vec![0; 0xa88])) }
+        }));
+        let _events = run_bus(&cam).await;
+        tokio::spawn(watch_card(cam.bus.clone(), cam.card.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queries.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the card is asked again");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(queries.load(Ordering::SeqCst), 2, "and not polled");
     }
 
     /// A 640x480 JPEG header (only the size matters to the cache).
@@ -494,29 +525,9 @@ mod tests {
     /// when the camera returns a frame that covers both.
     #[tokio::test]
     async fn concurrent_sized_snapshots_share_one_bus_snapshot() {
-        use crate::reolink::bus::fake_router::{serve, Seen};
-        use std::sync::Arc;
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-sized-snaps-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let jpeg_path = dir.join("02_20261220052653062.jpg");
         let jpeg = sub_jpeg();
-        std::fs::write(&jpeg_path, &jpeg).unwrap();
-        let sock = dir.join("bus");
-        let seen = Arc::new(Mutex::new(Seen {
-            snap_path: Some(jpeg_path.to_string_lossy().into_owned()),
-            ..Seen::default()
-        }));
-        let (_press, press_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let cam = Device::new(sock.to_string_lossy().into_owned());
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(cam.bus.clone().run(cam.bus_path.clone(), events));
-        while !cam.bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let bench = Bench::new(&jpeg, false).await;
+        let (cam, seen) = (&bench.cam, &bench.seen);
 
         let (a, b) = tokio::join!(cam.snapshot_sized(360, 360), cam.snapshot_sized(640, 360));
         assert_eq!(a.as_deref(), Some(&jpeg[..]));
@@ -527,37 +538,14 @@ mod tests {
             snaps[0] == snap::request_sized(360, 360) || snaps[0] == snap::request_sized(640, 360),
             "unexpected sized request"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A refused sized request falls back to the full snapshot.
     #[tokio::test]
     async fn sized_snapshot_falls_back_to_full() {
-        use crate::reolink::bus::fake_router::{serve, Seen};
-        use std::sync::Arc;
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
-        let dir =
-            std::env::temp_dir().join(format!("ringer-sized-fallback-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let jpeg_path = dir.join("03_20261220052653063.jpg");
         let jpeg = sub_jpeg();
-        std::fs::write(&jpeg_path, &jpeg).unwrap();
-        let sock = dir.join("bus");
-        let seen = Arc::new(Mutex::new(Seen {
-            snap_path: Some(jpeg_path.to_string_lossy().into_owned()),
-            snap_refuse_sized: true,
-            ..Seen::default()
-        }));
-        let (_press, press_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let cam = Device::new(sock.to_string_lossy().into_owned());
-        let (events, _rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(cam.bus.clone().run(cam.bus_path.clone(), events));
-        while !cam.bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let bench = Bench::new(&jpeg, true).await;
+        let (cam, seen) = (&bench.cam, &bench.seen);
 
         let got = cam.snapshot_sized(640, 360).await.unwrap();
         assert_eq!(got, jpeg);
@@ -573,6 +561,5 @@ mod tests {
         // Too old to share: freed.
         tokio::time::sleep(SNAP_REUSE + Duration::from_millis(200)).await;
         assert!(cam.last_snap.lock().await.full.is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

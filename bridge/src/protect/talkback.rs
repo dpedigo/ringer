@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 use crate::camera::{Au, Camera, TalkSink};
+use crate::log::hex;
 use crate::media::audio::AAC_RATES;
 
 /// Two-way talk's state: the format Protect announced and the ports being
@@ -98,7 +99,7 @@ impl Talkback {
             return (out, true);
         }
         while !d.is_empty() {
-            let Some((au, rest)) = split_adts(d) else {
+            let Some((au, rest)) = Au::split_adts(d) else {
                 return (out, false);
             };
             out.push(au);
@@ -123,34 +124,6 @@ fn classify(d: &[u8]) -> Kind {
     } else {
         Kind::RawAac
     }
-}
-
-fn hex(d: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(d.len() * 2);
-    for b in d {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-/// Next ADTS frame at the start of `d`, and the rest.
-pub fn split_adts(d: &[u8]) -> Option<(Au, &[u8])> {
-    if d.len() < 7 || d[0] != 0xFF || d[1] & 0xF0 != 0xF0 {
-        return None;
-    }
-    let hl = if d[1] & 1 == 0 { 9 } else { 7 }; // CRC present
-    let len = ((d[3] as usize & 3) << 11) | ((d[4] as usize) << 3) | (d[5] as usize >> 5);
-    if len < hl || len > d.len() {
-        return None;
-    }
-    let au = Au {
-        obj: (d[2] >> 6) + 1,
-        rate_idx: ((d[2] >> 2) & 15) as usize,
-        channels: ((d[2] & 1) << 2) | (d[3] >> 6),
-        data: d[hl..len].to_vec(),
-    };
-    Some((au, &d[len..]))
 }
 
 /// The Opus payload of an RTP version-2 datagram (RFC 3550): skip the fixed
@@ -333,12 +306,12 @@ mod tests {
             d.extend_from_slice(&adts_header(2, 7, 1, n));
             d.extend(std::iter::repeat_n(0xAB, n));
         }
-        let (a, rest) = split_adts(&d).unwrap();
+        let (a, rest) = Au::split_adts(&d).unwrap();
         assert_eq!((a.obj, a.rate_idx, a.channels, a.data.len()), (2, 7, 1, 10));
-        let (b, rest) = split_adts(rest).unwrap();
+        let (b, rest) = Au::split_adts(rest).unwrap();
         assert_eq!(b.data.len(), 20);
         assert!(rest.is_empty());
-        assert!(split_adts(&d[..12]).is_none()); // truncated
+        assert!(Au::split_adts(&d[..12]).is_none()); // truncated
     }
 
     #[test]

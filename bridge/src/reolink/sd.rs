@@ -1,5 +1,5 @@
 //! The Reolink SD card: where `recorder` writes MP4 recordings and how to
-//! find them by time, without `cgiserver` or the HTTP API.
+//! find them by time.
 //!
 //! From `libStorageFileManager.so`, `recorder` and the doorbell firmware:
 //! the card is mounted by `autosd.sh` at `/mnt/sda` (vfat or exfat), and
@@ -25,6 +25,7 @@
 //! capture.
 
 use crate::camera::{RecordMode, RecordStream, Recording, SdCard};
+use crate::clock::{civil_from_days, days_from_civil};
 use crate::reolink::bus::Bus;
 use crate::reolink::le;
 use crate::reolink::store;
@@ -39,7 +40,10 @@ pub const STG: u32 = 125;
 pub const MSG_STG_INFO_GET: u32 = 21101;
 /// `MSG_STG_MOUNT_INFO_NOTIFY`: 8-byte broadcast `{u32 mounted, u32 count}`.
 pub const MSG_STG_MOUNT_INFO_NOTIFY: u32 = 21106;
-/// `MSG_STG_STAT_NOTIFY`: storage slot state/usage changed (1168 bytes).
+/// `MSG_STG_STAT_NOTIFY` (1168 bytes): `recorder` sends it to a module that
+/// has just registered, and when the number of cards or the disk-full state
+/// changes or a format starts, not when the used space grows
+/// (`FUN_00023410`, `FUN_00022b0c`).
 pub const MSG_STG_STAT_NOTIFY: u32 = 21103;
 pub const MSG_STG_FORMAT: u32 = 21102;
 /// `MSG_APP_TZ_DST_DEF`: the config store's current timezone/DST (60 bytes);
@@ -98,9 +102,7 @@ pub async fn set_record_mode(bus: &Bus, mode: RecordMode) -> Result<()> {
 /// `MSG_STG_FORMAT`: 72 bytes `{u32 count, [u32 id, u32 fs_type] x 8}`.
 /// The stock API sends one storage, number 0, with fs type 1 (an IPC's).
 pub async fn format_card(bus: &Bus) -> Result<()> {
-    let mut d = vec![0u8; 72];
-    d[0] = 1;
-    d[8] = 1;
+    let d = le::words(&[1, 0, 1], 72);
     let a = bus
         .request(STG, MSG_STG_FORMAT, d, Duration::from_secs(60))
         .await?;
@@ -290,10 +292,7 @@ impl TimeZone {
             "timezone payload is {} bytes, expected 60",
             data.len()
         );
-        let w = |i: usize| -> Result<i32> {
-            let b = &data[i * 4..i * 4 + 4];
-            Ok(i32::from_le_bytes(b.try_into().unwrap()))
-        };
+        let w = |i: usize| -> Result<i32> { Ok(le::get(data, i * 4)? as i32) };
         let offset = w(0)?;
         let enabled = w(1)? != 0;
         let dst = if enabled {
@@ -414,17 +413,7 @@ pub async fn timezone_from_bus(bus: &Bus) -> Result<TimeZone> {
     Ok(tz)
 }
 
-/// Days since 1970-01-01 for a proleptic Gregorian date (day may overflow).
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
+/// Seconds since 1970 of a local time.
 fn naive_seconds(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> Option<i64> {
     if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h >= 24 || m >= 60 || s > 60 {
         return None;
@@ -495,7 +484,7 @@ fn dst_transitions(offset: i32, rule: &DstRule, year: i32) -> Option<(i64, i64)>
 }
 
 fn fixed_is_dst(offset: i32, rule: &DstRule, utc: i64) -> bool {
-    let year = crate::clock::civil_from_days(utc.div_euclid(86400)).0 as i32;
+    let year = civil_from_days(utc.div_euclid(86400)).0 as i32;
     let Some((start, end)) = dst_transitions(offset, rule, year) else {
         return false;
     };
@@ -569,9 +558,8 @@ fn parse_file_name(name: &str, tz: &TimeZone) -> Option<ParsedName> {
     if end_ms <= begin_ms {
         // A recording crossing midnight ends on the next day (or a zero end
         // time means the same).
-        end_ms = tz
-            .local_to_utc_ms(y, mo, d + 1, h2, m2, s2, dst_flag)
-            .unwrap_or(begin_ms);
+        let (y, mo, d) = civil_from_days(days_from_civil(y as i64, mo, d) + 1);
+        end_ms = tz.local_to_utc_ms(y as i32, mo, d, h2, m2, s2, dst_flag)?;
     }
     Some(ParsedName {
         stream,
@@ -609,27 +597,11 @@ fn walk(dir: &Path, depth: usize, tz: &TimeZone, stream: char, out: &mut Vec<Rec
             if parsed.stream != stream || parsed.in_progress {
                 continue;
             }
-            let mut end_ms = parsed.end_ms;
-            if end_ms <= parsed.begin_ms {
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    if let Ok(mtime) = meta.modified() {
-                        if let Ok(d) = mtime.duration_since(std::time::UNIX_EPOCH) {
-                            let m = d.as_millis() as u64;
-                            if m > parsed.begin_ms {
-                                end_ms = m;
-                            }
-                        }
-                    }
-                }
-                if end_ms <= parsed.begin_ms {
-                    end_ms = parsed.begin_ms.saturating_add(1000);
-                }
-            }
             out.push(Recording {
                 name: name.to_string(),
                 path,
                 begin_ms: parsed.begin_ms,
-                end_ms,
+                end_ms: parsed.end_ms,
             });
         }
     }
@@ -643,14 +615,11 @@ pub fn recordings_in(
     end_ms: u64,
     tz: &TimeZone,
     stream: RecordStream,
-) -> Result<Vec<Recording>> {
+) -> Vec<Recording> {
     let stream = match stream {
         RecordStream::Main => 'M',
         RecordStream::Sub => 'S',
     };
-    if !root.is_dir() {
-        return Ok(Vec::new());
-    }
     let mut all = Vec::new();
     walk(root, 0, tz, stream, &mut all);
     let mut out: Vec<Recording> = all
@@ -662,12 +631,7 @@ pub fn recordings_in(
             .cmp(&b.begin_ms)
             .then_with(|| a.name.cmp(&b.name))
     });
-    out.into_iter()
-        .map(|r| {
-            std::fs::metadata(&r.path).with_context(|| format!("stat {}", r.path.display()))?;
-            Ok(r)
-        })
-        .collect()
+    out
 }
 
 #[cfg(test)]
@@ -716,6 +680,30 @@ mod tests {
         assert!(parse_file_name("RecM00_20261315_120000_120030_x.mp4", &tz).is_none());
         assert!(parse_file_name("RecX00_20261215_120000_120030_x.mp4", &tz).is_none());
         assert!(parse_file_name("something.mp4", &tz).is_none());
+    }
+
+    #[test]
+    fn recording_crossing_midnight_ends_the_next_day() {
+        let tz = TimeZone::Fixed {
+            offset: 28800,
+            dst: None,
+        };
+        for (date, next) in [
+            ("20261031", (2026, 11, 1)),
+            ("20261130", (2026, 12, 1)),
+            ("20261231", (2027, 1, 1)),
+            ("20270228", (2027, 3, 1)),
+            ("20280228", (2028, 2, 29)),
+        ] {
+            let p = parse_file_name(&format!("RecM00_{date}_235950_000020_x.mp4"), &tz).unwrap();
+            let (y, mo, d) = next;
+            assert_eq!(
+                Some(p.end_ms),
+                tz.local_to_utc_ms(y, mo, d, 0, 0, 20, false),
+                "{date}"
+            );
+            assert_eq!(p.end_ms - p.begin_ms, 30_000, "{date}");
+        }
     }
 
     #[test]
@@ -845,7 +833,7 @@ proc /proc proc rw 0 0
         let tz = TimeZone::utc();
         let begin = tz.local_to_utc_ms(2026, 12, 15, 11, 59, 0, false).unwrap();
         let end = tz.local_to_utc_ms(2026, 12, 15, 12, 5, 0, false).unwrap();
-        let got = recordings_in(&root, begin, end, &tz, RecordStream::Main).unwrap();
+        let got = recordings_in(&root, begin, end, &tz, RecordStream::Main);
         let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -854,7 +842,7 @@ proc /proc proc rw 0 0
                 "RecM00_20261215_120100_120130_0_0_0_0_0.mp4",
             ]
         );
-        let got = recordings_in(&root, begin, end, &tz, RecordStream::Sub).unwrap();
+        let got = recordings_in(&root, begin, end, &tz, RecordStream::Sub);
         let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["RecS00_20261215_120000_120030_0_0_0_0_0.mp4"]);
         let _ = std::fs::remove_dir_all(&root);

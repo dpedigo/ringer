@@ -51,13 +51,13 @@ impl Camera for FakeCam {
         })
     }
     async fn recordings(&self, begin_ms: u64, end_ms: u64) -> anyhow::Result<Vec<Recording>> {
-        ringer::reolink::sd::recordings_in(
+        Ok(ringer::reolink::sd::recordings_in(
             &self.card,
             begin_ms,
             end_ms,
             &test_tz(),
             ringer::camera::RecordStream::Main,
-        )
+        ))
     }
 }
 
@@ -78,9 +78,7 @@ struct Upload {
     body: Vec<u8>,
 }
 
-async fn read_http_request(
-    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-) -> Upload {
+async fn read_http_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Upload {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -323,6 +321,64 @@ async fn sd_card_storage_and_download() {
         r = ringer::run(bridge, cam) => panic!("the bridge stopped: {r:?}"),
         _ = protect_side => {}
     }
+}
+
+/// Files deleted between the listing and the upload are skipped, and the last
+/// one that is left still ends the upload.
+#[tokio::test]
+async fn upload_skips_deleted_recordings() {
+    let _ = tls::ring_provider().install_default();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-deleted");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<Recording> = ["gone1", "first", "gone2", "second", "gone3"]
+        .map(|name| Recording {
+            name: name.into(),
+            path: dir.join(name),
+            begin_ms: 0,
+            end_ms: 1,
+        })
+        .into();
+    for kept in ["first", "second"] {
+        std::fs::write(dir.join(kept), kept).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/up", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            paths.push(read_http_request(&mut s).await.path);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+        paths
+    });
+    let timeout = std::time::Duration::from_secs(10);
+    ringer::protect::sd::upload_recordings(&reqwest::Client::new(), &base, &files, timeout)
+        .await
+        .unwrap();
+    let paths = common::step("the two uploads", server).await.unwrap();
+    assert_eq!(
+        paths,
+        [
+            "/up?filename=first&next=true",
+            "/up?filename=second&next=false"
+        ]
+    );
+
+    // Any other failure to read the card is an error.
+    let mut unreadable = files[1].clone();
+    unreadable.path = unreadable.path.join("not-a-directory");
+    let r = ringer::protect::sd::upload_recordings(
+        &reqwest::Client::new(),
+        &base,
+        &[unreadable],
+        timeout,
+    )
+    .await;
+    assert!(r.is_err(), "{r:?}");
 }
 
 struct ToggleCam {

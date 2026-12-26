@@ -95,8 +95,8 @@ fn box_size(obj: &str) -> (u32, u32) {
     }
 }
 
-/// One simulated object crossing the frame, as EventSmartDetect messages
-/// (enter, moving every 400 ms, leave), in the shape real G4 cameras send.
+/// One object in the frame, detected or simulated, as EventSmartDetect
+/// messages (enter, moving, leave), in the shape real G4 cameras send.
 struct SmartTrack {
     obj: String,
     tracker: u64,
@@ -719,7 +719,7 @@ pub enum Action {
     Package,
 }
 
-/// Events driven by a real detector (the Reolink poller), not a script:
+/// Events driven by the camera's detector, not a script:
 /// motion and smart tracks follow the source's on/off states. Motion spans
 /// every object (it starts before the first enter and stops after the last
 /// leave); a package is one packageDetected per rising edge.

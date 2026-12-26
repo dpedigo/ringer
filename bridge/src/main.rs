@@ -31,14 +31,9 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| "ringer=debug,info".parse().expect("default log filter"));
     use tracing_subscriber::layer::SubscriberExt as _;
     use tracing_subscriber::util::SubscriberInitExt as _;
-    // Write log lines on their own thread, so formatting/writing a 15 KB hex
-    // frame or a slow sink never stalls the bus task. The queue is bounded by
-    // bytes and drops lines (with a counter) when the sink falls behind,
-    // instead of blocking the runtime or growing memory without limit. On the
-    // camera the sink is the RAM log file; off the camera and for the
-    // upgrade/store-get subcommands it is stdout.
-    let file_log = camera_mode;
-    let writer = if file_log {
+    // On the camera the log goes to a file in RAM; off it, and for the
+    // subcommands, to stdout.
+    let writer = if camera_mode {
         match ringer::log::BoundedLog::file(
             &paths.log_current,
             &paths.log_previous,
@@ -63,7 +58,7 @@ async fn main() -> Result<()> {
         .with(
             tracing_subscriber::fmt::layer()
                 .with_writer(writer)
-                .with_ansi(!file_log),
+                .with_ansi(!camera_mode),
         )
         .init();
 

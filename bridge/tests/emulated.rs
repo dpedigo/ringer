@@ -634,7 +634,7 @@ async fn check_talkback(
     let aac = std::fs::read(fixture("talk-22050.aac")).unwrap();
     let mut frames = Vec::new();
     let mut rest = &aac[..];
-    while let Some((_, r)) = ringer::protect::talkback::split_adts(rest) {
+    while let Some((_, r)) = ringer::camera::Au::split_adts(rest) {
         let n = rest.len() - r.len();
         frames.push(rest[..n].to_vec());
         rest = r;

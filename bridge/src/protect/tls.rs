@@ -66,7 +66,7 @@ pub fn generate_client_cert() -> Result<String> {
     params.distinguished_name.push(DnType::CommonName, "ringer");
     params.not_before = now - time::Duration::hours(1);
     params.not_after = now + time::Duration::days(3650);
-    // The old openssl `req -x509` output was CA:TRUE; keep the same shape.
+    // CA:TRUE, as `openssl req -x509` makes them.
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     let key =
         KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).context("generating the client key")?;

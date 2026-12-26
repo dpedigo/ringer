@@ -7,6 +7,7 @@
 //! 100 ticks of a finished one gets that same snapshot again.
 
 use super::bus::Bus;
+use super::le;
 use super::store::AUTO;
 use anyhow::{ensure, Context, Result};
 use std::time::{Duration, Instant};
@@ -35,11 +36,7 @@ pub fn request() -> Vec<u8> {
 /// 640x480 sub stream for Protect's 640x360 and 360x360 cuts; the main stream
 /// only for requests larger than its third stream).
 pub fn request_sized(width: u32, height: u32) -> Vec<u8> {
-    let mut d = vec![0u8; REQUEST_LEN];
-    d[8..12].copy_from_slice(&width.to_le_bytes());
-    d[12..16].copy_from_slice(&height.to_le_bytes());
-    d[16..20].copy_from_slice(&100u32.to_le_bytes());
-    d
+    le::words(&[0, 0, width, height, 100], REQUEST_LEN)
 }
 
 /// The width and height from a JPEG's SOF marker, if it has one.
@@ -101,7 +98,7 @@ pub fn reply_size(data: &[u8]) -> Result<u32> {
         "bus: SNAPPIC answer is {} bytes, expected {REPLY_LEN}",
         data.len()
     );
-    Ok(u32::from_le_bytes(data[128..132].try_into().unwrap()))
+    Ok(le::u32_at(data, PATH_LEN))
 }
 
 /// `MSG_SNAP_DEL`'s payload: the path in 128 NUL-padded bytes.

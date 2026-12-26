@@ -12,6 +12,7 @@
 //!     requests we must answer with real payloads (empty acks drop the session).
 //!   - Snapshots: GetRequest{what,uri} -> multipart POST of a JPEG to :7444.
 //!   - Events: EventSmartMotion (motion), EventSmartDetect (objects),
+//!     EventRingButtonPressed (the doorbell button).
 
 pub mod adopt;
 pub mod events;

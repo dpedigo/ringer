@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use super::adpcm::{self, Encoder, Frame, Resampler};
 use super::bus::Bus;
+use super::le;
 use crate::camera::{Au, TalkSink};
 use crate::media::audio::{AacMono, AAC_RATES};
 
@@ -73,8 +74,9 @@ const MAX_QUEUE: usize = 20;
 /// The device starts playing at 15 queued frames and flushes everything at 40.
 const DEVICE_START: u32 = 15;
 const DEVICE_TARGET: u32 = 16;
-/// Ticks (64 ms; frames arrive about one per tick, so 3 rides out jitter) without a new frame before a short queue is padded with
-/// silence up to [`DEVICE_START`]: the device would never start playing it.
+/// Ticks (64 ms; frames arrive about one per tick, so 3 rides out jitter)
+/// without a new frame before a short queue is padded with silence up to
+/// [`DEVICE_START`]: the device would never start playing it.
 const PAD_GRACE_TICKS: u32 = 3;
 
 /// Our model of the device's jitter buffer: it plays one frame per 64 ms once
@@ -199,12 +201,7 @@ impl Talker {
         };
         let key = (au.rate_idx, au.channels);
         if self.dec.as_ref().is_none_or(|(k, _)| *k != key) {
-            // AudioSpecificConfig: object type 5, rate index 4, channels 4 bits.
-            let asc = (((au.obj as u16) << 11)
-                | ((au.rate_idx as u16) << 7)
-                | ((au.channels as u16) << 3))
-                .to_be_bytes();
-            self.dec = AacMono::new(&asc, rate, au.channels).map(|d| (key, d));
+            self.dec = AacMono::new(&au.asc(), rate, au.channels).map(|d| (key, d));
         }
         let Some((_, dec)) = self.dec.as_mut() else {
             stats.decode_errors += 1;
@@ -302,7 +299,7 @@ impl Link {
             .await;
         match r {
             Ok(a) if a.ret >= 0 && a.data.len() >= 4 => {
-                let h = u32::from_le_bytes([a.data[0], a.data[1], a.data[2], a.data[3]]);
+                let h = le::u32_at(&a.data, 0);
                 tracing::info!(handle = h, ret = a.ret, "TALKBACK: speaker opened");
                 self.handle = Some(h);
                 self.presses = presses;
@@ -359,7 +356,7 @@ impl Link {
                 };
                 tracing::warn!(handle = h, "TALKBACK: feed failed ({why}), reopening");
                 // A timeout may have left the handle open on the device; close
-                // it before reopening so a v1 talk session isn't refused.
+                // it before reopening so the next OPEN isn't refused.
                 let _ = self
                     .bus
                     .post(AUDO, MSG_TALK_CLOSE, h.to_le_bytes().to_vec());
@@ -415,9 +412,10 @@ async fn bus_session(bus: Bus, mut rx: mpsc::UnboundedReceiver<Input>) {
     let mut pacer = Pacer::default();
     let mut link = Link::new(bus, started);
     let mut stats = Stats::default();
-    let mut quiet = 0u32; // ticks since the last new frame
-                          // Anchored at the session start; Delay so a stalled tick (an OPEN waiting
-                          // on the device) doesn't turn into a burst afterwards.
+    // Ticks since the last new frame.
+    let mut quiet = 0u32;
+    // Anchored at the session start; Delay so a stalled tick (an OPEN waiting
+    // on the device) doesn't turn into a burst afterwards.
     let mut tick = tokio::time::interval(Duration::from_millis(adpcm::FRAME_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -512,7 +510,7 @@ mod tests {
         .unwrap();
         let mut aus = Vec::new();
         let mut rest = &aac[..];
-        while let Some((au, r)) = crate::protect::talkback::split_adts(rest) {
+        while let Some((au, r)) = Au::split_adts(rest) {
             assert_eq!(au.rate_idx, 7); // 22050 Hz
             aus.push(au);
             rest = r;

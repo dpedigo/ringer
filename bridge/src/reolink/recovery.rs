@@ -146,8 +146,8 @@ fn mount_one(dev: &Path, target: &Path, fstype: &str) -> bool {
     r == 0
 }
 
-/// Try the two card block devices on `/mnt/sda`, vfat then exfat, as the old
-/// script mounted with `-o dirsync` when autosd had not mounted it.
+/// Try the two card block devices on `/mnt/sda`, vfat then exfat, with
+/// `dirsync`, when autosd has not mounted it.
 fn try_mount_card(paths: &Paths) -> bool {
     if !paths.is_camera_root() {
         return false;

@@ -137,7 +137,8 @@ pub struct SdCard {
     pub serial: String,
     /// Total size in bytes.
     pub size: u64,
-    /// Used size in bytes.
+    /// Used size in bytes, as of the last change the camera reported (on a
+    /// Reolink not each recording: `reolink::sd::MSG_STG_STAT_NOTIFY`).
     pub used: u64,
 }
 
@@ -229,7 +230,7 @@ pub trait Camera: Send + Sync + 'static {
     }
 
     /// Restart the camera. An error means it can't: the session reconnects as
-    /// as if it had.
+    /// if it had.
     fn reboot(&self) -> impl Future<Output = Result<()>> + Send;
 
     /// The speaker for a talk session that has just started, or None if the
@@ -296,6 +297,33 @@ pub struct Au {
     pub rate_idx: usize,
     pub channels: u8,
     pub data: Vec<u8>,
+}
+
+impl Au {
+    /// The ADTS frame at the start of `d`, and the rest.
+    pub fn split_adts(d: &[u8]) -> Option<(Au, &[u8])> {
+        if d.len() < 7 || d[0] != 0xFF || d[1] & 0xF0 != 0xF0 {
+            return None;
+        }
+        let hl = if d[1] & 1 == 0 { 9 } else { 7 }; // CRC present
+        let len = ((d[3] as usize & 3) << 11) | ((d[4] as usize) << 3) | (d[5] as usize >> 5);
+        if len < hl || len > d.len() {
+            return None;
+        }
+        let au = Au {
+            obj: (d[2] >> 6) + 1,
+            rate_idx: ((d[2] >> 2) & 15) as usize,
+            channels: ((d[2] & 1) << 2) | (d[3] >> 6),
+            data: d[hl..len].to_vec(),
+        };
+        Some((au, &d[len..]))
+    }
+
+    /// The AudioSpecificConfig: object type 5, rate index 4, channels 4 bits.
+    pub fn asc(&self) -> [u8; 2] {
+        ((self.obj as u16) << 11 | (self.rate_idx as u16) << 7 | (self.channels as u16) << 3)
+            .to_be_bytes()
+    }
 }
 
 /// ADTS header for one raw AAC frame of `len` bytes.

@@ -5,10 +5,8 @@
 //! that isn't a setting is logged and ignored: on the camera the config is
 //! built into the image, and a leftover setting mustn't stop the bridge.
 //!
-//! On the camera (`/dev/ROUT` exists) `main.rs` resolves the default config
-//! file (para's restored config, else the image's) and the camera path
-//! defaults before calling [`parse_with_defaults`]; the file holds the user's
-//! settings and overrides those defaults, as the command line does.
+//! The defaults given to [`parse_with_defaults`] (the camera's paths,
+//! `main.rs`) come before both.
 
 use anyhow::{anyhow, Context, Result};
 use std::ffi::OsString;
