@@ -32,6 +32,14 @@ pub fn put(b: &mut [u8], at: usize, v: u32) -> Result<()> {
     Ok(())
 }
 
+/// `words`, then zeros up to `len` bytes.
+pub fn words(words: &[u32], len: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(len);
+    b.extend(words.iter().flat_map(|w| w.to_le_bytes()));
+    b.resize(len, 0);
+    b
+}
+
 /// The text in a `len`-byte field, up to its first NUL.
 pub fn cstr(b: &[u8], off: usize, len: usize) -> String {
     let s = &b[off..off + len];

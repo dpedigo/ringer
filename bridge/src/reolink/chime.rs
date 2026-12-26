@@ -210,10 +210,10 @@ pub enum ChimeCommand {
     /// Choose the tune an event plays, or turn it off
     Tune {
         event: Event,
-        /// 0-9, a name (citybird, original, pianokey, loop, attraction,
-        /// hophop, goodday, operetta, moonlight, waybackhome), or off. For
-        /// the button, off is Protect's ring volume 0
-        #[arg(value_parser = parse_choice)]
+        #[arg(value_parser = parse_choice, help = format!(
+            "0-9, a name ({}), or off. For the button, off is Protect's ring volume 0",
+            TUNES.join(", ")
+        ))]
         tune: Choice,
         /// The chime's id; needed only with more than one paired
         #[arg(long)]
@@ -562,12 +562,8 @@ impl Dev {
     }
 
     fn encode(&self, id: u32) -> Vec<u8> {
-        let mut b = Vec::with_capacity(12 + NAME_LEN);
-        for w in [id, self.volume, self.led] {
-            b.extend_from_slice(&w.to_le_bytes());
-        }
-        b.extend_from_slice(&self.name);
-        b.resize(12 + NAME_LEN, 0);
+        let mut b = le::words(&[id, self.volume, self.led], 12 + NAME_LEN);
+        b[12..12 + self.name.len()].copy_from_slice(&self.name);
         b
     }
 
@@ -582,12 +578,7 @@ async fn device(bus: &Bus, id: u32) -> Result<Dev> {
 }
 
 fn ring_payload(id: u32, tune: u32) -> Vec<u8> {
-    let mut b = Vec::with_capacity(RING_LEN);
-    for w in [1, id, tune] {
-        b.extend_from_slice(&w.to_le_bytes());
-    }
-    b.resize(RING_LEN, 0);
-    b
+    le::words(&[1, id, tune], RING_LEN)
 }
 
 /// Change the chimes' config, writing it only if `change` changed it.
