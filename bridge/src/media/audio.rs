@@ -298,6 +298,11 @@ impl Reader {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::camera::Au;
+    use opus_rs::OpusDecoder;
+    use std::f32::consts::PI;
+
     #[test]
     fn upsampling_interpolates_across_frames() {
         let (mut last, mut out) = (0, Vec::new());
@@ -347,9 +352,6 @@ mod tests {
         assert_eq!(h.frames.len(), super::RING);
     }
 
-    use opus_rs::{Application, OpusDecoder, OpusEncoder};
-    use std::f32::consts::PI;
-
     /// Dominant frequency (Hz) of a mono f32 signal, via a Goertzel scan.
     fn dominant_hz(x: &[f32], sr: u32) -> u32 {
         let power = |f: u32| -> f32 {
@@ -369,45 +371,40 @@ mod tests {
             .unwrap()
     }
 
-    /// The opus_rs encoder gives back a 16 kHz tone at the same frequency and a
-    /// sane level.
+    /// A tone in the camera's kind of AAC (16 kHz mono, ADTS) comes out as
+    /// Opus Protect plays, at the same frequency and a sane level.
     #[test]
-    fn opus_roundtrip_preserves_tone() {
-        let sr = 16_000u32;
-        let hz = 440.0f32;
-        let pcm: Vec<i16> = (0..sr)
-            .map(|n| ((2.0 * PI * hz * n as f32 / sr as f32).sin() * 0.5 * 32767.0) as i16)
-            .collect();
-
-        let mut enc = OpusEncoder::new(sr as i32, 1, Application::Voip).unwrap();
-        enc.bitrate_bps = 24_000;
-        enc.use_cbr = true;
-        let mut dec = OpusDecoder::new(sr as i32, 1).unwrap();
-
-        let frame = 320usize; // 20 ms at 16 kHz
-        let mut pkt = vec![0u8; 512];
+    fn aac_becomes_opus_with_the_same_tone() {
+        // `ffmpeg -f lavfi -i sine=frequency=440:sample_rate=16000:duration=1.5
+        // -af volume=12dB -ac 1 -c:a aac -b:a 32k -bitexact -f adts`
+        let mut aac = &include_bytes!("../../tests/fixtures/tone-16000.aac")[..];
+        let mut transcoder: Option<AudioTranscoder> = None;
+        let mut dec = OpusDecoder::new(OPUS_RATE as i32, 1).unwrap();
         let mut decoded = Vec::new();
-        let mut total_pkt = 0usize;
-        for chunk in pcm.chunks(frame) {
-            if chunk.len() < frame {
-                break;
+        while let Some((au, rest)) = Au::split_adts(aac) {
+            let rate = AAC_RATES[au.rate_idx];
+            assert_eq!((rate, au.channels), (16_000, 1));
+            let tx = transcoder
+                .get_or_insert_with(|| AudioTranscoder::new(&au.asc(), rate, au.channels).unwrap());
+            tx.push_aac(&au.data);
+            while let Some(pkt) = tx.next_opus() {
+                assert_eq!(pkt[0] >> 3, 31, "CELT fullband, 20 ms");
+                assert_eq!(pkt.len(), 32_000 / 8 / 50, "32 kbit/s");
+                let mut out = vec![0f32; 960];
+                let got = dec.decode(&pkt, 960, &mut out).unwrap();
+                assert_eq!(got, 960);
+                decoded.extend_from_slice(&out);
             }
-            let n = enc.encode_i16(chunk, frame, &mut pkt).unwrap();
-            assert!(n > 0, "encoder produced an empty packet");
-            total_pkt += n;
-            let mut out = vec![0f32; frame];
-            let got = dec.decode(&pkt[..n], frame, &mut out).unwrap();
-            decoded.extend_from_slice(&out[..got]);
+            aac = rest;
         }
+        assert!(aac.is_empty());
+        assert!(decoded.len() >= OPUS_RATE as usize, "{}", decoded.len());
 
-        let steady = &decoded[sr as usize / 4..];
-        let f = dominant_hz(steady, sr);
+        let steady = &decoded[OPUS_RATE as usize / 4..OPUS_RATE as usize];
+        let f = dominant_hz(steady, OPUS_RATE);
         let rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
-        assert!(
-            (f as i32 - 440).abs() <= 20,
-            "recovered {f} Hz, expected ~440"
-        );
-        assert!(rms > 0.1, "recovered level too low: rms {rms}");
-        assert!(total_pkt < pcm.len(), "no compression happened");
+        println!("{f} Hz, rms {rms}");
+        assert!(f.abs_diff(440) <= 10, "{f} Hz, expected 440");
+        assert!((0.2..0.5).contains(&rms), "level: rms {rms}");
     }
 }

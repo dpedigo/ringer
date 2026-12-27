@@ -378,12 +378,21 @@ pub async fn start_bus(
     bus::Bus,
     tokio::sync::mpsc::UnboundedReceiver<ringer::camera::Event>,
 ) {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let bus = bus::Bus::default();
+    let rx = connect(&bus, path).await;
+    (bus, rx)
+}
+
+/// Run `bus` on the router at `path` and wait for it to register.
+pub async fn connect(
+    bus: &bus::Bus,
+    path: &str,
+) -> tokio::sync::mpsc::UnboundedReceiver<ringer::camera::Event> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(bus.clone().run(path.to_string(), tx));
     wait_for("the bus client to register", EVENT_TIMEOUT, || {
         bus.connected()
     })
     .await;
-    (bus, rx)
+    rx
 }

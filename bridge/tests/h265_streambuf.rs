@@ -7,8 +7,11 @@ use common::{flv_tags, split_length_prefixed, FeedGuard};
 use ringer::camera::VideoCodec;
 use ringer::media::sink::Target;
 use ringer::media::xflv::StreamInfo;
-use ringer::reolink::{stream, streambuf::Writer};
-use std::sync::atomic::{AtomicBool, Ordering};
+use ringer::reolink::{
+    stream,
+    streambuf::{access_unit, Writer},
+};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
@@ -25,26 +28,19 @@ async fn stream_buffer_h265_reaches_media_server() {
     let pps = [0x44u8, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40];
     let idr = [0x26u8, 0x01, 0xaf, 0x08, 0x80];
     let trail = [0x02u8, 0x01, 0x9a];
+    let key = access_unit(&[&vps, &sps, &pps, &idr]);
+    let inter = access_unit(&[&trail]);
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_w = stop.clone();
-    let join = std::thread::spawn(move || {
+    let _feed = FeedGuard::spawn(move |stop| {
         let mut pts = 0u64;
-        while !stop_w.load(Ordering::Relaxed) {
-            for nal in [&vps[..], &sps[..], &pps[..]] {
-                let _ = writer.write_nal(nal, pts, VideoCodec::H265);
-            }
-            let _ = writer.write_nal(&idr, pts, VideoCodec::H265);
+        while !stop.load(Ordering::Relaxed) {
+            let _ = writer.write_video(&key, true, pts, VideoCodec::H265);
             pts += 100_000;
-            let _ = writer.write_nal(&trail, pts, VideoCodec::H265);
+            let _ = writer.write_video(&inter, false, pts, VideoCodec::H265);
             pts += 100_000;
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    let _feed = FeedGuard {
-        stop,
-        join: Some(join),
-    };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

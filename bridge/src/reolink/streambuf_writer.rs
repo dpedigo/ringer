@@ -1,6 +1,6 @@
 //! The stream buffer's writer side, for tests without a camera: creates a
 //! buffer in the format `device` writes and writes frames as it does
-//! (`c_Streambuf_imp::Nalu_write` / `write_audio`). Built only
+//! (`c_Streambuf_imp::write_video` / `write_audio`). Built only
 //! for tests (`cfg(test)` or the `test-support` feature), never for the camera.
 
 use super::*;
@@ -66,6 +66,14 @@ fn now_secs() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
+/// `nals` as one Annex B access unit, the payload of a video frame: a
+/// keyframe's starts with its SPS and PPS.
+pub fn access_unit(nals: &[&[u8]]) -> Vec<u8> {
+    nals.iter()
+        .flat_map(|n| [&[0, 0, 0, 1], *n].concat())
+        .collect()
+}
+
 /// Creates and writes a stream buffer in the same format as the stock writer.
 pub struct Writer {
     pub(super) header: Shm,
@@ -114,9 +122,8 @@ impl Writer {
             wr_u32(w.header.ptr, OFF_DATA_SIZE, data_size as u32);
             wr_u32(w.header.ptr, OFF_INFO_CAP, INFO_CAPACITY as u32);
             wr_u32(w.header.ptr, OFF_HDR_SIZE, HEADER_SIZE as u32);
-            // Nalu_write/write_video change the mode to 1/2 (raw ring); the
-            // stock router creates with mode 0.
-            wr_u32(w.header.ptr, OFF_MODE, 1);
+            // The stock router creates with mode 0; write_video changes it to 2.
+            wr_u32(w.header.ptr, OFF_MODE, 2);
             wr_u32(w.header.ptr, OFF_MODE + 4, 1);
             for off in [OFF_LOCK_MAIN, OFF_LOCK_INFO, OFF_LOCK_POS] {
                 wr_u32(w.header.ptr, off + 4, 0x800);
@@ -125,33 +132,37 @@ impl Writer {
         Ok(w)
     }
 
-    /// Write a pre-framed Annex B access unit as one BaiChuan video frame
-    /// (`_streambuf` 24-byte header + optional 8-byte keyframe time + payload
-    /// + zero padding to 8 bytes).
-    pub fn write_video_frame(
-        &mut self,
-        annex_b: &[u8],
-        keyframe: bool,
-        pts: u64,
-        codec: VideoCodec,
-    ) -> Result<()> {
-        self.write_video_bytes(annex_b, keyframe, pts, codec, false)
-    }
-
-    fn write_video_bytes(
+    /// Write a picture (an [`access_unit`]) as `device` does in the sub
+    /// streams: only keyframes have an extended header, their time.
+    pub fn write_video(
         &mut self,
         payload: &[u8],
         keyframe: bool,
         pts: u64,
         codec: VideoCodec,
-        clear_info: bool,
+    ) -> Result<()> {
+        let time = [now_secs().to_le_bytes(), [0; 4]].concat();
+        let extra = if keyframe { &time[..] } else { &[] };
+        self.write_video_with(extra, payload, keyframe, pts, codec)
+    }
+
+    /// Write a picture with the extended header `extra`, which in the main
+    /// stream carries the AI metadata ([`ai_metadata`]): 24-byte header,
+    /// `extra`, payload, zero padding to 8 bytes.
+    pub fn write_video_with(
+        &mut self,
+        extra: &[u8],
+        payload: &[u8],
+        keyframe: bool,
+        pts: u64,
+        codec: VideoCodec,
     ) -> Result<()> {
         if payload.is_empty() {
             bail!("empty video payload");
         }
         let payload_len = payload.len();
-        let extra_len = if keyframe { 8usize } else { 0 };
-        let total = 24 + extra_len + align8(payload_len);
+        let extra_len = u16::try_from(extra.len()).context("extended header too long")?;
+        let total = 24 + extra.len() + align8(payload_len);
         if total > self.data_size {
             bail!(
                 "frame of {total} bytes does not fit in {} byte ring",
@@ -164,68 +175,13 @@ impl Writer {
         bytes.extend_from_slice(b"dc");
         bytes.extend_from_slice(codec.fourcc());
         bytes.extend_from_slice(&(payload_len as u32).to_le_bytes());
-        bytes.extend_from_slice(&(extra_len as u16).to_le_bytes());
+        bytes.extend_from_slice(&extra_len.to_le_bytes());
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&pts.to_le_bytes());
-        if keyframe {
-            bytes.extend_from_slice(&now_secs().to_le_bytes());
-            bytes.extend_from_slice(&0u32.to_le_bytes());
-        }
+        bytes.extend_from_slice(extra);
         bytes.extend_from_slice(payload);
         bytes.resize(total, 0);
-        self.write_frame_bytes(&bytes, Some(codec), keyframe.then_some(pts), clear_info)
-    }
-
-    /// Write one NAL unit like stock `c_streambuf_imp::Nalu_write`: SPS/PPS/SEI
-    /// NALs are buffered and prepended to the next frame; an IDR NAL becomes a
-    /// keyframe frame; other NALs become non-keyframe frames.
-    /// True if it became a frame.
-    pub fn write_nal(&mut self, nal: &[u8], pts: u64, codec: VideoCodec) -> Result<bool> {
-        if nal.is_empty() {
-            bail!("empty NAL");
-        }
-        let (is_info, keyframe) = match codec {
-            VideoCodec::H264 => {
-                let t = nal[0] & 0x1f;
-                (matches!(t, 6..=8), t == 5)
-            }
-            VideoCodec::H265 => {
-                let t = (nal[0] >> 1) & 0x3f;
-                (matches!(t, 32 | 33 | 34 | 39), matches!(t, 16..=21))
-            }
-        };
-        if is_info {
-            let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
-            let len = unsafe { rd_u32(self.header.ptr, OFF_INFO_LEN) } as usize;
-            let need = 4 + nal.len();
-            if len + need > INFO_CAPACITY {
-                bail!("info buffer overflow ({len}+{need} > {INFO_CAPACITY})");
-            }
-            unsafe {
-                let dst = self.header.ptr.add(OFF_INFO_BUF + len);
-                ptr::copy_nonoverlapping([0u8, 0, 0, 1].as_ptr(), dst, 4);
-                ptr::copy_nonoverlapping(nal.as_ptr(), dst.add(4), nal.len());
-                wr_u32(self.header.ptr, OFF_INFO_LEN, (len + need) as u32);
-            }
-            return Ok(false);
-        }
-        let info_len = unsafe { rd_u32(self.header.ptr, OFF_INFO_LEN) } as usize;
-        let mut payload = Vec::with_capacity(info_len + 4 + nal.len());
-        if info_len > 0 {
-            let mut info = vec![0u8; info_len];
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    self.header.ptr.add(OFF_INFO_BUF),
-                    info.as_mut_ptr(),
-                    info_len,
-                );
-            }
-            payload.extend_from_slice(&info);
-        }
-        payload.extend_from_slice(&[0, 0, 0, 1]);
-        payload.extend_from_slice(nal);
-        self.write_video_bytes(&payload, keyframe, pts, codec, true)?;
-        Ok(true)
+        self.write_frame_bytes(&bytes, Some(codec), keyframe.then_some(pts))
     }
 
     /// Write an audio frame: 8-byte `{codec+'0', format+'1', 'w','b', len,
@@ -247,7 +203,7 @@ impl Writer {
         bytes.extend_from_slice(&len.to_le_bytes());
         bytes.extend_from_slice(data);
         bytes.resize(total, 0);
-        self.write_frame_bytes(&bytes, None, None, false)
+        self.write_frame_bytes(&bytes, None, None)
     }
 
     fn write_frame_bytes(
@@ -255,7 +211,6 @@ impl Writer {
         bytes: &[u8],
         codec: Option<VideoCodec>,
         key_pts: Option<u64>,
-        clear_info: bool,
     ) -> Result<()> {
         let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
         self.put_bytes(bytes);
@@ -277,9 +232,6 @@ impl Writer {
                 wr_u32(self.header.ptr, OFF_VIDEO_SERIAL, pts as u32);
                 wr_u32(self.header.ptr, OFF_CUR_PTS, pts as u32);
                 wr_u32(self.header.ptr, OFF_CUR_PTS + 4, (pts >> 32) as u32);
-            }
-            if clear_info {
-                wr_u32(self.header.ptr, OFF_INFO_LEN, 0);
             }
         }
         Ok(())

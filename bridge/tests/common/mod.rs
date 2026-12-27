@@ -5,10 +5,9 @@
 
 use futures_util::{SinkExt, StreamExt};
 use ringer::camera::settings::Change;
-use ringer::camera::{Camera, Capabilities, Event, RecordStream, Recording, SdCard, TalkSink};
+use ringer::camera::{Camera, Capabilities, Event, TalkSink};
 use ringer::media::sink::Target;
 use ringer::protect::tls;
-use ringer::reolink::timezone::TimeZone;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -73,8 +72,18 @@ pub fn flv_bodies(data: &[u8], want: u8) -> Vec<&[u8]> {
 
 /// A thread feeding a stream buffer, stopped on drop.
 pub struct FeedGuard {
-    pub stop: Arc<AtomicBool>,
-    pub join: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FeedGuard {
+    /// `feed` runs until its flag is set.
+    pub fn spawn(feed: impl FnOnce(&AtomicBool) + Send + 'static) -> FeedGuard {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let join = Some(std::thread::spawn(move || feed(&stopped)));
+        FeedGuard { stop, join }
+    }
 }
 
 impl Drop for FeedGuard {
@@ -255,8 +264,6 @@ pub struct FakeCam {
     pub applied: Option<mpsc::UnboundedSender<Change>>,
     /// Where its events go, once started.
     pub events: Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>,
-    /// Its SD card's directory and timezone.
-    pub card: Option<(PathBuf, TimeZone)>,
 }
 
 impl Camera for FakeCam {
@@ -283,24 +290,6 @@ impl Camera for FakeCam {
             applied.send(change).ok();
         }
         Ok(())
-    }
-    fn sd_card(&self) -> Option<SdCard> {
-        let (card, _) = self.card.as_ref()?;
-        Some(SdCard {
-            mount_point: card.to_string_lossy().into_owned(),
-            serial: "TESTSERIAL".into(),
-            size: 64 * 1024 * 1024 * 1024,
-            used: 1024 * 1024,
-        })
-    }
-    async fn recordings(&self, begin_ms: u64, end_ms: u64) -> anyhow::Result<Vec<Recording>> {
-        let Some((card, tz)) = &self.card else {
-            return Ok(Vec::new());
-        };
-        let main = RecordStream::Main;
-        Ok(ringer::reolink::sd::recordings_in(
-            card, begin_ms, end_ms, tz, main,
-        ))
     }
 }
 

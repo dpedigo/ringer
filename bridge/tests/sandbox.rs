@@ -11,33 +11,107 @@
 mod common;
 
 use common::api::{self, Client};
-use common::sandbox::{next_event, start_bus, wait_for, Opts};
-use common::{FakeProtect, MAC, STEP, TOKEN};
-use ringer::camera::{Camera, Event, ObjectType};
+use common::sandbox::{connect, next_event, start_bus, wait_for, Opts};
+use common::{FakeProtect, FeedGuard, MAC, STEP, TOKEN};
+use ringer::camera::settings::Change;
+use ringer::camera::{Camera, Capabilities, Event, ObjectType, TalkSink};
+use ringer::media::sink::Target;
 use ringer::protect::settings as ps;
 use ringer::reolink::bus::Bus;
 use ringer::reolink::ctl::BridgeArgs;
 use ringer::reolink::fields::private_mask::{self, Orientation};
 use ringer::reolink::fields::update;
-use ringer::reolink::settings::{apply, Applied};
+use ringer::reolink::streambuf::{access_unit, Writer};
 use ringer::reolink::{config, info, le, store, view, Device};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-/// One Protect message, applied as the bridge applies it.
-async fn apply_msg(bus: &Bus, func: &str, p: &Value) -> anyhow::Result<Applied> {
-    let mut out = Applied::default();
-    for ch in ps::changes(func, p, 100, &ObjectType::ALL) {
-        let r = apply(bus, &ch).await?;
-        out.set.extend(r.set);
-        out.failed.extend(r.failed);
-    }
-    Ok(out)
+/// `Device` behind the bridge's own settings applier. It says how each change
+/// went; what was set is in the log.
+struct Applier {
+    settings: ps::Settings,
+    done: UnboundedReceiver<anyhow::Result<()>>,
+    log: Arc<Mutex<Vec<u8>>>,
+    _logging: tracing::subscriber::DefaultGuard,
+    _events: UnboundedReceiver<Event>,
 }
 
+impl Applier {
+    async fn start(bus_path: &str) -> (Applier, Bus) {
+        let (log, _logging) = capture_log(tracing::Level::INFO);
+        let cam = Device::new(bus_path.to_string());
+        let bus = cam.bus().clone();
+        let _events = connect(&bus, bus_path).await;
+        let (tx, done) = unbounded_channel();
+        let cam = Arc::new(Reporting { cam, done: tx });
+        let applier = Applier {
+            settings: ps::Settings::spawn(cam, ObjectType::ALL.to_vec()),
+            done,
+            log,
+            _logging,
+            _events,
+        };
+        (applier, bus)
+    }
+
+    /// Send `msgs` in one burst and wait until the `changes` they ask for are
+    /// applied. Returns what was set in the camera.
+    async fn apply(&mut self, msgs: &[(&str, Value)], changes: usize) -> Vec<String> {
+        self.log.lock().unwrap().clear();
+        for (func, payload) in msgs {
+            self.settings.submit(func, payload);
+        }
+        for n in 0..changes {
+            let r = common::step("a change to be applied", self.done.recv()).await;
+            r.unwrap()
+                .unwrap_or_else(|e| panic!("change {n} of {msgs:?}: {e:#}"));
+        }
+        let log = String::from_utf8(self.log.lock().unwrap().clone()).unwrap();
+        let set = log.lines().filter_map(|l| l.split_once("reolink: set "));
+        set.map(|(_, note)| note.to_string()).collect()
+    }
+}
+
+/// A `Device` that reports each change it was asked to apply.
+struct Reporting {
+    cam: Device,
+    done: UnboundedSender<anyhow::Result<()>>,
+}
+
+impl Camera for Reporting {
+    async fn apply(&self, change: Change) -> anyhow::Result<()> {
+        self.done.send(self.cam.apply(change).await).unwrap();
+        Ok(())
+    }
+    // The applier uses nothing else.
+    fn capabilities(&self) -> Capabilities {
+        unreachable!()
+    }
+    fn start(&self, _: UnboundedSender<Event>) {
+        unreachable!()
+    }
+    async fn stream(&self, _: &Target) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    async fn snapshot(&self) -> Option<Vec<u8>> {
+        unreachable!()
+    }
+    async fn reboot(&self) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn talk(&self) -> Option<Box<dyn TalkSink>> {
+        unreachable!()
+    }
+}
+
+/// Protect's settings as it sends them at a connect, one stream per message:
+/// [`PROTECT_CHANGES`] changes.
 fn protect_msgs() -> Vec<(&'static str, Value)> {
     let left = json!([0, 0, 500, 0, 500, 1000, 0, 1000]);
     vec![
@@ -61,7 +135,11 @@ fn protect_msgs() -> Vec<(&'static str, Value)> {
         (
             "ChangeVideoSettings",
             json!({"audio":{"bitRate":64000,"volume":0},
-            "video":{"video1":{"fps":15,"bitRateVbrMax":5_000_000},"video2":{"fps":12}}}),
+            "video":{"video1":{"fps":15,"bitRateVbrMax":5_000_000}}}),
+        ),
+        (
+            "ChangeVideoSettings",
+            json!({"video":{"video2":{"fps":12}}}),
         ),
         (
             "ChangeSmartMotionSettings",
@@ -74,6 +152,9 @@ fn protect_msgs() -> Vec<(&'static str, Value)> {
         ),
     ]
 }
+
+/// The picture and its masks, and one for each other function.
+const PROTECT_CHANGES: usize = 8;
 
 /// What the stock cgiserver should read after [`protect_msgs`]: the HTTP API's
 /// command, its param and the fields.
@@ -172,6 +253,17 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
     }
 }
 
+/// Keep the log of this thread, from `level` up, until the guard is dropped.
+fn capture_log(level: tracing::Level) -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(LogWriter(log.clone()))
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
+}
+
 /// The state of every object type: only `on` detected.
 fn only(on: Option<ObjectType>) -> BTreeSet<ObjectType> {
     on.into_iter().collect()
@@ -186,16 +278,11 @@ async fn settings_over_bus() {
         ..Default::default()
     };
     common::sandbox::run("settings_over_bus", opts, |ctx| async move {
-        let (bus, _rx) = start_bus(&ctx.bus).await;
+        let (mut applier, bus) = Applier::start(&ctx.bus).await;
         let msgs = protect_msgs();
-        for (f, p) in &msgs {
-            let r = apply_msg(&bus, f, p)
-                .await
-                .unwrap_or_else(|e| panic!("{f}: {e:#}"));
-            println!("bus {f}: set {:?}", r.set);
-            assert!(!r.set.is_empty(), "{f}: nothing differed");
-            assert!(r.failed.is_empty(), "{f}: REJECTED {:?}", r.failed);
-        }
+        let set = applier.apply(&msgs, PROTECT_CHANGES).await;
+        println!("set {set:#?}");
+        assert!(set.len() >= PROTECT_CHANGES, "{set:?}");
         let api_base = ctx.api.clone().unwrap();
         let mut client = Client::new(&api_base, "admin", "").unwrap();
         for (key, param, want) in protect_msgs_applied() {
@@ -208,10 +295,15 @@ async fn settings_over_bus() {
             assert_has(&v[ours], &want, &format!("bridge {ours}"));
         }
         // Again: everything already matches, so nothing is set.
-        for (f, p) in &msgs {
-            let r = apply_msg(&bus, f, p).await.unwrap();
-            assert!(r.set.is_empty(), "{f} again: {:?}", r.set);
-            assert!(r.failed.is_empty(), "{f} again: {:?}", r.failed);
+        let set = applier.apply(&msgs, PROTECT_CHANGES).await;
+        assert!(set.is_empty(), "again: {set:?}");
+
+        // The speaker turned off and on again has the volume Protect set.
+        for (on, volume) in [(0, 0), (1, 35)] {
+            let p = json!({ "speakerEnabled": on });
+            applier.apply(&[("ChangeSoundLedSettings", p)], 1).await;
+            let v = client.get("GetAudioCfg", json!({})).await.unwrap();
+            assert_eq!(v["AudioCfg"]["volume"], volume, "{v}");
         }
 
         let mut raw = store::read(&bus, &store::UPDATE).await.unwrap();
@@ -233,8 +325,8 @@ async fn settings_over_bus() {
                 if with_masks {
                     p["masks"] = masks.clone();
                 }
-                let r = apply_msg(&bus, "ChangeIspSettings", &p).await.unwrap();
-                assert!(r.failed.is_empty(), "{:?}", r.failed);
+                let changes = if with_masks { 2 } else { 1 };
+                applier.apply(&[("ChangeIspSettings", p)], changes).await;
                 let v = client.get("GetMask", json!({})).await.unwrap();
                 assert_eq!(
                     v["Mask"]["area"][0]["block"],
@@ -253,7 +345,7 @@ async fn settings_over_bus() {
         raw[56..60].copy_from_slice(&2u32.to_le_bytes()); // slot 1 color
         store::write(&bus, &store::PRIVATE_MASK, raw).await.unwrap();
         let p = json!({"masks":{"1":{"coord":[100,200,200,200,200,250,100,250]}}});
-        apply_msg(&bus, "ChangeIspSettings", &p).await.unwrap();
+        applier.apply(&[("ChangeIspSettings", p)], 1).await;
         let raw = store::read(&bus, &store::PRIVATE_MASK).await.unwrap();
         let both = Orientation {
             mirrored: true,
@@ -299,13 +391,7 @@ async fn wifi_config_over_bus() {
             ..Default::default()
         },
         |ctx| async move {
-            let log = Arc::new(Mutex::new(Vec::new()));
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .with_writer(LogWriter(log.clone()))
-                .finish();
-            let _guard = tracing::subscriber::set_default(subscriber);
+            let (log, _guard) = capture_log(tracing::Level::TRACE);
 
             let ssid = "BridgeWifiTest";
             let password = "TestPassword123";
@@ -454,7 +540,7 @@ async fn store_ai_cfg_animal_detect_type() {
         "store_ai_cfg_animal_detect_type",
         Opts::default(),
         |ctx| async move {
-            let (bus, _rx) = start_bus(&ctx.bus).await;
+            let (mut applier, bus) = Applier::start(&ctx.bus).await;
             // The six words, detect_type the second.
             let read = || async {
                 let raw = store::read(&bus, &store::AI_CFG).await.unwrap();
@@ -472,12 +558,9 @@ async fn store_ai_cfg_animal_detect_type() {
                     "objectTypes": ["animal"]}},
                 "excludeZones": {}
             });
-            let r = apply_msg(&bus, "ChangeSmartDetectSettings", &on)
-                .await
-                .unwrap();
-            println!("enable animal: set {:?}", r.set);
-            assert!(r.failed.is_empty(), "enable animal: {:?}", r.failed);
-            assert!(r.set.iter().any(|s| s.contains("detect_type")));
+            let set = applier.apply(&[("ChangeSmartDetectSettings", on)], 1).await;
+            println!("enable animal: set {set:?}");
+            assert!(set.iter().any(|s| s.contains("detect_type")));
             assert_eq!(read().await, with_animal, "after enable");
 
             let off = json!({
@@ -485,20 +568,15 @@ async fn store_ai_cfg_animal_detect_type() {
                     "objectTypes": ["person"]}},
                 "excludeZones": {}
             });
-            let r = apply_msg(&bus, "ChangeSmartDetectSettings", &off)
-                .await
-                .unwrap();
-            println!("disable animal: set {:?}", r.set);
-            assert!(r.failed.is_empty(), "disable animal: {:?}", r.failed);
-            assert!(r.set.iter().any(|s| s.contains("detect_type")));
+            let off = [("ChangeSmartDetectSettings", off)];
+            let set = applier.apply(&off, 1).await;
+            println!("disable animal: set {set:?}");
+            assert!(set.iter().any(|s| s.contains("detect_type")));
             assert_eq!(read().await, before, "after disable");
 
             // Applying the same settings again changes nothing.
-            let r = apply_msg(&bus, "ChangeSmartDetectSettings", &off)
-                .await
-                .unwrap();
-            assert!(r.set.is_empty(), "second pass set {:?}", r.set);
-            assert!(r.failed.is_empty(), "second pass failed {:?}", r.failed);
+            let set = applier.apply(&off, 1).await;
+            assert!(set.is_empty(), "second pass set {set:?}");
         },
     )
     .await;
@@ -950,8 +1028,32 @@ async fn store_get_through_bridge_socket() {
     .await;
 }
 
+/// Keyframes in the main stream, with the AI metadata `device` wrote for a
+/// person.
+fn feed_person() -> FeedGuard {
+    let extra = include_bytes!("fixtures/streambuf-emu-key-192.bin");
+    let key = access_unit(&[
+        &[0x67, 0x42, 0xc0, 0x1e],
+        &[0x68, 0xce, 0x3c, 0x80],
+        &[0x65; 1000],
+    ]);
+    let mut writer = Writer::create(0, 0, 64 * 1024, 8).unwrap();
+    FeedGuard::spawn(move |stop| {
+        let mut pts = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let codec = ringer::camera::VideoCodec::H264;
+            writer
+                .write_video_with(extra, &key, true, pts, codec)
+                .unwrap();
+            pts += 66_666;
+            std::thread::sleep(Duration::from_millis(66));
+        }
+    })
+}
+
 /// The on-camera `Device` backend on the stock router reports a bus person
-/// detection and doorbell press to the fake Protect.
+/// detection, with the person's box from the main stream's AI metadata, and a
+/// doorbell press to the fake Protect.
 #[tokio::test]
 async fn reolink_camera_events_reach_fake_protect() {
     common::sandbox::run(
@@ -959,6 +1061,7 @@ async fn reolink_camera_events_reach_fake_protect() {
         Opts::default(),
         |ctx| async move {
             let dir = common::fresh_dir("/mnt/tmp/e2e".into());
+            let _feed = feed_person();
             let protect = FakeProtect::bind().await;
             let console = protect.console();
             let cam = Device::new(ctx.bus.clone());
@@ -979,6 +1082,20 @@ async fn reolink_camera_events_reach_fake_protect() {
                 })
                 .await;
 
+                // Pictures with a person in them. The media server has one, so
+                // its box is known.
+                let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = media.local_addr().unwrap().port();
+                c.start_video(&format!("tcp://127.0.0.1:{port}"), "boxes", 15)
+                    .await;
+                let (mut sock, _) = common::step("the media connection", media.accept())
+                    .await
+                    .unwrap();
+                let mut start = [0; 256];
+                common::step("video", sock.read_exact(&mut start))
+                    .await
+                    .unwrap();
+
                 // Person detection from the stock router.
                 ctx.broadcast_state(8011, 1 << 18);
                 let m = c.recv("EventSmartMotion").await;
@@ -986,6 +1103,10 @@ async fn reolink_camera_events_reach_fake_protect() {
                 let d = c.recv("EventSmartDetect").await;
                 assert_eq!(d["payload"]["edgeType"], "enter");
                 assert_eq!(d["payload"]["objectTypes"], json!(["person"]));
+                // (45, 60)-(278, 365) of 544x416, on 0..1000.
+                let person = &d["payload"]["descriptors"][0];
+                assert_eq!(person["coord"], json!([83, 144, 428, 733]));
+                assert_eq!(person["confidenceLevel"], 96);
 
                 // Doorbell press from the stock router.
                 ctx.broadcast_state(14016, 1);

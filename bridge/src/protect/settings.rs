@@ -224,7 +224,7 @@ async fn run<C: Camera>(
 /// speaker volume for "speaker on" without a volume. `objects` are the types
 /// the camera was advertised with: others in `ChangeSmartDetectSettings` are
 /// dropped, zones left with none are ignored, and no zones left is no change.
-pub fn changes(func: &str, p: &Value, speaker_restore: u8, objects: &[ObjectType]) -> Vec<Change> {
+fn changes(func: &str, p: &Value, speaker_restore: u8, objects: &[ObjectType]) -> Vec<Change> {
     match func {
         "ChangeIspSettings" => [
             image(p).map(Change::Image),

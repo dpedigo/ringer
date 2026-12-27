@@ -373,7 +373,7 @@ fn walk(
 
 /// Recordings on the card at `root` whose interval overlaps `[begin_ms,
 /// end_ms]`, oldest first, from `stream`'s files (`RecM` main, `RecS` sub).
-pub fn recordings_in(
+pub(super) fn recordings_in(
     root: &Path,
     begin_ms: u64,
     end_ms: u64,

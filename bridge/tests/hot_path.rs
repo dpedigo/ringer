@@ -4,17 +4,18 @@
 mod common;
 
 use common::flv_tags;
-use ringer::camera::VideoCodec;
+use ringer::camera::{Event, VideoCodec};
 use ringer::media::sink::Target;
 use ringer::media::xflv::StreamInfo;
 use ringer::reolink::stream;
-use ringer::reolink::streambuf::Writer;
+use ringer::reolink::streambuf::{access_unit, Writer};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 /// Counts what the threads that set [`COUNTED`] allocate.
 struct Counting;
@@ -57,15 +58,21 @@ fn channel(n: u32) -> u32 {
 
 const PICTURE: usize = 8 * 1024;
 
-fn picture(nal: u8) -> Vec<u8> {
-    let mut p = vec![0x55; PICTURE];
-    p[..5].copy_from_slice(&[0, 0, 0, 1, nal]);
-    p
+/// A NAL unit that makes a picture of [`PICTURE`] bytes with its start code.
+fn slice(kind: u8) -> Vec<u8> {
+    let mut n = vec![0x55; PICTURE - 4];
+    n[0] = kind;
+    n
 }
 
+/// A keyframe's extended header in the main stream, with the AI metadata of
+/// two objects. Other pictures have it without the first 8 bytes.
+const KEY_EXTRA: &[u8] = include_bytes!("fixtures/streambuf-emu-key-272.bin");
+
 /// `stream_once` on a thread of its own, its allocations `counted`, and the
-/// media server's end of its connection, past the first picture.
-fn start_stream(channel: u32, counted: bool) -> (Writer, TcpStream) {
+/// media server's end of its connection, past the first picture. The objects in
+/// its pictures come as events.
+fn start_stream(channel: u32, counted: bool) -> (Writer, TcpStream, UnboundedReceiver<Event>) {
     let mut writer = Writer::create(channel, 0, 64 * 1024, 8).unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let target = Target {
@@ -85,21 +92,21 @@ fn start_stream(channel: u32, counted: bool) -> (Writer, TcpStream) {
         on_codec: None,
         connected: Default::default(),
     };
-    for nal in [&[0x67, 0x42, 0xc0, 0x1e][..], &[0x68, 0xce, 0x3c, 0x80]] {
-        writer.write_nal(nal, 0, VideoCodec::H264).unwrap();
-    }
+    let (events, seen) = unbounded_channel();
     std::thread::spawn(move || {
         COUNTED.set(counted);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(stream::stream_once(channel, 0, &target, None))
+        rt.block_on(stream::stream_once(channel, 0, &target, Some(&events)))
     });
     // The stream starts at whatever is written once its reader is there.
     std::thread::sleep(Duration::from_millis(200));
+    let (sps, pps) = ([0x67, 0x42, 0xc0, 0x1e], [0x68, 0xce, 0x3c, 0x80]);
+    let key = access_unit(&[&sps, &pps, &slice(0x65)]);
     writer
-        .write_nal(&picture(0x65)[4..], 0, VideoCodec::H264)
+        .write_video_with(KEY_EXTRA, &key, true, 0, VideoCodec::H264)
         .unwrap();
     let (mut sock, _) = server.accept().unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(500)))
@@ -109,18 +116,19 @@ fn start_stream(channel: u32, counted: bool) -> (Writer, TcpStream) {
     while got < PICTURE {
         got += sock.read(&mut buf).expect("the first picture");
     }
-    (writer, sock)
+    (writer, sock, seen)
 }
 
-fn write_picture(writer: &mut Writer, n: u64) {
+fn write_picture(writer: &mut Writer, extra: &[u8], n: u64) {
+    let picture = access_unit(&[&slice(0x41)]);
     writer
-        .write_video_frame(&picture(0x41), false, n * 66_000, VideoCodec::H264)
+        .write_video_with(extra, &picture, false, n * 66_000, VideoCodec::H264)
         .unwrap();
 }
 
 #[test]
 fn audio_and_the_next_picture_go_out_in_one_send() {
-    let (mut writer, mut sock) = start_stream(channel(0), false);
+    let (mut writer, mut sock, _seen) = start_stream(channel(0), false);
     // A 16 kHz mono AAC-LC ADTS frame, as `device` writes it.
     let mut aac = vec![0u8; 256];
     aac[..7].copy_from_slice(&[0xff, 0xf9, 0x60, 0x40, 0x20, 0x02, 0x00]);
@@ -129,7 +137,7 @@ fn audio_and_the_next_picture_go_out_in_one_send() {
         writer.write_audio(&aac, 4, 0).unwrap();
         // Long enough for the audio to be read, and sent if it doesn't wait.
         std::thread::sleep(Duration::from_millis(25));
-        write_picture(&mut writer, n);
+        write_picture(&mut writer, &KEY_EXTRA[8..], n);
         // One read takes what one send gave the loopback.
         let len = sock.read(&mut buf).expect("a picture");
         let kinds: Vec<u8> = flv_tags(&buf[..len]).iter().map(|t| t.0).collect();
@@ -138,10 +146,10 @@ fn audio_and_the_next_picture_go_out_in_one_send() {
     }
 }
 
-#[test]
-fn a_picture_is_not_copied_to_new_memory() {
-    const PICTURES: usize = 50;
-    let (mut writer, mut sock) = start_stream(channel(1), true);
+/// Allocations and bytes allocated per picture with the extended header
+/// `extra`, from picture `first` on.
+fn cost(writer: &mut Writer, sock: &mut TcpStream, extra: &[u8], first: u64) -> (f64, usize) {
+    const PICTURES: u64 = 50;
     let mut buf = vec![0; 64 * 1024];
     let mut before = (0, 0);
     let counts = || {
@@ -151,20 +159,41 @@ fn a_picture_is_not_copied_to_new_memory() {
         )
     };
     // The first ones grow the buffers that are reused after.
-    for n in 1..=10 + PICTURES {
-        if n == 11 {
+    for n in 0..10 + PICTURES {
+        if n == 10 {
             before = counts();
         }
-        write_picture(&mut writer, n as u64);
+        write_picture(writer, extra, first + n);
         let mut got = 0;
         while got < PICTURE {
             got += sock.read(&mut buf).expect("a picture");
         }
     }
     let after = counts();
-    let allocations = (after.0 - before.0) as f64 / PICTURES as f64;
-    let bytes = (after.1 - before.1) / PICTURES;
+    (
+        (after.0 - before.0) as f64 / PICTURES as f64,
+        (after.1 - before.1) / PICTURES as usize,
+    )
+}
+
+#[test]
+fn a_picture_is_not_copied_to_new_memory() {
+    let (mut writer, mut sock, mut seen) = start_stream(channel(1), true);
+    let (allocations, bytes) = cost(&mut writer, &mut sock, &[], 1);
     println!("per picture: {allocations} allocations, {bytes} bytes");
     assert!(allocations <= 2.0, "{allocations} allocations a picture");
     assert!(bytes < PICTURE / 8, "{bytes} bytes allocated a picture");
+
+    // Printed, not limited: reading the metadata takes 15 us a picture on the
+    // bench camera (27 with two objects), 0.03% of its core at 20 pictures/s.
+    // Reusing the parser's buffers halves that.
+    while seen.try_recv().is_ok() {}
+    let (allocations, bytes) = cost(&mut writer, &mut sock, &KEY_EXTRA[8..], 100);
+    println!("with AI metadata: {allocations} allocations, {bytes} bytes");
+    let mut tracks = 0;
+    while let Ok(Event::Track(objects)) = seen.try_recv() {
+        assert_eq!(objects.len(), 2);
+        tracks += 1;
+    }
+    assert_eq!(tracks, 60, "each picture's objects");
 }

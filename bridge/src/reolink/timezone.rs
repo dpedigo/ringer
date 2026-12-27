@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// `MSG_APP_TZ_DST_DEF`: the config store's current timezone/DST (60 bytes);
 /// `MSG_APP_TZ_DST_NOTIFY` (10) pushes changes.
-const MSG_APP_TZ_DST_DEF: u32 = 12;
+pub const MSG_APP_TZ_DST_DEF: u32 = 12;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 

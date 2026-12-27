@@ -28,6 +28,8 @@ pub struct Device {
     image: Mutex<Image>,
     /// The SD card state from the storage module ([`watch_card`]).
     card: watch::Sender<Option<SdCard>>,
+    /// Where the card is mounted, if not where `/proc/mounts` says (tests).
+    card_dir: Option<String>,
     /// The last full and sized snapshots and when they were taken. Protect
     /// asks for several cuts of one event at once; they share one JPEG, taken
     /// one request at a time (`device` hands a repeat request the same file,
@@ -99,6 +101,7 @@ impl Device {
             events: OnceLock::new(),
             image: Mutex::new(Image::default()),
             card: watch::channel(None).0,
+            card_dir: None,
             last_snap: Arc::default(),
             wifi: None,
             rec_stream: Mutex::new(RecordStream::Main),
@@ -111,6 +114,12 @@ impl Device {
     /// comes up. Without credentials the camera's Wi-Fi is left alone.
     pub fn set_wifi(&mut self, wifi: Option<wifi::Credentials>) {
         self.wifi = wifi;
+    }
+
+    /// Take `dir` for the mounted card's directory.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_card_dir(&mut self, dir: &std::path::Path) {
+        self.card_dir = Some(dir.to_string_lossy().into_owned());
     }
 
     pub fn bus(&self) -> &bus::Bus {
@@ -345,7 +354,11 @@ impl Camera for Device {
     }
 
     fn sd_card(&self) -> Option<SdCard> {
-        self.card.borrow().clone()
+        let mut card = self.card.borrow().clone()?;
+        if let Some(dir) = &self.card_dir {
+            card.mount_point.clone_from(dir);
+        }
+        Some(card)
     }
 
     fn sd_card_watch(&self) -> Option<watch::Receiver<Option<SdCard>>> {

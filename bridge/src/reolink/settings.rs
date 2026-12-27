@@ -26,9 +26,7 @@ use crate::camera::settings::{
 use crate::camera::ObjectType;
 
 #[derive(Debug, Default)]
-pub struct Applied {
-    /// What was changed: "ISP_ADVANCE irLights Off (was Auto)".
-    pub set: Vec<String>,
+pub(super) struct Applied {
     /// The ones the camera refused ("note: error").
     pub failed: Vec<String>,
     /// The picture settings as read from the camera on the way.
@@ -38,10 +36,8 @@ pub struct Applied {
 impl Applied {
     fn record(&mut self, note: String, r: Result<()>) {
         match r {
-            Ok(()) => {
-                tracing::info!("reolink: set {note}");
-                self.set.push(note);
-            }
+            // "ISP_ADVANCE irLights Off (was Auto)"
+            Ok(()) => tracing::info!("reolink: set {note}"),
             Err(e) => self.failed.push(format!("{note}: {e:#}")),
         }
     }
@@ -92,7 +88,7 @@ impl Edit {
 }
 
 /// Read what `change` touches from the camera and set what differs.
-pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
+pub(super) async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
     config::wait_connected(bus).await?;
     let mut out = Applied::default();
     let mut edits = Vec::new();

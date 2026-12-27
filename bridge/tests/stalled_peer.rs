@@ -12,7 +12,7 @@ mod common;
 
 use common::{FakeProtect, FeedGuard};
 use ringer::camera::VideoCodec;
-use ringer::reolink::streambuf;
+use ringer::reolink::streambuf::{access_unit, Writer};
 use serde_json::json;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,21 +39,15 @@ fn rss_kb(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
-fn frame_nals() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
-    let sps = vec![0x67, 0x42, 0xc0, 0x1e, 0x11, 0x22, 0x33];
-    let pps = vec![0x68, 0xce, 0x3c, 0x80];
+/// A keyframe and another picture.
+fn pictures() -> [Vec<u8>; 2] {
+    let sps = [0x67, 0x42, 0xc0, 0x1e, 0x11, 0x22, 0x33];
+    let pps = [0x68, 0xce, 0x3c, 0x80];
     let mut idr = vec![0x65];
     idr.resize(6000, 0x11);
     let mut p = vec![0x41];
     p.resize(6000, 0x22);
-    (sps, pps, idr, p)
-}
-
-fn write_keyframe(w: &mut streambuf::Writer, sps: &[u8], pps: &[u8], idr: &[u8], pts: &mut u64) {
-    let _ = w.write_nal(sps, *pts, VideoCodec::H264);
-    let _ = w.write_nal(pps, *pts, VideoCodec::H264);
-    let _ = w.write_nal(idr, *pts, VideoCodec::H264);
-    *pts += 66_666;
+    [access_unit(&[&sps, &pps, &idr]), access_unit(&[&p])]
 }
 
 #[tokio::test]
@@ -66,34 +60,27 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     // A stream buffer on the real camera's channel/stream (video1), fed by a
     // thread that writes slow keyframes until `fast`, then frames much faster
     // than Protect could consume them.
-    let (sps, pps, idr, p) = frame_nals();
-    let mut w = streambuf::Writer::create(0, 0, 64 * 1024, 8).expect("create stream buffer");
-    let stop = Arc::new(AtomicBool::new(false));
+    let [key, inter] = pictures();
+    let mut w = Writer::create(0, 0, 64 * 1024, 8).expect("create stream buffer");
     let fast = Arc::new(AtomicBool::new(false));
-    let (stop_w, fast_w) = (stop.clone(), fast.clone());
-    let join = std::thread::spawn(move || {
+    let fast_w = fast.clone();
+    let _feed = FeedGuard::spawn(move |stop| {
         let mut pts = 0u64;
         let mut n = 0u64;
-        while !stop_w.load(Ordering::Relaxed) {
-            if fast_w.load(Ordering::Relaxed) {
-                if n.is_multiple_of(30) {
-                    write_keyframe(&mut w, &sps, &pps, &idr, &mut pts);
-                } else {
-                    let _ = w.write_nal(&p, pts, VideoCodec::H264);
-                    pts += 66_666;
-                }
+        while !stop.load(Ordering::Relaxed) {
+            let fast = fast_w.load(Ordering::Relaxed);
+            let keyframe = !fast || n.is_multiple_of(30);
+            let picture = if keyframe { &key } else { &inter };
+            let _ = w.write_video(picture, keyframe, pts, VideoCodec::H264);
+            pts += 66_666;
+            if fast {
                 n += 1;
                 std::thread::sleep(Duration::from_micros(500));
             } else {
-                write_keyframe(&mut w, &sps, &pps, &idr, &mut pts);
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     });
-    let _feed = FeedGuard {
-        stop,
-        join: Some(join),
-    };
 
     let protect = FakeProtect::bind().await;
     let console = protect.console();

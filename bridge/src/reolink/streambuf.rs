@@ -830,7 +830,7 @@ impl Drop for Reader {
 #[path = "streambuf_writer.rs"]
 mod writer;
 #[cfg(any(test, feature = "test-support"))]
-pub use writer::Writer;
+pub use writer::{access_unit, Writer};
 
 #[cfg(test)]
 mod tests {
@@ -906,25 +906,21 @@ mod tests {
         );
     }
 
-    #[test]
-    fn reader_writer_round_trip() {
+    #[tokio::test]
+    async fn reader_writer_round_trip() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 4096, 8).unwrap();
         let mut r = Reader::open(ch, 0).unwrap();
-        // SPS/PPS are buffered and prepended to the IDR frame.
         let sps = [0x67u8, 0x42, 0x00, 0x1e];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
         let idr = [0x65u8, 0x88, 0x84, 0x00, 0x11, 0x22];
-        assert!(!w.write_nal(&sps, 0, VideoCodec::H264).unwrap());
-        assert!(!w.write_nal(&pps, 0, VideoCodec::H264).unwrap());
-        assert!(w.write_nal(&idr, 1000, VideoCodec::H264).unwrap());
-        let pframe = [0x41u8, 0x9a, 0x11, 0x22];
-        w.write_nal(&pframe, 2000, VideoCodec::H264).unwrap();
-
-        let f1 = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
+        let key = access_unit(&[&sps, &pps, &idr]);
+        w.write_video(&key, true, 1000, VideoCodec::H264).unwrap();
+        let inter = access_unit(&[&[0x41u8, 0x9a, 0x11, 0x22]]);
+        w.write_video(&inter, false, 2000, VideoCodec::H264)
             .unwrap();
+
+        let f1 = r.next_frame().await.unwrap();
         assert_eq!(
             f1.kind,
             FrameKind::Video {
@@ -933,15 +929,9 @@ mod tests {
             }
         );
         assert_eq!(f1.pts, 1000);
-        assert!(f1.data.starts_with(&[0, 0, 0, 1]));
-        assert!(f1.data.windows(sps.len()).any(|x| x == sps));
-        assert!(f1.data.windows(pps.len()).any(|x| x == pps));
-        assert!(f1.data.windows(idr.len()).any(|x| x == idr));
+        assert_eq!(f1.data, key);
 
-        let f2 = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
-            .unwrap();
+        let f2 = r.next_frame().await.unwrap();
         assert_eq!(
             f2.kind,
             FrameKind::Video {
@@ -950,21 +940,18 @@ mod tests {
             }
         );
         assert_eq!(f2.pts, 2000);
-        assert_eq!(f2.data, [&[0, 0, 0, 1][..], &pframe].concat());
+        assert_eq!(f2.data, inter);
 
         let aac = [0x21u8, 0x10, 0x04, 0x60, 0x8c, 0x1c];
-        w.write_audio(&aac, 2, 0).unwrap();
-        let f3 = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
-            .unwrap();
-        assert_eq!(f3.kind, FrameKind::Audio { format: 2 });
+        w.write_audio(&aac, 4, 0).unwrap();
+        let f3 = r.next_frame().await.unwrap();
+        assert_eq!(f3.kind, FrameKind::Audio { format: 4 });
         assert_eq!(f3.data, aac);
         assert_eq!(r.overruns(), 0);
     }
 
-    #[test]
-    fn wrap_around_and_reader_lag() {
+    #[tokio::test]
+    async fn wrap_around_and_reader_lag() {
         let ch = unique_channel();
         // Small ring: 256 bytes/block, 4 blocks = 1024 bytes.
         let mut w = Writer::create(ch, 0, 256, 4).unwrap();
@@ -979,11 +966,9 @@ mod tests {
             } else {
                 &frame[..]
             };
-            w.write_nal(nal, i * 100, VideoCodec::H264).unwrap();
-            let f = r
-                .next_frame_timeout(Duration::from_secs(1))
-                .unwrap()
+            w.write_video(&access_unit(&[nal]), key, i * 100, VideoCodec::H264)
                 .unwrap();
+            let f = r.try_next_frame().unwrap().unwrap();
             assert_eq!(f.pts, i * 100);
             assert_eq!(
                 f.kind,
@@ -998,29 +983,28 @@ mod tests {
 
         // Let the writer lap the reader: write more than the whole ring.
         for i in 80..110u64 {
-            w.write_video_frame(&payload, false, i * 100, VideoCodec::H264)
+            w.write_video(&payload, false, i * 100, VideoCodec::H264)
                 .unwrap();
         }
-        // The next poll detects the overrun, resyncs to the end, and returns
-        // no frame until new data arrives.
+        // The next poll detects the overrun and resyncs to the end; the
+        // stream goes on with the next keyframe.
         assert!(r.try_next_frame().unwrap().is_none());
         assert_eq!(r.overruns(), 1);
-        w.write_video_frame(&[0x41, 0xaa, 0xbb], false, 99_999, VideoCodec::H264)
+        w.write_video(&payload, false, 99_998, VideoCodec::H264)
             .unwrap();
-        let f = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
+        w.write_video(&[0x65, 0xaa, 0xbb], true, 99_999, VideoCodec::H264)
             .unwrap();
+        let f = r.next_frame().await.unwrap();
         assert_eq!(f.pts, 99_999);
-        assert_eq!(f.data, vec![0x41, 0xaa, 0xbb]);
+        assert_eq!(f.data, vec![0x65, 0xaa, 0xbb]);
     }
 
-    #[test]
-    fn mode_zero_waits_for_parse_position() {
+    #[tokio::test]
+    async fn mode_zero_waits_for_parse_position() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 4096, 4).unwrap();
         let mut r = Reader::open(ch, 0).unwrap();
-        w.write_video_frame(&[0, 0, 0, 1, 0x65, 1, 2, 3], true, 42, VideoCodec::H264)
+        w.write_video(&[0, 0, 0, 1, 0x65, 1, 2, 3], true, 42, VideoCodec::H264)
             .unwrap();
         // Switch header to parsed mode without advancing parse pos: the
         // reader must not see the frame until parse catches up.
@@ -1038,30 +1022,24 @@ mod tests {
                 rd_u32(w.header.ptr, OFF_WRITE_CYCLE),
             );
         }
-        let f = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
-            .unwrap();
+        let f = r.next_frame().await.unwrap();
         assert_eq!(f.pts, 42);
     }
 
-    #[test]
-    fn h265_encoder_and_audio_do_not_overwrite_it() {
+    #[tokio::test]
+    async fn h265_encoder_and_audio_do_not_overwrite_it() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 4096, 4).unwrap();
         let mut r = Reader::open(ch, 0).unwrap();
         let vps = [0x40u8, 0x01, 0x0c, 0x01];
         let idr = [0x26u8, 0x01, 0xaf, 0x08, 0x80];
-        assert!(!w.write_nal(&vps, 0, VideoCodec::H265).unwrap());
-        assert!(w.write_nal(&idr, 1000, VideoCodec::H265).unwrap());
-        assert_eq!(probe_encoder(ch, 0).unwrap(), VideoCodec::H265);
-        w.write_audio(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], 2, 0)
+        w.write_video(&access_unit(&[&vps, &idr]), true, 1000, VideoCodec::H265)
             .unwrap();
         assert_eq!(probe_encoder(ch, 0).unwrap(), VideoCodec::H265);
-        let f = r
-            .next_frame_timeout(Duration::from_secs(1))
-            .unwrap()
+        w.write_audio(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], 4, 0)
             .unwrap();
+        assert_eq!(probe_encoder(ch, 0).unwrap(), VideoCodec::H265);
+        let f = r.next_frame().await.unwrap();
         assert_eq!(
             f.kind,
             FrameKind::Video {
@@ -1076,7 +1054,7 @@ mod tests {
     fn header_fields() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 512, 4).unwrap();
-        w.write_video_frame(&[0, 0, 0, 1, 0x65, 9, 8, 7], true, 123, VideoCodec::H264)
+        w.write_video(&[0, 0, 0, 1, 0x65, 9, 8, 7], true, 123, VideoCodec::H264)
             .unwrap();
         let p = w.header.ptr;
         unsafe {
@@ -1086,7 +1064,7 @@ mod tests {
             assert_eq!(rd_u32(p, OFF_BLOCK_COUNT), 4);
             assert_eq!(rd_u32(p, OFF_DATA_SIZE), 2048);
             assert_eq!(rd_u32(p, OFF_HDR_SIZE), HEADER_SIZE as u32);
-            assert_eq!(rd_u32(p, OFF_MODE), 1);
+            assert_eq!(rd_u32(p, OFF_MODE), 2);
             assert_eq!(rd_u64(p, OFF_CUR_PTS), 123);
             assert_eq!(rd_u32(p, OFF_TOTAL_BYTES) as usize, 24 + 8 + 8);
             assert_eq!(rd_u32(p, OFF_FRAME_COUNT), 1);
@@ -1098,7 +1076,7 @@ mod tests {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 4096, 4).unwrap();
         let mut r = Reader::open(ch, 0).unwrap();
-        w.write_video_frame(&[0, 0, 0, 1, 0x65, 1], true, 7, VideoCodec::H264)
+        w.write_video(&[0, 0, 0, 1, 0x65, 1], true, 7, VideoCodec::H264)
             .unwrap();
         assert!(r.try_next_frame().unwrap().is_some());
 
@@ -1140,15 +1118,37 @@ mod tests {
         let mut live = open().unwrap();
         assert!(open().is_err());
         for i in 0..100 {
-            w.write_video_frame(&[0x41; 60], false, i, VideoCodec::H264)
+            w.write_video(&[0x41; 60], false, i, VideoCodec::H264)
                 .unwrap();
             live.try_next_frame().unwrap().unwrap();
         }
         let _new = open().unwrap();
-        w.write_video_frame(&[0x41; 60], false, 100, VideoCodec::H264)
+        w.write_video(&[0x41; 60], false, 100, VideoCodec::H264)
             .unwrap();
         assert_eq!(live.try_next_frame().unwrap().unwrap().pts, 100);
         drop(killed);
+    }
+
+    /// The main stream's frames, with the extended headers `device` wrote.
+    #[test]
+    fn frames_carry_the_ai_metadata() {
+        let key = include_bytes!("../../tests/fixtures/streambuf-emu-key-272.bin");
+        let none = include_bytes!("../../tests/fixtures/streambuf-real-nonkey-104.bin");
+        let ch = unique_channel();
+        let mut w = Writer::create(ch, 0, 4096, 4).unwrap();
+        let mut r = Reader::open(ch, 0).unwrap();
+        // Past the end of the ring a few times.
+        for pts in 0..100 {
+            let keyframe = pts % 2 == 0;
+            let extra = if keyframe { &key[..] } else { none };
+            let picture = [pts as u8; 30];
+            w.write_video_with(extra, &picture, keyframe, pts, VideoCodec::H264)
+                .unwrap();
+            let f = r.try_next_frame().unwrap().unwrap();
+            assert_eq!((f.pts, &f.data[..]), (pts, &picture[..]));
+            assert_eq!(f.ai, ai_metadata::parse(extra, keyframe));
+            assert_eq!(f.ai.is_some(), keyframe);
+        }
     }
 
     #[tokio::test]
@@ -1158,7 +1158,7 @@ mod tests {
         let mut r = Reader::open(ch, 0).unwrap();
         let mut write = |keyframe, pts| {
             let nal = if keyframe { 0x65 } else { 0x41 };
-            w.write_video_frame(&[0, 0, 0, 1, nal, 1], keyframe, pts, VideoCodec::H264)
+            w.write_video(&[0, 0, 0, 1, nal, 1], keyframe, pts, VideoCodec::H264)
                 .unwrap();
         };
         // The stream starts with a keyframe.

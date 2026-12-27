@@ -3,12 +3,12 @@
 //! (the reader and writer unit tests are in `src/reolink/streambuf.rs`).
 mod common;
 
-use ringer::reolink::streambuf;
+use ringer::camera::VideoCodec::H264;
+use ringer::reolink::streambuf::{access_unit, Writer};
 
 use common::{adopt, discover, flv_bodies, step, FakeProtect, FeedGuard, MAC};
 use serde_json::json;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -28,6 +28,28 @@ fn clip() -> Vec<Vec<u8>> {
     }
     nals
 }
+
+/// The clip's pictures as `device` writes them: a keyframe with its SPS and
+/// PPS, one slice each.
+fn pictures(nals: &[Vec<u8>]) -> Vec<(bool, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut unit: Vec<&[u8]> = Vec::new();
+    for nal in nals {
+        unit.push(nal);
+        let kind = nal[0] & 0x1f;
+        if matches!(kind, 1 | 5) {
+            out.push((kind == 5, access_unit(&unit)));
+            unit.clear();
+        }
+    }
+    assert_eq!((out.len(), unit.len()), (10, 0), "one second at 10 fps");
+    out
+}
+
+/// The main stream's extended headers on the bench camera: AI metadata without
+/// detections on keyframes, none on the others.
+const KEY_EXTRA: &[u8] = include_bytes!("fixtures/streambuf-real-key-152.bin");
+const EXTRA: &[u8] = include_bytes!("fixtures/streambuf-real-nonkey-104.bin");
 
 /// A 16 kHz mono AAC-LC ADTS frame (256 bytes) with `marker` at the start of
 /// its raw payload, as `device` writes into the stream buffer.
@@ -49,48 +71,25 @@ async fn streams_reach_fake_protect_media_server() {
     let nals = clip();
 
     let (audio_frame, audio_marker) = adts_frame(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-    let mut writer = streambuf::Writer::create(0, 0, 64 * 1024, 8).expect("create main writer");
-    let mut sub_writer = streambuf::Writer::create(0, 1, 64 * 1024, 8).expect("create sub writer");
-    let mut pts = 0u64;
-    for nal in &nals {
-        writer
-            .write_nal(nal, pts, ringer::camera::VideoCodec::H264)
-            .unwrap();
-        sub_writer
-            .write_nal(nal, pts, ringer::camera::VideoCodec::H264)
-            .unwrap();
-        pts += 100_000; // microseconds
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_w = stop.clone();
-    let feed_nals = nals.clone();
-    let feed_audio = audio_frame.clone();
-    let join = std::thread::spawn(move || {
-        let mut writer = writer;
-        let mut sub_writer = sub_writer;
-        let mut pts = pts;
-        let mut n = 0usize;
-        while !stop_w.load(Ordering::Relaxed) {
-            for nal in &feed_nals {
-                if stop_w.load(Ordering::Relaxed) {
-                    break;
-                }
-                let _ = writer.write_nal(nal, pts, ringer::camera::VideoCodec::H264);
-                let _ = sub_writer.write_nal(nal, pts, ringer::camera::VideoCodec::H264);
-                pts += 100_000;
-                if n.is_multiple_of(2) {
-                    let _ = writer.write_audio(&feed_audio, 4, 0);
-                    let _ = sub_writer.write_audio(&feed_audio, 4, 0);
-                }
-                n += 1;
-                std::thread::sleep(Duration::from_millis(5));
+    let mut writer = Writer::create(0, 0, 64 * 1024, 8).expect("create main writer");
+    let mut sub_writer = Writer::create(0, 1, 64 * 1024, 8).expect("create sub writer");
+    let pictures = pictures(&nals);
+    let _feed = FeedGuard::spawn(move |stop| {
+        for (n, (keyframe, picture)) in pictures.iter().cycle().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
             }
+            let extra = if *keyframe { KEY_EXTRA } else { EXTRA };
+            let pts = n as u64 * 100_000; // microseconds
+            let _ = writer.write_video_with(extra, picture, *keyframe, pts, H264);
+            let _ = sub_writer.write_video(picture, *keyframe, pts, H264);
+            if n.is_multiple_of(2) {
+                let _ = writer.write_audio(&audio_frame, 4, 0);
+                let _ = sub_writer.write_audio(&audio_frame, 4, 0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
     });
-    let _feed = FeedGuard {
-        stop,
-        join: Some(join),
-    };
 
     let protect = FakeProtect::bind().await;
     let console = protect.console();

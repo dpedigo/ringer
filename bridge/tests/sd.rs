@@ -1,29 +1,33 @@
-//! SD-card download against the fake Protect: the on-camera backend's card files
+//! SD-card download against the fake Protect: the on-camera backend, with a fake
+//! router for its storage module and settings, finds the card's files, which
 //! are selected by time range and uploaded to Protect's `camera-multiple`
 //! endpoint in the multipart shape `service.js` parses, while the session
 //! answers `ListSDRequest` and `ChangeNvrSettings` and advertises the edge
 //! recording flags only with a card attached.
 
-use ringer::camera::{Capabilities, Recording};
+use ringer::camera::{Camera, Recording};
 use ringer::protect::tls;
 use ringer::reolink::bus::fake_router;
-use ringer::reolink::le;
-use ringer::reolink::timezone::TimeZone;
+use ringer::reolink::sd::{MSG_STG_INFO_GET, MSG_STG_MOUNT_INFO_NOTIFY, STG};
+use ringer::reolink::timezone::{TimeZone, MSG_APP_TZ_DST_DEF};
+use ringer::reolink::{le, store, Device};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 
 mod common;
 
-use common::FakeCam;
+/// The `MSG_APP_TZ_DST_DEF` reply of a camera in UTC-3:45 without DST: the computer the test runs
+/// on is hardly in that zone.
+fn tz_reply() -> Vec<u8> {
+    le::words(&[13500, 0, 1, 3, 2, 0, 2, 0, 0, 10, 5, 0, 2, 0, 0], 60)
+}
 
-/// The camera's default timezone payload: 28800 (POSIX +08:00 = UTC-8), no DST.
 fn test_tz() -> TimeZone {
-    let words: [i32; 15] = [28800, 0, 1, 3, 2, 0, 2, 0, 0, 10, 5, 0, 2, 0, 0];
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    TimeZone::from_bus_payload(&bytes).unwrap()
+    TimeZone::from_bus_payload(&tz_reply()).unwrap()
 }
 
 fn local_ms(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> u64 {
@@ -57,13 +61,13 @@ async fn sd_card_storage_and_download() {
     let acceptor = common::tls_acceptor();
     let upload_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upload_port = upload_listener.local_addr().unwrap().port();
-    let upload_task = tokio::spawn(async move {
-        let mut got = Vec::new();
-        for _ in 0..2 {
+    let (uploaded, mut uploads) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
             let (tcp, _) = upload_listener.accept().await.unwrap();
             let mut stream = acceptor.accept(tcp).await.unwrap();
             let req = common::read_http_request(&mut stream).await;
-            got.push(req);
+            uploaded.send(req).unwrap();
             let body = b"{\"success\":true}";
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -73,23 +77,53 @@ async fn sd_card_storage_and_download() {
             stream.write_all(body).await.unwrap();
             stream.flush().await.unwrap();
         }
-        got
     });
+
+    // The camera's bus: a mounted card, the timezone and the recording task.
+    let sock = dir.join("ROUT");
+    let (rec_task_set, mut rec_tasks) = mpsc::unbounded_channel();
+    let broadcasts = fake_router::spawn(&sock, move |to, msg, data| {
+        let reply = match (to, msg) {
+            (STG, MSG_STG_INFO_GET) => (0, stg_reply(true)),
+            (store::AUTO, MSG_APP_TZ_DST_DEF) => (0, tz_reply()),
+            (store::AUTO, m) if m == store::REC_TASK.set => {
+                rec_task_set.send(data.to_vec()).unwrap();
+                (0, data.to_vec())
+            }
+            _ => (-1, Vec::new()),
+        };
+        std::future::ready(Some(reply))
+    });
+    let rec_task = vec![0; store::REC_TASK.len];
+    broadcasts
+        .send(fake_router::broadcast(
+            store::AUTO,
+            store::REC_TASK.notify,
+            rec_task,
+        ))
+        .unwrap();
+    let mut cam = Device::new(sock.to_string_lossy().into_owned());
+    cam.set_card_dir(&card);
+    let mut mounted = cam.sd_card_watch().unwrap();
 
     let protect = common::FakeProtect::bind().await;
     let console = protect.console();
-    let cam = FakeCam {
-        caps: Capabilities {
-            sd_card: true,
-            ..Capabilities::default()
-        },
-        card: Some((card.clone(), test_tz())),
-        ..FakeCam::default()
-    };
-    let extra = ["--host", &console, "--token", common::TOKEN];
+    // Named, so it doesn't wait for the camera's name.
+    let extra = [
+        "--host",
+        &console,
+        "--token",
+        common::TOKEN,
+        "--name",
+        "ringer",
+    ];
     let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
     let protect_side = async {
+        // The hello has the card if it's found before the connection is up.
+        common::step("the card", mounted.wait_for(Option::is_some))
+            .await
+            .unwrap();
         let mut c = common::step("the camera's connection", protect.accept()).await;
         let hello = c.recv("ubnt_avclient_hello").await["payload"].clone();
         assert_eq!(hello["features"]["edgeRecording"], true);
@@ -110,9 +144,8 @@ async fn sd_card_storage_and_download() {
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0]["type"], "SD");
         assert_eq!(slots[0]["slotIdx"], 0);
-        assert_eq!(slots[0]["serial"], "TESTSERIAL");
         assert_eq!(slots[0]["mounts"][0]["recordPartition"], true);
-        assert_eq!(slots[0]["mounts"][0]["usedSize"], 1024 * 1024);
+        assert_eq!(slots[0]["mounts"][0]["usedSize"], 512 * 1024 * 1024);
         assert_eq!(
             slots[0]["mounts"][0]["mountPoint"],
             card.to_string_lossy().as_ref()
@@ -124,36 +157,21 @@ async fn sd_card_storage_and_download() {
         assert_eq!(nvr["operationMode"], "localRecording");
         assert_eq!(nvr["common"]["operationMode"], "localRecording");
         assert_eq!(nvr["deviceID"], "_UNINITIALIZED_");
-        let nvr2 = c
-            .request(
-                "ChangeNvrSettings",
-                json!({"recordStreamNumber": 1, "recordMode": "smartDetect", "deviceID": "cam1"}),
-            )
-            .await;
-        assert_eq!(nvr2["recordStreamNumber"], 1);
-        assert_eq!(nvr2["recordMode"], "smartDetect");
-        assert_eq!(nvr2["deviceID"], "cam1");
 
         let begin = local_ms(2026, 12, 15, 11, 59, 0);
         let end = local_ms(2026, 12, 15, 12, 5, 0);
         let url = format!("https://127.0.0.1:{upload_port}/internal/camera-multiple/tok123");
-        let reply = c
-            .request(
-                "GetEdgeRecordingFiles",
-                json!({
-                    "baseUploadUrl": url,
-                    "timeoutMs": 30_000,
-                    "beginTimestampMs": begin,
-                    "endTimestampMs": end,
-                }),
-            )
-            .await;
+        let request = json!({
+            "baseUploadUrl": url,
+            "timeoutMs": 30_000,
+            "beginTimestampMs": begin,
+            "endTimestampMs": end,
+        });
+        let reply = c.request("GetEdgeRecordingFiles", request.clone()).await;
         assert_eq!(reply["count"], 2, "{reply}");
 
-        let uploads = common::step("the two card uploads", upload_task)
-            .await
-            .unwrap();
-        assert_eq!(uploads.len(), 2);
+        let mut next_upload = async || common::step("a card upload", uploads.recv()).await.unwrap();
+        let uploads = [next_upload().await, next_upload().await];
         assert!(uploads[0]
             .path
             .starts_with("/internal/camera-multiple/tok123?"));
@@ -186,6 +204,33 @@ async fn sd_card_storage_and_download() {
             uploads[1].path
         );
         assert!(uploads[1].body.windows(second.len()).any(|w| w == second));
+
+        let nvr2 = c
+            .request(
+                "ChangeNvrSettings",
+                json!({"recordStreamNumber": 1, "recordMode": "smartDetect", "deviceID": "cam1"}),
+            )
+            .await;
+        assert_eq!(nvr2["recordStreamNumber"], 1);
+        assert_eq!(nvr2["recordMode"], "smartDetect");
+        assert_eq!(nvr2["deviceID"], "cam1");
+
+        // In the background, the stream first, then the mode: every hour records
+        // on events, not all the time.
+        let task = common::step("the recording task", rec_tasks.recv())
+            .await
+            .unwrap();
+        assert_eq!(le::u32_at(&task, 4), 1, "enabled");
+        for hour in task[12..].chunks(4).take(7 * 24) {
+            assert_eq!(le::u32_at(hour, 0), 0x00cc_0001);
+        }
+        // The low quality stream's files now.
+        let reply = c.request("GetEdgeRecordingFiles", request).await;
+        assert_eq!(reply["count"], 1, "{reply}");
+        let upload = next_upload().await;
+        assert!(upload.path.contains(&format!("filename={sub_name}")));
+        assert!(upload.path.contains("next=false"), "{}", upload.path);
+        assert!(upload.body.windows(sub.len()).any(|w| w == sub));
 
         // No matching recordings in the afternoon range: count 0, no upload.
         let begin2 = local_ms(2026, 12, 15, 14, 0, 0);
@@ -265,11 +310,6 @@ async fn upload_skips_deleted_recordings() {
     .await;
     assert!(r.is_err(), "{r:?}");
 }
-
-/// `recorder`'s STG_ module, and its broadcast that the card changed.
-const STG: u32 = 125;
-const MSG_STG_INFO_GET: u32 = 21101;
-const MSG_STG_MOUNT_INFO_NOTIFY: u32 = 21106;
 
 /// A 2696-byte `MSG_STG_INFO_GET` reply: a mounted card, or none.
 fn stg_reply(mounted: bool) -> Vec<u8> {

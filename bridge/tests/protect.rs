@@ -41,7 +41,6 @@ async fn adopt_session_settings_events_and_reconnect() {
         },
         applied: Some(applied_tx),
         events: events.clone(),
-        card: None,
     };
     let bridge = common::bridge(&dir, "g4doorbell", &[]).await;
     let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);

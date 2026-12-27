@@ -437,7 +437,7 @@ pub fn video_cmd(v: &Value) -> VideoCmd {
 
 #[cfg(test)]
 mod tests {
-    use super::super::settings::changes;
+    use super::super::settings::Settings;
     use super::*;
 
     /// The test pattern pushed to a media server: the bootstrap, then video
@@ -450,15 +450,14 @@ mod tests {
         let video = Video::default();
         // As a session does.
         let cam = Arc::new(crate::generic::Generic::new("AABBCCDDEE0F"));
-        let set_fps = async |fps: u32| {
+        let settings = Settings::spawn(cam.clone(), Vec::new());
+        let set_fps = |fps: u32| {
             let entry = json!({ "fps": fps });
             video.set_encoding("video3", &entry);
             let msg = json!({"video": {"video3": entry}});
-            for c in changes("ChangeVideoSettings", &msg, 100, &[]) {
-                cam.apply(c).await.unwrap();
-            }
+            settings.submit("ChangeVideoSettings", &msg);
         };
-        set_fps(10).await;
+        set_fps(10);
         let dests = vec![dest];
         let r = Running::start(
             video.clone(),
@@ -484,7 +483,7 @@ mod tests {
             }
         }
         assert!(r.needs_restart(&dests, Some("test")), "asked again");
-        set_fps(12).await;
+        set_fps(12);
         let (mut c, _) = tokio::time::timeout(Duration::from_secs(10), l.accept())
             .await
             .unwrap()

@@ -329,6 +329,7 @@ pub async fn stream_once(
 
 #[cfg(test)]
 mod tests {
+    use super::super::streambuf::access_unit;
     use super::*;
 
     #[test]
@@ -345,11 +346,6 @@ mod tests {
         let sps = [0x67u8, 0x42, 0xc0, 0x1e];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
         let idr = [0x65u8, 0x88, 0x84, 0x01];
-        let mut payload = Vec::new();
-        for n in [&sps[..], &pps[..], &idr[..]] {
-            payload.extend_from_slice(&[0, 0, 0, 1]);
-            payload.extend_from_slice(n);
-        }
         let frame = Frame {
             kind: FrameKind::Video {
                 codec: VideoCodec::H264,
@@ -357,7 +353,7 @@ mod tests {
             },
             pts: 2_000_000,
             ai: None,
-            data: payload,
+            data: access_unit(&[&sps, &pps, &idr]),
         };
         let mut feed = VideoFeed::new(VideoCodec::H264, &[]);
         let pic = feed.prepare(&frame).unwrap().unwrap();
@@ -377,10 +373,7 @@ mod tests {
             },
             pts: 0,
             ai: None,
-            data: nals
-                .iter()
-                .flat_map(|n| [&[0, 0, 0, 1], *n].concat())
-                .collect(),
+            data: access_unit(nals),
         };
         let vps = [0x40u8, 0x01, 0x0c];
         let sps = [0x42u8, 0x01, 0x01];
