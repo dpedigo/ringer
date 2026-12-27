@@ -143,21 +143,7 @@ impl Paths {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ringer-paths-{}-{}-{}",
-            name,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::fsutil::TestDir;
 
     #[test]
     fn camera_layout_and_rooted_layout() {
@@ -173,18 +159,17 @@ mod tests {
         assert_eq!(cam.log_previous, PathBuf::from("/mnt/tmp/ringer/previous"));
         assert!(cam.is_camera_root());
 
-        let root = temp("layout");
+        let root = TestDir::new("paths-layout");
         let p = Paths::rooted(&root);
         assert_eq!(p.bus, root.join("dev/ROUT"));
         assert_eq!(p.sd_gpio, root.join("sys/class/gpio/gpio171/value"));
         assert_eq!(p.para_cert, root.join("mnt/para/ringer/cert.pem"));
         assert!(!p.is_camera_root());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn config_and_cert_prefer_para_then_etc() {
-        let root = temp("select");
+        let root = TestDir::new("paths-select");
         let p = Paths::rooted(&root);
         assert_eq!(p.config(), None);
         assert_eq!(p.cert(), p.para_cert);
@@ -213,6 +198,5 @@ mod tests {
         assert!(flags.contains(&format!("--state={}", p.state.display())));
         assert!(flags.contains(&format!("--cert={}", p.para_cert.display())));
         assert!(flags.contains(&format!("--ctl-socket={}", p.ctl_socket.display())));
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

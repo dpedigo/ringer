@@ -336,10 +336,10 @@ mod tests {
 
     #[test]
     fn refuses_non_pak_magic() {
-        let p = std::env::temp_dir().join(format!("not-a-pak-{}", std::process::id()));
+        let dir = crate::fsutil::TestDir::new("not-a-pak");
+        let p = dir.join("x.pak");
         std::fs::write(&p, b"NOPE and some more bytes").unwrap();
         let e = check_pak_magic(&p).unwrap_err().to_string();
-        let _ = std::fs::remove_file(&p);
         assert!(e.contains("not a Reolink PAK"), "{e}");
         assert!(e.contains("0x32725913"), "{e}");
     }

@@ -500,8 +500,7 @@ mod tests {
     /// doorbell press. Takes ~10 s.
     #[tokio::test]
     async fn speaker_end_to_end_over_a_fake_bus() {
-        use crate::reolink::bus::fake_router::{serve, Seen};
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
+        use crate::reolink::bus::fake_router::{press, start, Seen};
         use std::sync::{Arc, Mutex};
         let aac = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -517,18 +516,11 @@ mod tests {
         }
         assert!(aus.len() > 30, "{} ADTS frames", aus.len());
 
-        let path = std::env::temp_dir().join(format!("ringer-bus-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = crate::fsutil::TestDir::new("speaker");
+        let path = dir.join("bus");
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let (press, press_rx) = mpsc::unbounded_channel();
-        tokio::spawn(serve(path.clone(), seen.clone(), press_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let (events, _rx) = mpsc::unbounded_channel();
         let bus = Bus::default();
-        tokio::spawn(bus.clone().run(path.to_string_lossy().into_owned(), events));
-        while !bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let (broadcasts, _events) = start(&bus, &path, seen.clone()).await;
 
         let (tx, rx) = mpsc::unbounded_channel();
         let session = tokio::spawn(bus_session(bus, rx));
@@ -543,7 +535,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let first = seen.lock().unwrap().feeds.len();
         let pressed = Instant::now();
-        press.send(()).unwrap();
+        broadcasts.send(press()).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         send_all(tx.clone(), aus.clone()).await;
         tokio::time::sleep(Duration::from_millis(6000)).await;
@@ -577,7 +569,6 @@ mod tests {
         assert!(after
             .iter()
             .all(|t| t.duration_since(pressed) >= REOPEN_AFTER_PRESS));
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

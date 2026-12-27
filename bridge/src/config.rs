@@ -154,6 +154,7 @@ fn file_flags<P: clap::CommandFactory>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TestDir;
     use clap::Parser;
 
     #[derive(Parser, Debug)]
@@ -173,12 +174,12 @@ mod tests {
         test_events: bool,
     }
 
-    fn write(name: &str, body: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("ringer-cfg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(name);
+    /// A config file, in a directory of `test`'s own.
+    fn write(test: &str, body: &str) -> (TestDir, std::path::PathBuf) {
+        let dir = TestDir::new(&format!("config-{test}"));
+        let p = dir.join("c.toml");
         std::fs::write(&p, body).unwrap();
-        p
+        (dir, p)
     }
 
     fn argv(a: &[&str]) -> Vec<OsString> {
@@ -190,8 +191,8 @@ mod tests {
 
     #[test]
     fn file_supplies_and_cli_overrides() {
-        let p = write(
-            "a.toml",
+        let (_dir, p) = write(
+            "file_supplies_and_cli_overrides",
             "# comment\nhost = \"10.0.0.1\"\ncert = \"cam.pem\"\nreolink-bus = \"/dev/ROUT\"\n\
              poll_ms = 250\ntest_events = true\n",
         );
@@ -221,13 +222,16 @@ mod tests {
     #[test]
     fn ignores_unknown_keys_and_rejects_bad_values() {
         // A typo or a nested `config` is ignored; the rest still applies.
-        let p = write(
-            "b.toml",
+        let (_dir, p) = write(
+            "ignores_unknown_keys_and_rejects_bad_values",
             "host = \"h\"\ncert = \"/c.pem\"\nrtps = \"typo\"\nconfig = \"other.toml\"\n",
         );
         let (t, _): (T, _) = parse(argv(&["--config", p.to_str().unwrap()])).unwrap();
         assert_eq!(t.host, "h");
-        let p = write("c.toml", "host = [\"h\"]\n");
+        let (_dir, p) = write(
+            "ignores_unknown_keys_and_rejects_bad_values",
+            "host = [\"h\"]\n",
+        );
         let e = parse::<T>(argv(&["--config", p.to_str().unwrap()])).unwrap_err();
         assert!(e.to_string().contains("must be a string"), "{e}");
     }
@@ -239,8 +243,8 @@ mod tests {
             "rtsp = \"rtsp://m\"",
             "snapshot = \"s.jpg\"",
         ] {
-            let p = write(
-                "f.toml",
+            let (_dir, p) = write(
+                "unknown_settings_are_ignored",
                 &format!("mac = \"AABBCCDDEE09\"\ncert = \"/c.pem\"\n{key}\n"),
             );
             let (a, _) = parse::<crate::Args>(argv(&["--config", p.to_str().unwrap()])).unwrap();
@@ -250,8 +254,8 @@ mod tests {
 
     #[test]
     fn wifi_keys_are_config_only() {
-        let p = write(
-            "wifi.toml",
+        let (_dir, p) = write(
+            "wifi_keys_are_config_only",
             "host = \"h\"\ncert = \"/c.pem\"\nwifi_ssid = \"TestSSID\"\nwifi_password = \"TestPassword123\"\n",
         );
         let cfg = p.to_str().unwrap();
@@ -261,7 +265,7 @@ mod tests {
         assert_eq!(s.wifi_password.as_deref(), Some("TestPassword123"));
         // Neither key is a command-line flag.
         for key in ["wifi_ssid", "wifi_password"] {
-            let p = write("bad.toml", &format!("{key} = \"x\"\n"));
+            let (_dir, p) = write("wifi_keys_are_config_only", &format!("{key} = \"x\"\n"));
             let (a, s) = parse::<crate::Args>(argv(&[
                 "-m",
                 "AABBCCDDEE09",
@@ -284,15 +288,15 @@ mod tests {
             ])
             .is_err());
         }
-        let p = write("bad.toml", "wifi_password = 5\n");
+        let (_dir, p) = write("wifi_keys_are_config_only", "wifi_password = 5\n");
         let e = parse::<T>(argv(&["--config", p.to_str().unwrap()])).unwrap_err();
         assert!(e.to_string().contains("must be a string"), "{e}");
     }
 
     #[test]
     fn cli_run_options_include_log_and_config() {
-        let p = write(
-            "cli.toml",
+        let (_dir, p) = write(
+            "cli_run_options_include_log_and_config",
             "mac = \"AABBCCDDEE09\"\nlog = \"ringer=info\"\n",
         );
         let cfg = p.to_str().unwrap();
@@ -306,8 +310,8 @@ mod tests {
 
     #[test]
     fn defaults_are_overridden_by_config_and_cli() {
-        let p = write(
-            "defaults.toml",
+        let (_dir, p) = write(
+            "defaults_are_overridden_by_config_and_cli",
             "host = \"from-file\"\ncert = \"file.pem\"\n",
         );
         let defaults = vec![
@@ -332,7 +336,10 @@ mod tests {
 
     #[test]
     fn absolute_paths_kept_and_no_config_is_plain_cli() {
-        let p = write("e.toml", "host = \"h\"\ncert = \"/mnt/para/cam.pem\"\n");
+        let (_dir, p) = write(
+            "absolute_paths_kept_and_no_config_is_plain_cli",
+            "host = \"h\"\ncert = \"/mnt/para/cam.pem\"\n",
+        );
         let (t, _): (T, _) = parse(argv(&["--config", p.to_str().unwrap()])).unwrap();
         assert_eq!(t.cert, "/mnt/para/cam.pem");
         let (t, s): (T, _) = parse(argv(&["-H", "h", "--cert", "c"])).unwrap();

@@ -151,9 +151,8 @@ async fn snap_request(bus: &Bus, request: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reolink::bus::fake_router::{serve, Seen};
+    use crate::reolink::bus::fake_router::{start, Seen};
     use std::sync::{Arc, Mutex};
-    use tokio::sync::mpsc;
 
     #[test]
     fn request_matches_cgiserver() {
@@ -205,9 +204,7 @@ mod tests {
     /// file read, and the DEL that releases it.
     #[tokio::test]
     async fn snapshot_over_a_fake_bus() {
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-snap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsutil::TestDir::new("snap");
         let jpeg_path = dir.join("00_20261215120000000.jpg");
         std::fs::write(&jpeg_path, [0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]).unwrap();
         let sock = dir.join("bus");
@@ -215,15 +212,8 @@ mod tests {
             snap_path: Some(jpeg_path.to_string_lossy().into_owned()),
             ..Seen::default()
         }));
-        let (_press, press_rx) = mpsc::unbounded_channel();
-        tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let (events, _rx) = mpsc::unbounded_channel();
         let bus = Bus::default();
-        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
-        while !bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _router = start(&bus, &sock, seen.clone()).await;
 
         let jpeg = snap(&bus).await.unwrap();
         assert_eq!(jpeg, [0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]);
@@ -250,6 +240,5 @@ mod tests {
         seen.lock().unwrap().snap_path = None;
         assert!(snap(&bus).await.is_err());
         assert!(snap_sized(&bus, 640, 360).await.is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

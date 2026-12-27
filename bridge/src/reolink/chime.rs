@@ -793,8 +793,8 @@ mod tests {
     /// One paired chime, and a bus with [`Fake`] on it. The bus knows the
     /// doorbell's own ring setting: off.
     async fn start(test: &str) -> (Arc<StdMutex<Fake>>, Bus) {
-        let sock = std::env::temp_dir().join(format!("ringer-chime-{test}-{}", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
+        let dir = crate::fsutil::TestDir::new(&format!("chime-{test}"));
+        let sock = dir.join("bus");
         let fake = Arc::new(StdMutex::new(Fake {
             cfg: cfg_with(&[ID]),
             paired: vec![ID],
@@ -827,11 +827,13 @@ mod tests {
         let bus = config::connect(&sock.to_string_lossy(), Duration::from_secs(5))
             .await
             .unwrap();
-        let _ = std::fs::remove_file(&sock);
         let audio = &store::AUDIO_CUSTOM;
         bus.notified(audio.notify, &vec![0; audio.len]);
         (fake, bus)
     }
+
+    /// Held by the tests that pair: [`PAIRING`] is the process's.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
     async fn pair(bus: &Bus, seconds: u32) -> Result<()> {
         execute(bus, &ChimeCommand::Pair { seconds }, |_| {}).await
@@ -840,7 +842,7 @@ mod tests {
     /// A chime found just before the time is up is still paired properly.
     #[tokio::test]
     async fn the_time_limit_does_not_cut_pairing_off() {
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
+        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("limit").await;
         fake.lock().unwrap().add_takes = Duration::from_secs(2);
         let r = pair(&bus, 2).await;
@@ -855,7 +857,7 @@ mod tests {
     /// one meanwhile doesn't disturb it.
     #[tokio::test]
     async fn one_search_at_a_time() {
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
+        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("twice").await;
         fake.lock().unwrap().in_range.clear();
         let second = async {
@@ -879,7 +881,6 @@ mod tests {
     /// isn't UTF-8 (cut off inside a character) or fills its field.
     #[tokio::test]
     async fn set_keeps_the_name_as_it_is() {
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
         let (fake, bus) = start("name").await;
         for name in [
             &b"Flur \xc3"[..],
@@ -896,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn commands_against_a_fake_alarmcenter() {
-        let _test_lock = crate::reolink::bus::TEST_BUS_LOCK.lock().await;
+        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("commands").await;
         let run = |line: &'static str| {
             let bus = bus.clone();

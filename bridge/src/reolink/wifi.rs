@@ -13,6 +13,7 @@
 //! with a change, are in `firmware/re/FIRMWARE.md`, "Wi-Fi".
 
 use anyhow::{ensure, Context, Result};
+use std::borrow::Cow;
 use std::fmt;
 
 use super::bus::Bus;
@@ -117,24 +118,25 @@ pub fn encode(data: &mut [u8], creds: &Credentials) -> Result<()> {
     put_field(data, PASSWORD_OFF, &creds.password)
 }
 
-/// Overwrite the key fields with `*` for the frame logger, the whole field so
-/// the key's length doesn't show either. The bus carries the plain keys in
-/// `MSG_CFG_WIFI_SET` (request and ack), `MSG_CFG_WIFI_NOTIFY`, and possibly
-/// `MSG_CFG_WIFI_DEF_GET`; test/cmdset frames have the key at +0x80.
-pub fn redact_log(msg: u32, data: &mut [u8]) {
-    let redact = |data: &mut [u8], off: usize| {
+/// `data` for the frame logger, the key fields overwritten with `*`: the whole
+/// field, so the key's length doesn't show either. The bus carries the plain
+/// keys in `MSG_CFG_WIFI_SET` (request and ack), `MSG_CFG_WIFI_NOTIFY`, and
+/// possibly `MSG_CFG_WIFI_DEF_GET`; test/cmdset frames have the key at +0x80.
+pub fn redact_log(msg: u32, data: &[u8]) -> Cow<'_, [u8]> {
+    let keys: &[usize] = match msg {
+        MSG_CFG_WIFI_SET | MSG_CFG_WIFI_NOTIFY | MSG_CFG_WIFI_DEF_GET => {
+            &[PASSWORD_OFF, AP_KEY_OFF]
+        }
+        MSG_NETWORK_WIFITEST | MSG_NETWORK_WIFI_CMDSET => &[0x80],
+        _ => return Cow::Borrowed(data),
+    };
+    let mut data = data.to_vec();
+    for &off in keys {
         if let Some(field) = data.get_mut(off..off + FIELD_LEN) {
             field.fill(b'*');
         }
-    };
-    match msg {
-        MSG_CFG_WIFI_SET | MSG_CFG_WIFI_NOTIFY | MSG_CFG_WIFI_DEF_GET => {
-            redact(data, PASSWORD_OFF);
-            redact(data, AP_KEY_OFF);
-        }
-        MSG_NETWORK_WIFITEST | MSG_NETWORK_WIFI_CMDSET => redact(data, 0x80),
-        _ => {}
     }
+    Cow::Owned(data)
 }
 
 /// Read the camera's current Wi-Fi config and set `creds` only if the SSID or
@@ -253,8 +255,7 @@ mod tests {
         encode(&mut b, &c).unwrap();
         let orig = b.clone();
         for msg in [MSG_CFG_WIFI_SET, MSG_CFG_WIFI_NOTIFY, MSG_CFG_WIFI_DEF_GET] {
-            let mut f = orig.clone();
-            redact_log(msg, &mut f);
+            let f = redact_log(msg, &orig);
             assert_eq!(&f[8..16], b"TestSSID", "SSID stays readable");
             assert!(
                 f[0x88..0x108].iter().all(|&x| x == b'*'),
@@ -269,15 +270,11 @@ mod tests {
         for msg in [MSG_NETWORK_WIFITEST, MSG_NETWORK_WIFI_CMDSET] {
             let mut f = vec![0u8; 0x130];
             f[0x80..0x80 + 15].copy_from_slice(b"TestPassword123");
-            redact_log(msg, &mut f);
+            let f = redact_log(msg, &f);
             assert!(f[0x80..0x100].iter().all(|&x| x == b'*'));
             assert_eq!(f[0x100], 0);
         }
-        let mut f = orig.clone();
-        redact_log(8011, &mut f);
-        assert_eq!(f, orig);
-        let mut short = vec![1, 2, 3];
-        redact_log(MSG_CFG_WIFI_SET, &mut short);
-        assert_eq!(short, vec![1, 2, 3]);
+        assert_eq!(&redact_log(8011, &orig)[..], &orig[..]);
+        assert_eq!(&redact_log(MSG_CFG_WIFI_SET, &[1, 2, 3])[..], &[1, 2, 3]);
     }
 }

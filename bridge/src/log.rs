@@ -247,14 +247,7 @@ mod tests {
 
     #[test]
     fn file_log_rotates_to_one_previous_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "ringer-log-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = crate::fsutil::TestDir::new("log");
         let current = dir.join("ringer/current");
         let previous = dir.join("ringer/previous");
         // Creates the missing directory.
@@ -293,7 +286,7 @@ mod tests {
                 .map(|b| b.len() == 1200 && b[0] == b'c' && b[1199] == b'd')
                 .unwrap_or(false)
         });
-        assert!(current.is_file());
+        wait_for("new current file again", || current.is_file());
         assert!(!dir.join("ringer/@old").exists());
         let names: Vec<String> = fs::read_dir(current.parent().unwrap())
             .unwrap()
@@ -301,6 +294,5 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
-        let _ = fs::remove_dir_all(&dir);
     }
 }

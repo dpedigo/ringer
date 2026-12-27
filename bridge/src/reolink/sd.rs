@@ -811,14 +811,7 @@ proc /proc proc rw 0 0
 
     #[test]
     fn scans_fake_card_by_time_and_stream() {
-        let root = std::env::temp_dir().join(format!(
-            "ringer-sd-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = crate::fsutil::TestDir::new("sd");
         let day = root.join("Mp4Record/2026-12-15");
         std::fs::create_dir_all(&day).unwrap();
         for name in [
@@ -845,6 +838,5 @@ proc /proc proc rw 0 0
         let got = recordings_in(&root, begin, end, &tz, RecordStream::Sub);
         let names: Vec<&str> = got.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, vec!["RecS00_20261215_120000_120030_0_0_0_0_0.mp4"]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

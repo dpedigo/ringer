@@ -398,37 +398,22 @@ impl Camera for Device {
 mod tests {
     use super::*;
     use crate::fsutil::TestDir;
-    use crate::reolink::bus::fake_router::{serve, Seen};
-    use crate::reolink::bus::TEST_BUS_LOCK;
+    use crate::reolink::bus::fake_router::{start, Seen};
+    use crate::reolink::bus::Frame;
     use tokio::sync::mpsc;
-
-    /// Run `cam`'s bus and wait until it is up on the fake router just spawned.
-    async fn run_bus(cam: &Device) -> mpsc::UnboundedReceiver<Event> {
-        while !std::path::Path::new(&cam.bus_path).exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let (events, rx) = mpsc::unbounded_channel();
-        tokio::spawn(cam.bus.clone().run(cam.bus_path.clone(), events));
-        while !cam.bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        rx
-    }
 
     /// A camera on a fake router that answers snapshots with one JPEG.
     struct Bench {
         cam: Device,
         seen: Arc<Mutex<Seen>>,
         _events: mpsc::UnboundedReceiver<Event>,
-        _press: mpsc::UnboundedSender<()>,
+        _broadcasts: mpsc::UnboundedSender<Frame>,
         _dir: TestDir,
-        _lock: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl Bench {
-        async fn new(jpeg: &[u8], refuse_sized: bool) -> Bench {
-            let lock = TEST_BUS_LOCK.lock().await;
-            let dir = TestDir::new("device");
+        async fn new(name: &str, jpeg: &[u8], refuse_sized: bool) -> Bench {
+            let dir = TestDir::new(name);
             let jpeg_path = dir.join("01_20261220052653062.jpg");
             std::fs::write(&jpeg_path, jpeg).unwrap();
             let sock = dir.join("bus");
@@ -437,16 +422,14 @@ mod tests {
                 snap_refuse_sized: refuse_sized,
                 ..Seen::default()
             }));
-            let (press, press_rx) = mpsc::unbounded_channel();
-            tokio::spawn(serve(sock.clone(), seen.clone(), press_rx));
             let cam = Device::new(sock.to_string_lossy().into_owned());
+            let (_broadcasts, _events) = start(&cam.bus, &sock, seen.clone()).await;
             Bench {
-                _events: run_bus(&cam).await,
+                _events,
                 cam,
                 seen,
-                _press: press,
+                _broadcasts,
                 _dir: dir,
-                _lock: lock,
             }
         }
     }
@@ -470,7 +453,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_snapshots_share_one_bus_snapshot() {
         let jpeg = [0xff, 0xd8, 7, 7, 0xff, 0xd9];
-        let bench = Bench::new(&jpeg, false).await;
+        let bench = Bench::new("device-snaps", &jpeg, false).await;
         let (cam, seen) = (&bench.cam, &bench.seen);
 
         let (a, b, c) = tokio::join!(cam.snapshot(), cam.snapshot(), cam.snapshot());
@@ -484,22 +467,21 @@ mod tests {
     /// card is asked again.
     #[tokio::test]
     async fn card_broadcast_during_a_query_is_not_lost() {
-        use crate::reolink::bus::fake_router::serve_answers;
+        use crate::reolink::bus::fake_router::{connect, serve_answers};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let _test_lock = TEST_BUS_LOCK.lock().await;
         let dir = TestDir::new("card-watch");
         let sock = dir.join("bus");
         let cam = Device::new(sock.to_string_lossy().into_owned());
         let queries = Arc::new(AtomicUsize::new(0));
         let (bus, asked) = (cam.bus.clone(), queries.clone());
-        tokio::spawn(serve_answers(sock, move |to, msg, _| {
+        tokio::spawn(serve_answers(sock.clone(), move |to, msg, _| {
             let card_query = (to, msg) == (sd::STG, sd::MSG_STG_INFO_GET);
             if card_query && asked.fetch_add(1, Ordering::SeqCst) == 0 {
                 bus.card_changed();
             }
             async move { card_query.then(|| (0, vec![0; 0xa88])) }
         }));
-        let _events = run_bus(&cam).await;
+        let _events = connect(&cam.bus, &sock).await;
         tokio::spawn(watch_card(cam.bus.clone(), cam.card.clone()));
         tokio::time::timeout(Duration::from_secs(5), async {
             while queries.load(Ordering::SeqCst) < 2 {
@@ -526,7 +508,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_sized_snapshots_share_one_bus_snapshot() {
         let jpeg = sub_jpeg();
-        let bench = Bench::new(&jpeg, false).await;
+        let bench = Bench::new("device-sized", &jpeg, false).await;
         let (cam, seen) = (&bench.cam, &bench.seen);
 
         let (a, b) = tokio::join!(cam.snapshot_sized(360, 360), cam.snapshot_sized(640, 360));
@@ -544,7 +526,7 @@ mod tests {
     #[tokio::test]
     async fn sized_snapshot_falls_back_to_full() {
         let jpeg = sub_jpeg();
-        let bench = Bench::new(&jpeg, true).await;
+        let bench = Bench::new("device-fallback", &jpeg, true).await;
         let (cam, seen) = (&bench.cam, &bench.seen);
 
         let got = cam.snapshot_sized(640, 360).await.unwrap();

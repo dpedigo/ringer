@@ -45,39 +45,22 @@ pub async fn wait_restart_interval(paths: &Paths, interval: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TestDir;
     use std::time::Instant;
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ringer-startup-{}-{}-{}",
-            name,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    use std::path::PathBuf;
 
     #[tokio::test]
     async fn missing_marker_starts_at_once_and_writes_it() {
-        let root = temp("missing");
+        let root = TestDir::new("startup-missing");
         let paths = Paths::rooted(&root);
         let t = Instant::now();
         wait_restart_interval(&paths, Duration::from_secs(5)).await;
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(paths.started.is_file());
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn recent_marker_waits_the_rest_of_the_interval() {
-        let root = temp("recent");
+        let root = TestDir::new("startup-recent");
         let paths = Paths::rooted(&root);
         std::fs::create_dir_all(paths.started.parent().unwrap()).unwrap();
         std::fs::write(&paths.started, "old\n").unwrap();
@@ -90,6 +73,5 @@ mod tests {
         );
         let stamp = std::fs::read_to_string(&paths.started).unwrap();
         assert!(stamp.trim().parse::<u64>().is_ok(), "{stamp:?}");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

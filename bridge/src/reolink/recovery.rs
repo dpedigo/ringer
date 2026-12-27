@@ -381,26 +381,12 @@ pub async fn flash_pending(bus: Bus, pending: PendingUpgrade) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TestDir;
     use std::os::unix::fs::PermissionsExt as _;
-
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ringer-recover-{}-{}-{}",
-            name,
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn card_detect_gpio() {
-        let root = temp("gpio");
+        let root = TestDir::new("recover-gpio");
         let paths = Paths::rooted(&root);
         assert!(!card_present(&paths));
         fs::create_dir_all(paths.sd_gpio.parent().unwrap()).unwrap();
@@ -408,12 +394,11 @@ mod tests {
         assert!(!card_present(&paths));
         fs::write(&paths.sd_gpio, "0\n").unwrap();
         assert!(card_present(&paths));
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn restores_config_and_cert_and_moves_pak_before_flashing() {
-        let root = temp("restore");
+        let root = TestDir::new("recover-restore");
         let paths = Paths::rooted(&root);
         let root_card = paths.sd_mount.join("ringer");
         let recover = root_card.join("recover");
@@ -479,25 +464,22 @@ mod tests {
         fail_pending(&pending, &log);
         assert!(!done.join("a.paks").exists());
         assert_eq!(fs::read_to_string(failed.join("a.paks")).unwrap(), "PAK-A");
-
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn no_recover_dir_does_nothing() {
-        let root = temp("empty");
+        let root = TestDir::new("recover-empty");
         let paths = Paths::rooted(&root);
         fs::create_dir_all(&paths.sd_mount).unwrap();
         let log = RecoverLog::new(&paths);
         assert!(recover_card_files(&paths, &paths.sd_mount, &log).is_none());
         assert!(!paths.sd_mount.join("ringer/done").exists());
         assert!(!paths.para_dir.exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn early_recovery_uses_card_detect_and_mount() {
-        let root = temp("early");
+        let root = TestDir::new("recover-early");
         let paths = Paths::rooted(&root);
         fs::create_dir_all(paths.sd_gpio.parent().unwrap()).unwrap();
         fs::write(&paths.sd_gpio, "0\n").unwrap();
@@ -508,6 +490,5 @@ mod tests {
         let pending = recover_before_config(&paths).await;
         assert!(pending.is_none());
         assert_eq!(fs::read_to_string(&paths.para_cert).unwrap(), "CERT");
-        let _ = fs::remove_dir_all(&root);
     }
 }

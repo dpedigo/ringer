@@ -29,32 +29,43 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     })
 }
-/// A test's own directory in the temp dir, removed when dropped.
-#[cfg(test)]
-pub struct TestDir(std::path::PathBuf);
 
 #[cfg(test)]
-impl TestDir {
-    /// `name` is unique among the tests.
-    pub fn new(name: &str) -> TestDir {
-        let dir = std::env::temp_dir().join(format!("ringer-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TestDir(dir)
+pub use test_dir::TestDir;
+
+#[cfg(test)]
+mod test_dir {
+    use std::path::{Path, PathBuf};
+
+    /// A test's own directory in the temp dir, removed when dropped.
+    pub struct TestDir(PathBuf);
+
+    impl TestDir {
+        /// `name` is unique among the tests.
+        pub fn new(name: &str) -> TestDir {
+            let dir = std::env::temp_dir().join(format!("ringer-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            TestDir(dir)
+        }
     }
-}
 
-#[cfg(test)]
-impl std::ops::Deref for TestDir {
-    type Target = std::path::Path;
-    fn deref(&self) -> &std::path::Path {
-        &self.0
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
     }
-}
 
-#[cfg(test)]
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+    impl AsRef<Path> for TestDir {
+        fn as_ref(&self) -> &Path {
+            self
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }

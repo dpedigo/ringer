@@ -108,11 +108,10 @@ pub fn wait_camera_mac(sys: &Path, timeout: Duration) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::fsutil::TestDir;
 
-    fn sys(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("ringer-mac-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+    fn sys(name: &str) -> TestDir {
+        let d = TestDir::new(&format!("mac-{name}"));
         std::fs::create_dir_all(d.join("bus/usb/devices")).unwrap();
         d
     }

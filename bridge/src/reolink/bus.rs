@@ -22,8 +22,8 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -73,22 +73,13 @@ const WANT: [u32; 5] = [
     MSG_STG_MOUNT_INFO_NOTIFY,
 ];
 
-/// AI state bit -> Protect smart-detect type (bit 20, face, isn't sent).
-const AI_BITS: [(u32, &str); 4] = [
-    (18, "person"),
-    (19, "vehicle"),
-    (22, "animal"),
-    (24, "package"),
-];
-
-/// The five 256-byte per-type AI buffers in `MSG_ENC_AI_STAT_MODIFY`, in
-/// payload order: person @16, vehicle @272, dog/cat @528, face @784 (not
-/// sent to Protect), package @1040.
-const AI_BUFFERS: [(&str, usize); 4] = [
-    ("person", 16),
-    ("vehicle", 272),
-    ("animal", 528),
-    ("package", 1040),
+/// Each object type's bit in the AI state, and where its 256-byte buffer is in
+/// `MSG_ENC_AI_STAT_MODIFY`. Faces (bit 20, @784) aren't sent to Protect.
+const AI_TYPES: [(&str, u32, usize); 4] = [
+    ("person", 18, 16),
+    ("vehicle", 19, 272),
+    ("animal", 22, 528),
+    ("package", 24, 1040),
 ];
 /// Layout of one AI buffer (device's `FUN_000279f0`/`FUN_0002b620`): u16
 /// source width @0, u16 source height @2, u32 count @24, up to 16 records of
@@ -114,9 +105,6 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
     let mut out = Vec::new();
     for i in 0..count.min(AI_MAX_RECORDS) {
         let at = AI_RECORDS + i * AI_RECORD_LEN;
-        if at + AI_RECORD_LEN > buf.len() {
-            break;
-        }
         let r = &buf[at..at + AI_RECORD_LEN];
         if r[AI_STATE] == 0 {
             continue;
@@ -130,7 +118,7 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
 /// The boxes in an `MSG_ENC_AI_STAT_MODIFY` payload, per Protect type.
 fn parse_ai_boxes(data: &[u8]) -> Vec<(&'static str, BBox)> {
     let mut out = Vec::new();
-    for (obj, offset) in AI_BUFFERS {
+    for (obj, _, offset) in AI_TYPES {
         let Some(buf) = data.get(offset..offset + AI_BUFFER_LEN) else {
             continue;
         };
@@ -289,157 +277,35 @@ fn cbw_night(data: &[u8]) -> Option<bool> {
 
 /// Protect object types on/off from an AI state word.
 fn ai_objects(state: u32) -> Vec<(&'static str, bool)> {
-    AI_BITS
+    AI_TYPES
         .iter()
-        .map(|(bit, obj)| (*obj, state & (1 << bit) != 0))
+        .map(|(obj, bit, _)| (*obj, state & (1 << bit) != 0))
         .collect()
 }
 
-/// Payload for the log: hex with trailing zeros trimmed (the 1320-byte AI
-/// message is mostly zeros).
-fn hex(data: &[u8]) -> String {
+/// A frame's payload for the log: hex with trailing zeros trimmed (the
+/// 1320-byte AI message is mostly zeros), without the Wi-Fi keys.
+fn logged(f: &Frame) -> String {
+    let data = super::wifi::redact_log(f.msg, &f.data);
     let end = data.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     crate::log::hex(&data[..end])
 }
 
-#[derive(Clone, Copy)]
-enum Direction {
-    In,
-    Out,
-}
-
-/// One protocol frame queued for logging. Formatting (including hex) and the
-/// tracing subscriber run on a dedicated thread so a slow subscriber or a 15 KB
-/// config NOTIFY cannot stall the bus task reading the next frame or matching
-/// an ack.
-struct LogEntry {
-    dir: Direction,
-    msg: u32,
-    from: u32,
-    to: u32,
-    seq: u32,
-    flag: u32,
-    is_ack: bool,
-    ret: i32,
-    data: Vec<u8>,
-}
-
-impl LogEntry {
-    fn emit(&self) {
-        match self.dir {
-            Direction::In => tracing::debug!(
-                msg = self.msg,
-                from = self.from,
-                seq = self.seq,
-                flag = self.flag,
-                ack = self.is_ack,
-                ret = self.ret,
-                len = self.data.len(),
-                data = %hex(&self.data),
-                "bus <-"
-            ),
-            Direction::Out => tracing::debug!(
-                msg = self.msg,
-                to = self.to,
-                seq = self.seq,
-                ack = self.is_ack,
-                ret = self.ret,
-                len = self.data.len(),
-                data = %hex(&self.data),
-                "bus ->"
-            ),
-        }
-    }
-}
-
-/// Frames queued for the bus log thread before they are dropped (and
-/// counted).
-const LOG_QUEUE: usize = 256;
-/// Payload bytes queued for the bus log thread before frames are dropped:
-/// config notifies are up to ~15 KB, so a count alone could hold megabytes.
-/// In hex this is the stdout log's own budget (`log::DEFAULT_QUEUE_BYTES`).
-const LOG_QUEUE_BYTES: usize = 512 * 1024;
-
-/// The bus's protocol logger. Bounded by frames and by payload bytes: when
-/// either is full frames are dropped and counted. The thread captures the
-/// current tracing dispatcher so tests with a thread-local subscriber see the
-/// same logs.
-#[derive(Clone)]
-struct Logger {
-    tx: mpsc::Sender<LogEntry>,
-    dropped: Arc<AtomicU64>,
-    queued_bytes: Arc<AtomicUsize>,
-    debug: bool,
-}
-
-impl Logger {
-    fn spawn() -> Logger {
-        let (tx, mut rx) = mpsc::channel::<LogEntry>(LOG_QUEUE);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let dropped_w = dropped.clone();
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let queued_w = queued_bytes.clone();
-        let dispatch = tracing::dispatcher::get_default(|d| d.clone());
-        let debug = tracing::dispatcher::with_default(&dispatch, || {
-            tracing::enabled!(tracing::Level::DEBUG)
-        });
-        std::thread::Builder::new()
-            .name("bus-log".into())
-            .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || {
-                    while let Some(entry) = rx.blocking_recv() {
-                        entry.emit();
-                        queued_w.fetch_sub(entry.data.len(), Ordering::Relaxed);
-                        let n = dropped_w.swap(0, Ordering::Relaxed);
-                        if n > 0 {
-                            tracing::warn!(dropped = n, "bus log queue full; dropped frames");
-                        }
-                    }
-                });
-            })
-            .expect("spawn bus log thread");
-        Logger {
-            tx,
-            dropped,
-            queued_bytes,
-            debug,
-        }
-    }
-
-    fn frame(&self, dir: Direction, f: &Frame) {
-        if !self.debug {
-            return;
-        }
-        let len = f.data.len();
-        if self.queued_bytes.fetch_add(len, Ordering::Relaxed) + len > LOG_QUEUE_BYTES {
-            self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let mut data = f.data.clone();
-        super::wifi::redact_log(f.msg, &mut data);
-        let entry = LogEntry {
-            dir,
-            msg: f.msg,
-            from: f.from,
-            to: f.to,
-            seq: f.seq,
-            flag: f.flag,
-            is_ack: f.is_ack,
-            ret: f.ret,
-            data,
-        };
-        match self.tx.try_send(entry) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
-            }
-        }
-    }
+/// Log a frame as it's read or sent, on the bus task: on the bench camera
+/// that takes 0.1 ms for most, 3 ms for a config NOTIFY of 15 KB.
+fn log_frame(dir: &str, f: &Frame) {
+    tracing::debug!(
+        msg = f.msg,
+        from = f.from,
+        to = f.to,
+        seq = f.seq,
+        flag = f.flag,
+        ack = f.is_ack,
+        ret = f.ret,
+        len = f.data.len(),
+        data = %logged(f),
+        "bus {dir}"
+    );
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -478,7 +344,6 @@ struct Inner {
     connection: watch::Sender<u64>,
     /// `MSG_STG_MOUNT_INFO_NOTIFY` and `MSG_STG_STAT_NOTIFY` broadcasts.
     card_changed: watch::Sender<()>,
-    logger: OnceLock<Logger>,
     /// How often we heartbeat the router, in ms (10 s; shorter in tests).
     heartbeat_ms: AtomicU64,
 }
@@ -494,7 +359,6 @@ impl Default for Bus {
             notifies: Mutex::new(HashMap::new()),
             connection: watch::channel(0).0,
             card_changed: watch::channel(()).0,
-            logger: OnceLock::new(),
             heartbeat_ms: AtomicU64::new(10_000),
         }))
     }
@@ -535,10 +399,6 @@ impl Bus {
     /// The storage module broadcast something about the card.
     pub(crate) fn card_changed(&self) {
         self.0.card_changed.send_replace(());
-    }
-
-    fn logger(&self) -> Logger {
-        self.0.logger.get_or_init(Logger::spawn).clone()
     }
 
     fn enqueue(&self, o: Outgoing) -> Result<()> {
@@ -629,7 +489,6 @@ async fn read_frame(r: &mut OwnedReadHalf) -> Result<Frame> {
 struct Writer {
     w: OwnedWriteHalf,
     seq: u32,
-    log: Option<Logger>,
 }
 
 impl Writer {
@@ -638,14 +497,8 @@ impl Writer {
         self.seq
     }
 
-    fn log_frame(&self, dir: Direction, f: &Frame) {
-        if let Some(log) = &self.log {
-            log.frame(dir, f);
-        }
-    }
-
     async fn send(&mut self, f: &Frame) -> Result<()> {
-        self.log_frame(Direction::Out, f);
+        log_frame("->", f);
         self.w.write_all(&f.encode()).await.context("bus write")
     }
 
@@ -673,7 +526,7 @@ impl Conn {
         let wait = async {
             loop {
                 let f = read_frame(&mut self.r).await?;
-                self.w.log_frame(Direction::In, &f);
+                log_frame("<-", &f);
                 if f.is_ack && f.seq == seq && f.msg == msg {
                     return Ok(f.ret);
                 }
@@ -720,7 +573,7 @@ impl Detections {
             MSG_AI => {
                 // A nonzero state with no known type bit changes nothing, as
                 // in the camera's own GetAiState.
-                if state != 0 && AI_BITS.iter().all(|(b, _)| state & (1 << b) == 0) {
+                if state != 0 && AI_TYPES.iter().all(|(_, b, _)| state & (1 << b) == 0) {
                     tracing::info!(
                         state = format!("{state:#x}"),
                         "bus: AI state with no known type"
@@ -778,11 +631,7 @@ async fn session(
     let (r, w) = s.into_split();
     let mut c = Conn {
         r,
-        w: Writer {
-            w,
-            seq: 0,
-            log: Some(d.bus.logger()),
-        },
+        w: Writer { w, seq: 0 },
     };
     // Unregistered, the heartbeat's ack is -1; that's expected.
     let hb = c
@@ -820,13 +669,12 @@ async fn serve(
     out: &mut mpsc::UnboundedReceiver<Outgoing>,
 ) -> Result<()> {
     let Conn { mut r, w: mut c } = c;
-    let log = c.log.clone();
     let (frames_tx, mut frames) = mpsc::channel::<Result<Frame>>(64);
     let reader = tokio::spawn(async move {
         loop {
             let f = read_frame(&mut r).await;
-            if let (Ok(frame), Some(log)) = (&f, &log) {
-                log.frame(Direction::In, frame);
+            if let Ok(frame) = &f {
+                log_frame("<-", frame);
             }
             let failed = f.is_err();
             if frames_tx.send(f).await.is_err() || failed {
@@ -902,14 +750,10 @@ async fn serve_loop(
     }
 }
 
-/// Serialises tests that start a `Bus` logger: tracing's scoped-subscriber
-/// callsite interest cache is process-global and not safe across threads.
-#[cfg(test)]
-pub(crate) static TEST_BUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fsutil::TestDir;
 
     #[test]
     fn frame_round_trip() {
@@ -999,7 +843,6 @@ mod tests {
         let a = Frame::ack_for(&req);
         assert!(a.is_ack);
         assert_eq!((a.seq, a.msg, a.mask, a.ret), (9, 1234, u64::MAX, 0));
-        assert_eq!(hex(&[1, 0, 2, 0, 0]), "010002");
     }
 
     /// Write a 256-byte AI buffer at `offset`: size, count and records of
@@ -1092,34 +935,17 @@ mod tests {
 
     #[tokio::test]
     async fn broadcast_with_boxes_yields_events_with_boxes() {
-        let _test_lock = TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-bus-boxes-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("bus-boxes");
         let sock = dir.join("bus");
-        let seen = Arc::new(Mutex::new(fake_router::Seen::default()));
-        let (_press, press_rx) = mpsc::unbounded_channel();
-        let (extra_tx, extra_rx) = mpsc::unbounded_channel();
-        tokio::spawn(fake_router::serve_with(
-            sock.clone(),
-            seen,
-            press_rx,
-            extra_rx,
-        ));
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let (events, mut rx) = mpsc::unbounded_channel();
         let bus = Bus::default();
-        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
-        while !bus.connected() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let (broadcasts, mut rx) = fake_router::start(&bus, &sock, Arc::default()).await;
 
         let mut d = vec![0u8; 1320];
         d[4..8].copy_from_slice(&(1u32 << 18).to_le_bytes());
         put_ai(&mut d, 16, 1000, 1000, &[(100, 200, 300, 400, 1)]);
-        let mut f = Frame::to(ME, NO_REPLY, 0, MSG_AI, d);
-        f.from = 61;
-        extra_tx.send(f).unwrap();
+        broadcasts
+            .send(fake_router::broadcast(61, MSG_AI, d))
+            .unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -1144,9 +970,9 @@ mod tests {
         // Clearing the AI state goes back to plain Detect (no boxes).
         let mut clear = vec![0u8; 1320];
         put_ai(&mut clear, 16, 1000, 1000, &[(100, 200, 300, 400, 1)]);
-        let mut f = Frame::to(ME, NO_REPLY, 0, MSG_AI, clear);
-        f.from = 61;
-        extra_tx.send(f).unwrap();
+        broadcasts
+            .send(fake_router::broadcast(61, MSG_AI, clear))
+            .unwrap();
         let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -1159,155 +985,16 @@ mod tests {
                 boxes: vec![]
             }
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A subscriber writer that sleeps per write while `sleep` is set, then
-    /// keeps everything it was given. Used to show registration does not wait
-    /// for protocol logging.
-    #[derive(Clone)]
-    struct SlowWriter {
-        state: Arc<Mutex<SlowState>>,
-    }
-
-    struct SlowState {
-        sleep: bool,
-        buf: Vec<u8>,
-    }
-
-    impl std::io::Write for SlowWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let sleep = self.state.lock().unwrap().sleep;
-            if sleep {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            self.state.lock().unwrap().buf.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SlowWriter {
-        type Writer = SlowWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// The router floods 16 large config NOTIFYs before the registration ack,
-    /// as it does on the camera. Even with a subscriber that sleeps 200 ms per
-    /// write, registration succeeds quickly, and every flooded frame is logged
-    /// in full.
-    #[tokio::test]
-    async fn registers_despite_slow_logging_of_flooded_config_notifies() {
-        let _test_lock = TEST_BUS_LOCK.lock().await;
-        let state = Arc::new(Mutex::new(SlowState {
-            sleep: true,
-            buf: Vec::new(),
-        }));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(SlowWriter {
-                state: state.clone(),
-            })
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        // A parallel test may have evaluated the log callsite with no
-        // subscriber before this scoped one was installed.
-        let dir = std::env::temp_dir().join(format!("ringer-bus-flood-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("bus");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let flood = 16usize;
-        let notify = crate::reolink::store::MD;
-        let notify_len = notify.len;
-        tokio::spawn(async move {
-            let (s, _) = listener.accept().await.unwrap();
-            let (mut r, w) = s.into_split();
-            let mut w = Writer {
-                w,
-                seq: 0,
-                log: None,
-            };
-            let hb = read_frame(&mut r).await.unwrap();
-            let mut ack = Frame::ack_for(&hb);
-            ack.ret = -1;
-            w.send(&ack).await.unwrap();
-            let reg = read_frame(&mut r).await.unwrap();
-            let data = vec![0xABu8; notify_len];
-            for _ in 0..flood {
-                let mut f = Frame::to(ME, NO_REPLY, 0, notify.notify, data.clone());
-                f.from = 1;
-                w.send(&f).await.unwrap();
-            }
-            let mut ack = Frame::ack_for(&reg);
-            ack.ret = 0;
-            w.send(&ack).await.unwrap();
-            while let Ok(f) = read_frame(&mut r).await {
-                if f.flag == FLAG_REQUEST {
-                    let ack = Frame::ack_for(&f);
-                    w.send(&ack).await.unwrap();
-                }
-            }
-        });
-
-        let (events, _rx) = mpsc::unbounded_channel();
-        let bus = Bus::default();
-        let started = std::time::Instant::now();
-        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !bus.connected() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("registration took longer than 2 s with a slow log subscriber"));
-        println!(
-            "registered in {:?} with {flood} x {notify_len}-byte notifies and a slow subscriber",
-            started.elapsed()
-        );
-
-        // Let the logger thread drain the flood; check all frames were logged
-        // in full (no dropped lines, full hex payload).
-        state.lock().unwrap().sleep = false;
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let count = {
-                let st = state.lock().unwrap();
-                let text = String::from_utf8_lossy(&st.buf);
-                let lines: Vec<&str> = text
-                    .lines()
-                    .filter(|l| {
-                        l.contains("bus <-") && l.contains(&format!("msg={}", notify.notify))
-                    })
-                    .collect();
-                if lines.len() >= flood {
-                    let line = lines.last().unwrap();
-                    let data = line
-                        .split("data=")
-                        .nth(1)
-                        .and_then(|s| s.split_whitespace().next())
-                        .unwrap_or_else(|| panic!("no data field in {line:?}"));
-                    assert_eq!(
-                        data.len(),
-                        notify_len * 2,
-                        "logged hex truncated: {} chars in {line:?}",
-                        data.len()
-                    );
-                    break;
-                }
-                lines.len()
-            };
-            if count < flood && std::time::Instant::now() >= deadline {
-                panic!("only {count} of {flood} flooded notifies logged");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let _ = std::fs::remove_dir_all(&dir);
+    #[test]
+    fn payloads_are_logged_in_full_without_wifi_keys() {
+        let logged = |msg, data: Vec<u8>| logged(&Frame::to(ME, NO_REPLY, 0, msg, data));
+        assert_eq!(logged(MSG_AI, vec![1, 0, 0xab, 0, 0]), "0100ab");
+        assert_eq!(logged(MSG_AI, vec![0xab; 15_000]).len(), 30_000);
+        let wifi = crate::reolink::store::WIFI;
+        assert_eq!(wifi.notify, crate::reolink::wifi::MSG_CFG_WIFI_NOTIFY);
+        assert!(logged(wifi.notify, vec![0xab; wifi.len]).contains("2a2a2a"));
     }
 
     /// A router restart closes the connection; the bridge reconnects and
@@ -1315,10 +1002,7 @@ mod tests {
     /// connection.
     #[tokio::test]
     async fn reconnects_and_reregisters_after_router_restart() {
-        let _test_lock = TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-bus-restart-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("bus-restart");
         let sock = dir.join("bus");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let regs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
@@ -1331,11 +1015,7 @@ mod tests {
             for n in 0..2 {
                 let (s, _) = listener.accept().await.unwrap();
                 let (mut r, w) = s.into_split();
-                let mut w = Writer {
-                    w,
-                    seq: 0,
-                    log: None,
-                };
+                let mut w = Writer { w, seq: 0 };
                 let hb = read_frame(&mut r).await.unwrap();
                 assert_eq!(hb.msg, MSG_APP_HB);
                 let mut ack = Frame::ack_for(&hb);
@@ -1361,31 +1041,11 @@ mod tests {
                 }
             }
         });
-        let (events, _rx) = mpsc::unbounded_channel();
         let bus = Bus::default();
-        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !bus.connected() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("first registration");
+        let _events = fake_router::connect(&bus, &sock).await;
         drop_first_tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while bus.connected() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("disconnect noticed");
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !bus.connected() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("re-registration");
+        fake_router::wait_connected(&bus, false).await;
+        fake_router::wait_connected(&bus, true).await;
         let a = bus
             .request(1, 13001, vec![9], Duration::from_secs(2))
             .await
@@ -1401,7 +1061,6 @@ mod tests {
         }
         let _ = done_tx.send(());
         let _ = server.await;
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The router can drop our registration on a live connection (a second
@@ -1409,10 +1068,7 @@ mod tests {
     /// -1. The bridge then reconnects and registers again.
     #[tokio::test]
     async fn reregisters_when_router_drops_registration() {
-        let _test_lock = TEST_BUS_LOCK.lock().await;
-        let dir = std::env::temp_dir().join(format!("ringer-bus-dropped-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("bus-dropped");
         let sock = dir.join("bus");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let regs = Arc::new(Mutex::new(0));
@@ -1421,11 +1077,7 @@ mod tests {
             for n in 0..2 {
                 let (s, _) = listener.accept().await.unwrap();
                 let (mut r, w) = s.into_split();
-                let mut w = Writer {
-                    w,
-                    seq: 0,
-                    log: None,
-                };
+                let mut w = Writer { w, seq: 0 };
                 loop {
                     let f = read_frame(&mut r).await;
                     let Ok(f) = f else { break };
@@ -1466,7 +1118,6 @@ mod tests {
         assert!(bus.connected());
         assert_eq!(*regs.lock().unwrap(), 2);
         server.abort();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1478,7 +1129,8 @@ mod tests {
 pub mod fake_router {
     use super::*;
     use std::future::Future;
-    use tokio::net::{unix::OwnedReadHalf, UnixListener};
+    use std::path::{Path, PathBuf};
+    use tokio::net::UnixListener;
 
     /// What the bridge sent to module 105.
     #[derive(Default, Debug)]
@@ -1495,28 +1147,17 @@ pub mod fake_router {
         pub snap_dels: Vec<Vec<u8>>,
     }
 
-    async fn next_extra(rx: &mut Option<mpsc::UnboundedReceiver<Frame>>) -> Option<Frame> {
-        match rx {
-            Some(rx) => rx.recv().await,
-            None => std::future::pending().await,
-        }
-    }
-
-    async fn accept(path: &std::path::Path) -> Result<(OwnedReadHalf, Writer)> {
+    async fn accept(path: &Path) -> Result<(OwnedReadHalf, Writer)> {
         let (s, _) = UnixListener::bind(path)?.accept().await?;
         let (r, w) = s.into_split();
-        let w = Writer {
-            w,
-            seq: 0,
-            log: None,
-        };
+        let w = Writer { w, seq: 0 };
         Ok((r, w))
     }
 
     /// Serve one connection on `path`, answering each request to a module with
     /// `answer(to, msg, data)`: the ack's `ret` and data, or None for no ack.
     pub async fn serve_answers<F: Future<Output = Option<(i32, Vec<u8>)>>>(
-        path: std::path::PathBuf,
+        path: PathBuf,
         mut answer: impl FnMut(u32, u32, &[u8]) -> F,
     ) -> Result<()> {
         let (mut r, mut w) = accept(&path).await?;
@@ -1534,43 +1175,63 @@ pub mod fake_router {
         }
     }
 
-    /// Serve one connection on `path`, recording into `seen`; broadcast a
-    /// doorbell press (14016) when `press` fires.
+    /// A doorbell press, for `broadcasts`.
+    pub fn press() -> Frame {
+        broadcast(61, MSG_DOORBELL, vec![0, 0, 0, 0, 1, 0, 0, 0])
+    }
+
+    pub fn broadcast(from: u32, msg: u32, data: Vec<u8>) -> Frame {
+        let mut f = Frame::to(ME, NO_REPLY, 0, msg, data);
+        f.from = from;
+        f
+    }
+
+    /// Run `bus` on the router just spawned on `sock`, and wait until it's up.
+    pub async fn connect(bus: &Bus, sock: &Path) -> mpsc::UnboundedReceiver<Event> {
+        while !sock.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (events, rx) = mpsc::unbounded_channel();
+        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
+        wait_connected(bus, true).await;
+        rx
+    }
+
+    /// [`serve`] on `sock` with `bus` connected to it: where to send
+    /// broadcasts, and the bus's events. Both must be kept.
+    pub async fn start(
+        bus: &Bus,
+        sock: &Path,
+        seen: Arc<Mutex<Seen>>,
+    ) -> (mpsc::UnboundedSender<Frame>, mpsc::UnboundedReceiver<Event>) {
+        let (broadcasts, rx) = mpsc::unbounded_channel();
+        tokio::spawn(serve(sock.to_path_buf(), seen, rx));
+        (broadcasts, connect(bus, sock).await)
+    }
+
+    /// Wait up to 5 s for `bus` to be connected, or not.
+    pub async fn wait_connected(bus: &Bus, connected: bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while bus.connected() != connected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("not connected={connected} within 5 s"));
+    }
+
+    /// Serve one connection on `path`, recording into `seen`; send the bridge
+    /// the frames from `broadcasts`.
     pub async fn serve(
-        path: std::path::PathBuf,
-        seen: std::sync::Arc<Mutex<Seen>>,
-        press: mpsc::UnboundedReceiver<()>,
-    ) -> Result<()> {
-        serve_inner(path, seen, press, None).await
-    }
-
-    /// Like [`serve`], also sending each frame from `extra` to the bridge.
-    pub async fn serve_with(
-        path: std::path::PathBuf,
-        seen: std::sync::Arc<Mutex<Seen>>,
-        press: mpsc::UnboundedReceiver<()>,
-        extra: mpsc::UnboundedReceiver<Frame>,
-    ) -> Result<()> {
-        serve_inner(path, seen, press, Some(extra)).await
-    }
-
-    async fn serve_inner(
-        path: std::path::PathBuf,
-        seen: std::sync::Arc<Mutex<Seen>>,
-        mut press: mpsc::UnboundedReceiver<()>,
-        mut extra: Option<mpsc::UnboundedReceiver<Frame>>,
+        path: PathBuf,
+        seen: Arc<Mutex<Seen>>,
+        mut broadcasts: mpsc::UnboundedReceiver<Frame>,
     ) -> Result<()> {
         let (mut r, mut w) = accept(&path).await?;
         loop {
             let f = tokio::select! {
                 f = read_frame(&mut r) => f?,
-                Some(()) = press.recv() => {
-                    let mut b = Frame::to(ME, NO_REPLY, 0, MSG_DOORBELL, vec![0, 0, 0, 0, 1, 0, 0, 0]);
-                    b.from = 61;
-                    w.send(&b).await?;
-                    continue;
-                }
-                Some(b) = next_extra(&mut extra) => {
+                Some(b) = broadcasts.recv() => {
                     w.send(&b).await?;
                     continue;
                 }
@@ -1606,8 +1267,7 @@ pub mod fake_router {
                 }
                 (1, 13004) => {
                     // Released: `device` deletes the file, as here.
-                    let end = f.data.iter().position(|&b| b == 0).unwrap_or(f.data.len());
-                    let _ = std::fs::remove_file(String::from_utf8_lossy(&f.data[..end]).as_ref());
+                    let _ = std::fs::remove_file(le::cstr(&f.data, 0, f.data.len()));
                     seen.lock().unwrap().snap_dels.push(f.data.clone());
                 }
                 _ => continue,
