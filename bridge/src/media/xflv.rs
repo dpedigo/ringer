@@ -1,8 +1,8 @@
 //! UniFi Protect 7.x "extended liveFLV" muxer for the camera -> NVR push on :7550.
 //!
-//! In: FLV tags (H.264/H.265 and AAC). Out: the layout Protect's media server
-//! expects from a real camera. The extensions (onMpma, onClockSync and the
-//! clock block after each tag) are the ones keshavdv/unifi-cam-proxy's
+//! In: H.264/H.265 access units and AAC frames. Out: the layout Protect's media
+//! server expects from a real camera. The extensions (onMpma, onClockSync and
+//! the clock block after each tag) are the ones keshavdv/unifi-cam-proxy's
 //! `clock_sync.py` writes; Protect 7.4.114 on the bench takes the stream as
 //! described below. This is our own implementation of that format.
 //!
@@ -16,10 +16,9 @@
 //!   * Opus is REQUIRED: the live-view relay asks for `audiocodec: opus` and drops
 //!     the stream after ~2 s without it. Opus goes in FLV tag type 0x0A on the
 //!     48 kHz clock: one header tag (cf 00 + OpusHead) then one packet per 20 ms.
-//!     Each slot carries a transcoded frame (access-unit path) or a silent packet.
+//!     Each slot carries a transcoded frame or a silent packet.
 //!   * Frames have no SPS/PPS/AUD NAL units (a real camera sends them only in the
-//!     AVC sequence header): `reolink::stream` drops them, and ffmpeg puts none
-//!     there.
+//!     AVC sequence header): the cameras' streams drop them.
 
 use super::hevc;
 use crate::camera::VideoCodec;
@@ -59,7 +58,7 @@ const OPUS_HEADER: [u8; 21] = [
     0x00, // channel mapping family
 ];
 /// TOC byte: CELT fullband, 20 ms, mono, one frame, then a silent frame.
-const OPUS_SILENCE: [u8; 3] = [0xf8, 0xff, 0xfe];
+pub(crate) const OPUS_SILENCE: [u8; 3] = [0xf8, 0xff, 0xfe];
 const OPUS_FRAME_MS: u64 = 20;
 
 pub enum Amf<'a> {
@@ -208,12 +207,9 @@ fn ticks(rel_ms: u64, clock: u64) -> u64 {
 }
 
 pub struct Muxer {
-    buf: Vec<u8>,
-    header_done: bool,
     first_ts: Option<u32>,
     opus_header_sent: bool,
     opus_next_ms: Option<u64>,
-    // From here to `multi_slice_warned`: the access-unit path only, not `feed`.
     // The source's AAC, forwarded for recordings.
     aac_header_sent: bool,
     // This stream's cursor into the shared live-view Opus frames (audio.rs).
@@ -298,8 +294,6 @@ impl Default for Muxer {
 impl Muxer {
     pub fn new() -> Self {
         Muxer {
-            buf: Vec::new(),
-            header_done: false,
             first_ts: None,
             opus_header_sent: false,
             opus_next_ms: None,
@@ -392,64 +386,6 @@ impl Muxer {
         write_tag(out, TAG_SCRIPT, rel as u32, &sync, VIDEO_CLOCK, ticks);
     }
 
-    /// Feed plain FLV bytes; returns extended-layout bytes to send.
-    pub fn feed(&mut self, data: &[u8]) -> Vec<u8> {
-        self.buf.extend_from_slice(data);
-        let mut out = Vec::new();
-        if !self.header_done {
-            if self.buf.len() < 13 {
-                return out;
-            }
-            self.buf.drain(..13); // FLV header + PreviousTagSize0 (we send our own)
-            self.header_done = true;
-        }
-        // Parse tags in place; drop the consumed bytes once at the end.
-        let buf = std::mem::take(&mut self.buf);
-        let mut off = 0;
-        while buf.len() - off >= 11 {
-            let tag = &buf[off..];
-            let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as usize;
-            let end = 11 + size + 4;
-            if tag.len() < end {
-                break;
-            }
-            off += end;
-            let kind = tag[0];
-            if kind != TAG_AUDIO && kind != TAG_VIDEO {
-                continue; // ffmpeg's own onMetaData: we sent ours
-            }
-            let ts = u32::from_be_bytes([tag[7], tag[4], tag[5], tag[6]]);
-            let body = &tag[11..11 + size];
-            self.process_media_tag(kind, ts, body, &mut out);
-        }
-        self.buf = buf;
-        self.buf.drain(..off);
-        out
-    }
-
-    /// Emit one FLV media tag (audio/video body, with its codec header byte(s))
-    /// as extended-FLV bytes: silent-Opus fill, keyframe sync, the tag +
-    /// block.
-    fn process_media_tag(&mut self, kind: u8, ts: u32, body: &[u8], out: &mut Vec<u8>) {
-        let is_avc = kind == TAG_VIDEO && body.len() >= 5 && body[0] & 0x0f == 7;
-        let codec_hdr = (is_avc && body[1] == 0)
-            || (kind == TAG_AUDIO && body.len() >= 2 && body[0] >> 4 == 10 && body[1] == 0);
-        let rel = if codec_hdr && self.first_ts.is_none() {
-            self.opus_header(out);
-            0
-        } else {
-            let keyframe = is_avc && body[0] >> 4 == 1 && body[1] == 1;
-            self.begin_frame(ts, keyframe, out)
-        };
-        let clock = if kind == TAG_VIDEO {
-            VIDEO_CLOCK
-        } else {
-            AUDIO_CLOCK
-        };
-        write_tag(out, kind, rel as u32, body, clock, ticks(rel, clock));
-        self.stats.tags += 1;
-    }
-
     /// What goes ahead of a frame at `ts`: the Opus slots up to it, and before
     /// a keyframe the sync tags. Returns its time since the first frame.
     fn begin_frame(&mut self, ts: u32, keyframe: bool, out: &mut Vec<u8>) -> u64 {
@@ -464,8 +400,7 @@ impl Muxer {
     }
 
     /// Append the AVC sequence header (avcC: SPS/PPS), sent once before any
-    /// frame. From the stream buffer we synthesize it instead of getting it
-    /// from ffmpeg.
+    /// frame.
     pub fn avc_sequence_header(&mut self, avcc: &[u8], out: &mut Vec<u8>) {
         // keyframe << 4 | h264(7), AVC seq header, composition time 0
         self.video_header(&[&[0x17, 0, 0, 0, 0], avcc], out);
@@ -561,9 +496,8 @@ impl Muxer {
 
     /// Append one raw AAC access unit at `ts_ms` since the first one. This
     /// is the recorded-audio stream; live view gets the transcoded Opus instead.
-    /// Timed naively (source media time), like the ffmpeg path's audio: the
-    /// MediaClock slew guards the live video path, and recordings tolerate the
-    /// small residual A/V skew.
+    /// Timed naively (source media time): the MediaClock slew guards the live
+    /// video path, and recordings tolerate the small residual A/V skew.
     pub fn feed_audio_frame(&mut self, au: &[u8], ts_ms: u32, out: &mut Vec<u8>) {
         if !self.aac_header_sent {
             return; // no sequence header yet: Protect can't decode
@@ -576,6 +510,23 @@ impl Muxer {
 /// The H.264 picture slices among `nals`.
 fn slice_count(nals: &[&[u8]]) -> usize {
     nals.iter().filter(|n| matches!(n[0] & 0x1f, 1 | 5)).count()
+}
+
+/// The whole tags in an extended-FLV byte stream (past its header): type and
+/// body.
+#[cfg(test)]
+pub(crate) fn tags(mut b: &[u8]) -> Vec<(u8, &[u8])> {
+    let mut tags = Vec::new();
+    while b.len() >= 11 {
+        let size = u32::from_be_bytes([0, b[1], b[2], b[3]]) as usize;
+        // The body, PreviousTagSize and the 16-byte block.
+        let Some((tag, rest)) = b.split_at_checked(11 + size + 4 + 16) else {
+            break;
+        };
+        tags.push((tag[0], &tag[11..11 + size]));
+        b = rest;
+    }
+    tags
 }
 
 #[cfg(test)]
@@ -607,20 +558,8 @@ mod tests {
         assert_eq!(&b[t1 + 11 + 290 + 4..][..4], &[0x00, 0x01, 0x5f, 0x90]);
     }
 
-    /// Tag types in an extended-FLV byte stream (each tag: type, 3-byte size,
-    /// 7 more header bytes, body, 4-byte prev-size, 16-byte block).
-    fn tag_types(mut b: &[u8]) -> Vec<u8> {
-        let mut types = Vec::new();
-        while b.len() >= 11 {
-            let size = u32::from_be_bytes([0, b[1], b[2], b[3]]) as usize;
-            let end = 11 + size + 4 + 16;
-            if b.len() < end {
-                break;
-            }
-            types.push(b[0]);
-            b = &b[end..];
-        }
-        types
+    fn tag_types(b: &[u8]) -> Vec<u8> {
+        tags(b).iter().map(|(kind, _)| *kind).collect()
     }
 
     #[test]
@@ -648,8 +587,8 @@ mod tests {
         ];
         let mut hdr = Vec::new();
         m.avc_sequence_header(&avcc, &mut hdr);
-        // First tag out also carries the silent-Opus header (as the ffmpeg path
-        // does), then the AVC sequence header video tag.
+        // First tag out also carries the silent-Opus header, then the AVC
+        // sequence header video tag.
         assert_eq!(tag_types(&hdr), vec![TAG_OPUS, TAG_VIDEO]);
 
         // The IDR NAL gets a 4-byte length prefix.

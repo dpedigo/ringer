@@ -143,8 +143,6 @@ pub struct Encoder {
 /// What the camera can do beyond what every camera does.
 #[derive(Debug, Clone, Default)]
 pub struct Capabilities {
-    /// The camera applies Protect's settings ([`Camera::apply`]).
-    pub settings: bool,
     /// Privacy masks the camera can draw: how many rectangles. None = none.
     pub privacy_masks: Option<u32>,
     /// Object types the camera's detector can report. The Protect side
@@ -212,15 +210,6 @@ pub struct Recording {
     pub end_ms: u64,
 }
 
-/// On-screen text for one stream.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub struct Osd {
-    pub tag: String,
-    /// The strftime format to show the date in, e.g. "%Y-%m-%d  %r"; None = no
-    /// date.
-    pub date: Option<String>,
-}
-
 /// One talk session's audio. Dropping it ends the session.
 pub trait TalkSink: Send {
     /// AAC access units from one datagram.
@@ -248,9 +237,8 @@ pub trait Camera: Send + Sync + 'static {
     fn serve_control(&self, _path: &str) {}
 
     /// Send stream `to.key` (`video1` high, `video2`, `video3` low) with its
-    /// audio until it fails; it's then called again. Cancelled when Protect
-    /// stops the stream and, unless [`Capabilities::settings`], to start over
-    /// with new encoder settings or on-screen text.
+    /// audio until it ends; it's then called again, with Protect's settings of
+    /// that moment in `to`. Cancelled when Protect stops the stream.
     fn stream(&self, to: &Target) -> impl Future<Output = Result<()>> + Send;
 
     /// The codec stream `key` carries, if that's known before it's sent.
@@ -281,9 +269,9 @@ pub trait Camera: Send + Sync + 'static {
     fn talk(&self) -> Option<Box<dyn TalkSink>>;
 
     /// Apply one of Protect's settings changes, setting only what differs
-    /// from the camera's own. Called one at a time from a background task,
-    /// and only when [`Capabilities::settings`]. An error is logged; Protect
-    /// sends its settings again at its next connect.
+    /// from the camera's own. Called one at a time from a background task. An
+    /// error is logged; Protect sends its settings again at its next connect.
+    /// Default: nothing.
     fn apply(&self, _change: Change) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }

@@ -390,7 +390,6 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
         (bridge.stationary_secs > 0).then(|| Duration::from_secs(bridge.stationary_secs));
     let objects = hello::smart_types(bridge.dev.model.doorbell, &caps);
     let events = events::Events::new(bridge.dev.model.doorbell, objects.clone());
-    let settings = protect::settings::Settings::default();
     let talkback = protect::talkback::Talkback::default();
     // Unbounded but can't build up: `run` never awaits anything but the next
     // event, and dropping one (a ring, a detector state) would be wrong.
@@ -405,9 +404,7 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
     if let Some(path) = &bridge.ctl_socket {
         cam.serve_control(path);
     }
-    if caps.settings {
-        settings.spawn(cam.clone(), objects);
-    }
+    let settings = protect::settings::Settings::spawn(cam.clone(), objects);
 
     // Needed before discovery and the hello are built.
     if bridge.name_from_camera {

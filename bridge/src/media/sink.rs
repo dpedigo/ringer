@@ -2,7 +2,7 @@
 //! connect, bootstrap, write muxer output, notice the server closing, and log
 //! progress every 10 s.
 
-use crate::camera::{Osd, VideoCodec};
+use crate::camera::VideoCodec;
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,7 +40,6 @@ pub struct Target {
     pub key: String,
     pub info: xflv::StreamInfo,
     pub idr_secs: u32,
-    pub osd: Osd,
     /// Called once the source knows which video codec it carries.
     pub on_codec: Option<std::sync::Arc<dyn Fn(VideoCodec) + Send + Sync>>,
     /// Whether the media server has the stream: set while a [`Sink`] is open.

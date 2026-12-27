@@ -1,23 +1,27 @@
-//! The video source for testing: an ffmpeg test pattern and tone, with the OSD
-//! Protect sets drawn on it.
+//! The video source for testing: an ffmpeg test pattern and tone, with the
+//! overlay Protect sets drawn on it.
 
 use super::snapshot::{ffmpeg, tmp_path};
 use super::{sink, xflv};
-use crate::camera::Osd;
+use crate::camera::{settings::Overlay, VideoCodec};
 use anyhow::{Context, Result};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-/// drawtext text-file content for an OSD (None = nothing to draw). Written to
-/// a file so the filter graph needs no escaping; only drawtext's expansion
+/// Of the tone's AAC.
+const SAMPLE_RATE: u32 = 48_000;
+
+/// drawtext text-file content for an overlay (None = nothing to draw). Written
+/// to a file so the filter graph needs no escaping; only drawtext's expansion
 /// syntax applies: `%%` is a literal %, `\:` a colon inside %{localtime:...}.
-fn osd_text(o: &Osd) -> Option<String> {
+pub fn overlay_text(o: &Overlay) -> Option<String> {
     let mut parts = Vec::new();
-    if !o.tag.is_empty() {
-        parts.push(o.tag.replace('%', "%%"));
+    if let Some(name) = o.name.as_deref().filter(|n| !n.is_empty()) {
+        parts.push(name.replace('%', "%%"));
     }
-    if let Some(fmt) = &o.date {
+    if o.date == Some(true) {
+        let fmt = o.date_format.as_deref().unwrap_or("%Y-%m-%d %H:%M:%S");
         parts.push(format!("%{{localtime:{}}}", fmt.replace(':', "\\:")));
     }
     (!parts.is_empty()).then(|| parts.join("  "))
@@ -31,7 +35,7 @@ pub fn snapshot_path(mac: &str) -> std::path::PathBuf {
 /// ffmpeg command producing plain FLV (H.264 + 48 kHz mono AAC) on stdout from
 /// a test pattern + tone; for video1 also a JPEG a second at
 /// [`snapshot_path`].
-fn ffmpeg_cmd(t: &sink::Target, mac: &str) -> Command {
+fn ffmpeg_cmd(t: &sink::Target, mac: &str, overlay: Option<&str>) -> Command {
     let key = t.key.as_str();
     let xflv::StreamInfo {
         width: w,
@@ -48,11 +52,11 @@ fn ffmpeg_cmd(t: &sink::Target, mac: &str) -> Command {
         "-f",
         "lavfi",
         "-i",
-        "sine=frequency=440:sample_rate=48000",
+        &format!("sine=frequency=440:sample_rate={SAMPLE_RATE}"),
     ]);
-    // OSD from ChangeOsdSettings, drawn top-left like a UniFi camera.
+    // The overlay, drawn top-left like a UniFi camera.
     let mut vf = "null".to_string();
-    if let Some(text) = osd_text(&t.osd) {
+    if let Some(text) = overlay {
         let file = tmp_path(mac, &format!("-{key}.osd"));
         if std::fs::write(&file, text).is_ok() {
             vf = format!(
@@ -108,7 +112,8 @@ fn ffmpeg_cmd(t: &sink::Target, mac: &str) -> Command {
         "-color_trc",
         "bt709",
     ]);
-    c.args(["-c:a", "aac", "-b:a", "64k", "-ar", "48000", "-ac", "1"]);
+    c.args(["-c:a", "aac", "-b:a", "64k", "-ac", "1"])
+        .args(["-ar", &SAMPLE_RATE.to_string()]);
     c.args(["-f", "flv", "-flvflags", "no_duration_filesize", "-"]);
     if snapshots {
         c.args(["-map", "[j]", "-q:v", "4", "-f", "image2", "-update", "1"]);
@@ -118,11 +123,91 @@ fn ffmpeg_cmd(t: &sink::Target, mac: &str) -> Command {
     c
 }
 
+/// Takes ffmpeg's FLV apart into the frames a camera has.
+#[derive(Default)]
+struct Demuxer {
+    buf: Vec<u8>,
+    /// Past the FLV header.
+    started: bool,
+}
+
+impl Demuxer {
+    const HEADER: usize = 13; // with PreviousTagSize0
+
+    /// Take the next bytes from ffmpeg, and append what they complete to
+    /// `out` through `mux`, as stream `key`.
+    fn feed(&mut self, data: &[u8], key: &str, mux: &mut xflv::Muxer, out: &mut Vec<u8>) {
+        self.buf.extend_from_slice(data);
+        if !self.started {
+            if self.buf.len() < Self::HEADER {
+                return;
+            }
+            self.buf.drain(..Self::HEADER);
+            self.started = true;
+        }
+        let mut rest = &self.buf[..];
+        while rest.len() >= 11 {
+            let size = u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize;
+            let end = 11 + size + 4;
+            if rest.len() < end {
+                break;
+            }
+            let ts = u32::from_be_bytes([rest[7], rest[4], rest[5], rest[6]]);
+            tag(rest[0], ts, &rest[11..11 + size], key, mux, out);
+            rest = &rest[end..];
+        }
+        let used = self.buf.len() - rest.len();
+        self.buf.drain(..used);
+    }
+}
+
+/// One FLV tag; ffmpeg's own onMetaData is skipped.
+fn tag(kind: u8, ts: u32, body: &[u8], key: &str, mux: &mut xflv::Muxer, out: &mut Vec<u8>) {
+    match (kind, body) {
+        // H.264: the frame type and codec, 0 = sequence header or 1 = NAL
+        // units, and the composition time (0: no B-frames).
+        (9, [0x17 | 0x27, 0, _, _, _, avcc @ ..]) => mux.avc_sequence_header(avcc, out),
+        (9, [first @ (0x17 | 0x27), 1, _, _, _, data @ ..]) => {
+            let mut nals = split_nals(data);
+            nals.retain(|n| !xflv::is_avc_param(n));
+            if !nals.is_empty() {
+                mux.feed_access_unit(VideoCodec::H264, &nals, ts, *first == 0x17, out);
+            }
+        }
+        (8, [0xAF, 0, asc @ ..]) => {
+            mux.aac_sequence_header(asc, out);
+            mux.enable_transcoder(asc, SAMPLE_RATE, 1);
+        }
+        (8, [0xAF, 1, au @ ..]) => {
+            mux.push_aac(key, au);
+            mux.feed_audio_frame(au, ts, out);
+        }
+        _ => {}
+    }
+}
+
+/// The NAL units in `data`, each after its 4-byte length.
+fn split_nals(mut data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    while let Some((len, rest)) = data.split_first_chunk::<4>() {
+        let Some((nal, rest)) = rest.split_at_checked(u32::from_be_bytes(*len) as usize) else {
+            break;
+        };
+        if !nal.is_empty() {
+            nals.push(nal);
+        }
+        data = rest;
+    }
+    nals
+}
+
 /// One push of a stream to Protect: ffmpeg -> extended FLV -> TCP. Returns
 /// when either side ends.
-pub async fn stream_once(t: &sink::Target, mac: &str) -> Result<()> {
+pub async fn stream_once(t: &sink::Target, mac: &str, overlay: Option<&str>) -> Result<()> {
     let key = t.key.as_str();
-    let mut child = ffmpeg_cmd(t, mac).spawn().context("spawning ffmpeg")?;
+    let mut child = ffmpeg_cmd(t, mac, overlay)
+        .spawn()
+        .context("spawning ffmpeg")?;
     let mut src = child.stdout.take().context("ffmpeg stdout")?;
     let mut mux = xflv::Muxer::new();
     let mut sink = sink::Sink::connect(t, &mux).await?;
@@ -134,7 +219,9 @@ pub async fn stream_once(t: &sink::Target, mac: &str) -> Result<()> {
         "media connected, bootstrap sent"
     );
 
+    let mut demux = Demuxer::default();
     let mut ibuf = vec![0u8; 64 * 1024];
+    let mut out = Vec::new();
     loop {
         tokio::select! {
             n = src.read(&mut ibuf) => {
@@ -142,8 +229,8 @@ pub async fn stream_once(t: &sink::Target, mac: &str) -> Result<()> {
                 if n == 0 {
                     anyhow::bail!("ffmpeg ended ({:?})", child.wait().await.ok());
                 }
-                let out = mux.feed(&ibuf[..n]);
-                sink.write(&out).await?;
+                demux.feed(&ibuf[..n], key, &mut mux, &mut out);
+                sink.send(&mut out).await?;
             }
             r = sink.watch_server(&mux) => r?,
         }
@@ -156,20 +243,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn osd_text_escapes() {
-        let o = Osd {
-            tag: "Front 100%".into(),
-            date: Some("%Y-%m-%d %H:%M".into()),
+    fn overlay_text_escapes() {
+        let o = Overlay {
+            name: Some("Front 100%".into()),
+            date: Some(true),
+            date_format: Some("%Y-%m-%d %H:%M".into()),
+            ..Overlay::default()
         };
         assert_eq!(
-            osd_text(&o).unwrap(),
+            overlay_text(&o).unwrap(),
             "Front 100%%  %{localtime:%Y-%m-%d %H\\:%M}"
         );
-        assert_eq!(osd_text(&Osd::default()), None);
+        assert_eq!(overlay_text(&Overlay::default()), None);
     }
 
     /// The video1 ffmpeg streams FLV and keeps a JPEG of the same picture,
-    /// with the OSD, for snapshots.
+    /// with the overlay, for snapshots.
     #[tokio::test]
     async fn video1_writes_snapshots() {
         let mac = format!("AABBCC{:06X}", std::process::id() & 0xff_ffff);
@@ -189,14 +278,10 @@ mod tests {
                 audio_bps: 64_000,
             },
             idr_secs: 5,
-            osd: Osd {
-                tag: "Front".into(),
-                date: None,
-            },
             on_codec: None,
             connected: Default::default(),
         };
-        let mut child = ffmpeg_cmd(&target, &mac).spawn().unwrap();
+        let mut child = ffmpeg_cmd(&target, &mac, Some("Front")).spawn().unwrap();
         let mut out = child.stdout.take().unwrap();
         let mut flv = [0u8; 3];
         out.read_exact(&mut flv).await.unwrap();
@@ -223,5 +308,37 @@ mod tests {
             path.display(),
             jpeg.len()
         );
+    }
+
+    /// However ffmpeg's output is cut up, the muxer gets whole frames.
+    #[test]
+    fn demuxes_ffmpegs_flv() {
+        let mut flv = vec![0; Demuxer::HEADER];
+        let mut tag = |kind: u8, ts: u8, body: &[u8]| {
+            flv.extend_from_slice(&[kind, 0, 0, body.len() as u8, 0, 0, ts, 0, 0, 0, 0]);
+            flv.extend_from_slice(body);
+            flv.extend_from_slice(&[0; 4]);
+        };
+        tag(18, 0, b"onMetaData");
+        tag(9, 0, &[0x17, 0, 0, 0, 0, 1, 0x4d]);
+        // An SPS, which goes only in the sequence header, and the picture.
+        tag(
+            9,
+            0,
+            &[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x67, 9, 0, 0, 0, 2, 0x65, 7],
+        );
+        tag(9, 66, &[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 8]);
+        for step in [1, 7, flv.len()] {
+            let (mut demux, mut mux, mut out) =
+                (Demuxer::default(), xflv::Muxer::new(), Vec::new());
+            for part in flv.chunks(step) {
+                demux.feed(part, "video1", &mut mux, &mut out);
+            }
+            let has = |body: &[u8]| out.windows(body.len()).any(|w| w == body);
+            assert!(has(&[0x17, 0, 0, 0, 0, 1, 0x4d]), "sequence header");
+            assert!(has(&[0x17, 1, 0, 0, 0, 0, 0, 0, 2, 0x65, 7]), "keyframe");
+            assert!(has(&[0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 8]), "frame");
+            assert_eq!((mux.stats.tags, mux.stats.keyframes), (3, 1));
+        }
     }
 }

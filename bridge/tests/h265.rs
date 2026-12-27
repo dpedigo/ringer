@@ -151,7 +151,7 @@ fn feature_flags_and_video_reply_advertise_h265() {
     assert_eq!(payload["video"]["video1"]["type"], "h264");
     video.set_codec("video1", VideoCodec::H265);
     // Protect asking for h264 does not change the reply: it reports h265.
-    video.apply_video_settings("video1", &json!({"type": "h264"}));
+    video.set_encoding("video1", &json!({"type": "h264"}));
     let payload = video.video_payload(&HashMap::new(), 100);
     assert_eq!(payload["video"]["videoCodec"], "h265");
     assert_eq!(payload["video"]["video1"]["type"], "h265");

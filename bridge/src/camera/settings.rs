@@ -49,12 +49,14 @@ pub enum Corner {
     BottomRight,
 }
 
-/// What the camera draws on its main stream.
+/// What the camera draws on its picture.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Overlay {
     pub date: Option<bool>,
-    /// The camera's name.
-    pub name: Option<bool>,
+    /// strftime, e.g. "%Y-%m-%d  %r".
+    pub date_format: Option<String>,
+    /// The text to show, which is the camera's name; empty = none.
+    pub name: Option<String>,
     pub logo: Option<bool>,
     /// Where the date goes.
     pub position: Option<Corner>,
@@ -77,15 +79,18 @@ pub struct StreamEncoding {
     pub fps: Option<u32>,
     /// Bits per second.
     pub max_bitrate: Option<u32>,
+    /// Seconds between keyframes.
+    pub idr_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Encoding {
     /// Protect's high-quality stream (video1).
     pub high: StreamEncoding,
-    /// Its medium one (video2); the low one (video3) shares the camera's
-    /// second stream.
+    /// Its medium one (video2).
     pub medium: StreamEncoding,
+    /// Its low one (video3).
+    pub low: StreamEncoding,
     /// Sound in the streams.
     pub audio: Option<bool>,
 }

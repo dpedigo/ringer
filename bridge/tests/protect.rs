@@ -27,7 +27,6 @@ struct FakeCam {
 impl Camera for FakeCam {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            settings: true,
             privacy_masks: Some(4),
             objects: vec![ObjectType::Person, ObjectType::Vehicle, ObjectType::Animal],
             ..Capabilities::default()

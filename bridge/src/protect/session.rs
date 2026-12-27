@@ -304,12 +304,6 @@ impl<C: Camera> Session<'_, C> {
             "ChangeIspSettings" => req.reply(settings.isp_reply(isp_payload(), &cam.image())),
             "ResetIspSettings" => req.reply(isp_payload()),
             "ChangeVideoSettings" => self.change_video(&req),
-            "ChangeOsdSettings" => {
-                for key in self.shared.video.apply_osd_settings(&req.payload) {
-                    self.restart_stream(&key);
-                }
-                echo(&req)
-            }
             "ChangeTalkbackSettings" => {
                 self.change_talkback(&mut req.payload);
                 echo(&req)
@@ -372,9 +366,8 @@ impl<C: Camera> Session<'_, C> {
         }
         let video = &self.shared.video;
         for (key, v) in req.payload["video"].as_object().into_iter().flatten() {
-            let changed = video.apply_video_settings(key, v);
+            video.set_encoding(key, v);
             match video::video_cmd(v) {
-                VideoCmd::Settings if changed => self.restart_stream(key),
                 VideoCmd::Settings => {}
                 VideoCmd::Stop => {
                     if self.streams.remove(key).is_some() {
@@ -401,16 +394,6 @@ impl<C: Camera> Session<'_, C> {
         let video = self.shared.video.clone();
         if let Some(r) = Running::start(video, cam, key, dests, name) {
             self.streams.insert(key.to_string(), r);
-        }
-    }
-
-    /// Start `key` over with its new settings, if it's running and the camera
-    /// doesn't apply them itself.
-    fn restart_stream(&self, key: &str) {
-        if !self.caps.settings {
-            if let Some(running) = self.streams.get(key) {
-                running.restart();
-            }
         }
     }
 

@@ -1,15 +1,15 @@
-//! Protect's view of the video streams: the three channels, the encoder and
-//! OSD settings it pushes (ChangeVideoSettings / ChangeOsdSettings), the
-//! reply describing them, and the streams we push to its media server.
+//! Protect's view of the video streams: the three channels, the encoder
+//! settings it pushes (ChangeVideoSettings), the reply describing them, and the
+//! streams we push to its media server.
 
-use crate::camera::{Camera, Capabilities, Encoder, Osd, VideoCodec};
+use super::settings::stream_encoding;
+use crate::camera::{Camera, Capabilities, Encoder, VideoCodec};
 use crate::media::{sink, xflv};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// The three channels a UniFi camera offers.
@@ -89,7 +89,7 @@ impl Enc {
     }
 }
 
-/// The Protect-side video state: each stream's encoder and OSD settings.
+/// The Protect-side video state: each stream's encoder settings and codec.
 /// Clones share it.
 #[derive(Clone, Default)]
 pub struct Video(Arc<Inner>);
@@ -106,7 +106,6 @@ struct Inner {
 struct Stream {
     /// None = its profile's ([`Enc::of`]).
     enc: Option<Enc>,
-    osd: Osd,
     /// The video codec it actually carries.
     codec: Option<VideoCodec>,
     /// The codec Protect last asked for in ChangeVideoSettings.
@@ -183,9 +182,9 @@ impl Video {
             .unwrap_or_else(|| Enc::of(&self.profile(key)))
     }
 
-    /// Apply the fields Protect set in one stream's ChangeVideoSettings entry.
-    /// Returns true if anything changed.
-    pub fn apply_video_settings(&self, key: &str, v: &Value) -> bool {
+    /// Keep what Protect set in one stream's ChangeVideoSettings entry, to
+    /// report it back and for the streams started from now on.
+    pub fn set_encoding(&self, key: &str, v: &Value) {
         if let Some(requested) = requested_codec(v) {
             let actual = self.with(key, |s| {
                 s.requested = Some(requested);
@@ -195,52 +194,14 @@ impl Video {
         }
         let mut e = self.enc(key);
         let before = e.clone();
-        if let Some(fps) = v["fps"].as_u64().filter(|f| (1..=30).contains(f)) {
-            e.fps = fps as u32;
+        let new = stream_encoding(v);
+        e.fps = new.fps.unwrap_or(e.fps);
+        e.bitrate = new.max_bitrate.unwrap_or(e.bitrate);
+        e.idr_secs = new.idr_secs.unwrap_or(e.idr_secs);
+        if e != before {
+            tracing::info!(key, ?before, after = ?e, "encoder settings changed");
+            self.with(key, |s| s.enc = Some(e));
         }
-        if let Some(b) = v["bitRateVbrMax"].as_u64().filter(|b| *b >= 32_000) {
-            e.bitrate = b as u32;
-        }
-        if let Some(n) = v["nMultiplier"].as_u64().filter(|n| (1..=10).contains(n)) {
-            e.idr_secs = n as u32;
-        }
-        if e == before {
-            return false;
-        }
-        tracing::info!(key, ?before, after = ?e, "encoder settings changed");
-        self.with(key, |s| s.enc = Some(e));
-        true
-    }
-
-    pub fn osd(&self, key: &str) -> Osd {
-        self.with(key, |s| s.osd.clone())
-    }
-
-    /// Apply ChangeOsdSettings. Protect sends one entry per stream (`_1`.. for
-    /// video1..) plus a shared datetimeFormat. Returns the streams that changed.
-    pub fn apply_osd_settings(&self, p: &Value) -> Vec<String> {
-        let fmt = p["datetimeFormat"]
-            .as_str()
-            .unwrap_or("%Y-%m-%d %H:%M:%S")
-            .to_string();
-        let mut changed = Vec::new();
-        for (slot, key) in [("_1", "video1"), ("_2", "video2"), ("_3", "video3")] {
-            let s = &p[slot];
-            if s.is_null() {
-                continue;
-            }
-            let date = s["enableDate"].as_u64() == Some(1) || s["enableDate"] == true;
-            let new = Osd {
-                tag: s["tag"].as_str().unwrap_or("").to_string(),
-                date: date.then(|| fmt.clone()),
-            };
-            if self.osd(key) != new {
-                tracing::info!(key, osd = ?new, "OSD changed");
-                self.with(key, |s| s.osd = new);
-                changed.push(key.to_string());
-            }
-        }
-        changed
     }
 
     /// One video stream descriptor, reporting the encoder settings and the
@@ -347,7 +308,6 @@ fn stream_info(p: &Profile, name: &str, e: &Enc) -> xflv::StreamInfo {
 /// A video stream we're pushing to Protect. Dropping it stops the stream.
 pub struct Running {
     handle: JoinHandle<()>,
-    restart: Arc<Notify>,
     dests: Vec<String>,
     name: Option<String>,
     /// The media server has the stream ([`sink::Target::connected`]).
@@ -369,7 +329,6 @@ impl Running {
         if let Some(c) = cam.codec(key) {
             video.set_codec(key, c);
         }
-        let restart = Arc::new(Notify::new());
         let connected = Arc::<AtomicBool>::default();
         let task = push(
             video,
@@ -377,24 +336,14 @@ impl Running {
             key.to_string(),
             (host, port),
             name.clone().unwrap_or_default(),
-            restart.clone(),
             connected.clone(),
         );
         Some(Running {
             handle: tokio::spawn(task),
-            restart,
             dests,
             name,
             connected,
         })
-    }
-
-    /// Start over with new encoder settings or on-screen text, to the same
-    /// destination and stream name.
-    pub fn restart(&self) {
-        // The old connection doesn't count any more, though it closes later.
-        self.connected.store(false, Ordering::Relaxed);
-        self.restart.notify_one();
     }
 
     /// Whether Protect's request to send the stream to `dests` as `name` needs
@@ -417,7 +366,6 @@ async fn push<C: Camera>(
     key: String,
     (host, port): (String, u16),
     name: String,
-    restart: Arc<Notify>,
     connected: Arc<AtomicBool>,
 ) {
     loop {
@@ -430,25 +378,16 @@ async fn push<C: Camera>(
             key: key.clone(),
             info: stream_info(&video.profile(&key), &name, &e),
             idr_secs: e.idr_secs,
-            osd: video.osd(&key),
             on_codec: Some({
                 let (video, key) = (video.clone(), key.clone());
                 Arc::new(move |codec| video.set_codec(&key, codec))
             }),
             connected: connected.clone(),
         };
-        let attempt = async {
-            if let Err(e) = cam.stream(&target).await {
-                tracing::warn!(key, "stream ended: {e:#}");
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        };
-        tokio::select! {
-            () = attempt => {}
-            () = restart.notified() => {
-                tracing::info!(key, "restarting video stream with new settings");
-            }
+        if let Err(e) = cam.stream(&target).await {
+            tracing::warn!(key, "stream ended: {e:#}");
         }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -498,6 +437,7 @@ pub fn video_cmd(v: &Value) -> VideoCmd {
 
 #[cfg(test)]
 mod tests {
+    use super::super::settings::changes;
     use super::*;
 
     /// The test pattern pushed to a media server: the bootstrap, then video
@@ -508,11 +448,21 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dest = format!("tcp://127.0.0.1:{}", l.local_addr().unwrap().port());
         let video = Video::default();
-        video.apply_video_settings("video3", &json!({"fps": 10}));
+        // As a session does.
+        let cam = Arc::new(crate::generic::Generic::new("AABBCCDDEE0F"));
+        let set_fps = async |fps: u32| {
+            let entry = json!({ "fps": fps });
+            video.set_encoding("video3", &entry);
+            let msg = json!({"video": {"video3": entry}});
+            for c in changes("ChangeVideoSettings", &msg, 100, &[]) {
+                cam.apply(c).await.unwrap();
+            }
+        };
+        set_fps(10).await;
         let dests = vec![dest];
         let r = Running::start(
             video.clone(),
-            Arc::new(crate::generic::Generic::new("AABBCCDDEE0F")),
+            cam.clone(),
             "video3",
             dests.clone(),
             Some("test".into()),
@@ -534,9 +484,7 @@ mod tests {
             }
         }
         assert!(r.needs_restart(&dests, Some("test")), "asked again");
-        video.apply_video_settings("video3", &json!({"fps": 12}));
-        r.restart();
-        assert!(!r.needs_restart(&dests, Some("test")), "starting over");
+        set_fps(12).await;
         let (mut c, _) = tokio::time::timeout(Duration::from_secs(10), l.accept())
             .await
             .unwrap()
@@ -550,6 +498,13 @@ mod tests {
             "no fps 12 in the new metadata"
         );
         assert_eq!(&got[..3], b"FLV");
+        // Video, its AAC, and the same sound as Opus (not only silence).
+        let tags = xflv::tags(&got[13..]);
+        let has = |kind, body: &[u8]| tags.iter().any(|(k, b)| *k == kind && b.starts_with(body));
+        assert!(has(9, &[0x17, 0]) && has(9, &[0x17, 1]), "no video");
+        assert!(has(8, &[0xAF, 0]) && has(8, &[0xAF, 1]), "no AAC");
+        let sound = |b: &[u8]| b[0] != 0xcf && b != xflv::OPUS_SILENCE;
+        assert!(tags.iter().any(|(k, b)| *k == 10 && sound(b)), "no Opus");
         // onMetaData carries the stream's settings: fps 10 as an AMF double.
         let ten = 10f64.to_be_bytes();
         assert!(
@@ -580,7 +535,7 @@ mod tests {
         };
         let video = Video::new(&caps);
         // Turned down, it can be turned up again.
-        video.apply_video_settings("video1", &json!({"bitRateVbrMax": 2_800_000}));
+        video.set_encoding("video1", &json!({"bitRateVbrMax": 2_800_000}));
         let p = video.video_payload(&HashMap::new(), 100);
         let told = |k: &str| {
             ["width", "height", "bitRateVbrMax", "validBitrateRangeMax"]
@@ -606,12 +561,11 @@ mod tests {
     fn video_settings_null_means_unchanged() {
         let video = Video::default();
         let v = json!({ "fps": 10, "bitRateVbrMax": null, "nMultiplier": 2 });
-        assert!(video.apply_video_settings("videoT", &v));
+        video.set_encoding("videoT", &v);
         let e = video.enc("videoT");
         assert_eq!(
             (e.fps, e.bitrate, e.idr_secs),
             (10, profile("videoT").bitrate, 2)
         );
-        assert!(!video.apply_video_settings("videoT", &v));
     }
 }

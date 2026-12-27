@@ -277,8 +277,8 @@ fn plan_overlay(o: &Overlay, e: &mut Edit) -> Result<()> {
     if let Some(on) = o.date {
         e.set(&osd::TIME_ON, on)?;
     }
-    if let Some(on) = o.name {
-        e.set(&osd::NAME_ON, on)?;
+    if let Some(name) = &o.name {
+        e.set(&osd::NAME_ON, !name.is_empty())?;
     }
     if let Some(on) = o.logo {
         e.set(&osd::WATERMARK, on)?;
@@ -324,9 +324,10 @@ fn snap(allowed: &[u32], want: u32) -> Option<u32> {
         .min_by_key(|v| (v.abs_diff(want), *v))
 }
 
-/// High is the main stream, medium the sub stream. Protect 7.4.114 sends a
-/// bitrate only for video1, so the sub stream gets its highest. Each change
-/// restarts the camera's encoder, so only a snapped value that differs is set.
+/// High is the main stream, medium the sub stream, which low shares. Protect
+/// 7.4.114 sends a bitrate only for video1, so the sub stream gets its highest.
+/// Each change restarts the camera's encoder, so only a snapped value that
+/// differs is set.
 fn plan_encoding(p: &Encoding, e: &mut Edit) -> Result<()> {
     let sub_bitrate = p
         .medium

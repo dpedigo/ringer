@@ -14,7 +14,8 @@ use crate::camera::settings::{
 };
 use crate::camera::{Camera, ObjectType};
 use serde_json::{json, Map, Value};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::ops::RangeInclusive;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -58,36 +59,26 @@ const SETTINGS_QUEUE: usize = 64;
 
 struct Inner {
     sent: Mutex<Sent>,
-    /// Sender to the applier; set once [`Settings::spawn`] starts it.
-    tx: OnceLock<mpsc::Sender<(String, Value)>>,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Settings(Arc::new(Inner {
-            sent: Mutex::new(Sent::default()),
-            tx: OnceLock::new(),
-        }))
-    }
+    /// To the applier.
+    tx: mpsc::Sender<(String, Value)>,
 }
 
 impl Settings {
-    /// Start the applier for `cam`. Call once, when the camera applies settings.
-    /// `objects` are the smart-detect types Protect was told
-    /// ([`super::hello::smart_types`]); settings for any other are ignored.
-    pub fn spawn<C: Camera>(&self, cam: Arc<C>, objects: Vec<ObjectType>) {
+    /// Start the applier for `cam`. `objects` are the smart-detect types
+    /// Protect was told ([`super::hello::smart_types`]); settings for any other
+    /// are ignored.
+    pub fn spawn<C: Camera>(cam: Arc<C>, objects: Vec<ObjectType>) -> Self {
         let (tx, rx) = mpsc::channel(SETTINGS_QUEUE);
-        if self.0.tx.set(tx).is_err() {
-            return;
-        }
-        tokio::spawn(run(self.clone(), rx, cam, objects));
-        tracing::info!("applying Protect's settings to the camera");
+        let settings = Settings(Arc::new(Inner {
+            sent: Mutex::default(),
+            tx,
+        }));
+        tokio::spawn(run(settings.clone(), rx, cam, objects));
+        settings
     }
 
-    /// Take a Protect message (a no-op without an applier, or for other
-    /// functions). Returns at once.
+    /// Take a Protect message (a no-op for other functions). Returns at once.
     pub fn submit(&self, func: &str, payload: &Value) {
-        let Some(tx) = self.0.tx.get() else { return };
         if !FUNCS.contains(&func) {
             return;
         }
@@ -112,7 +103,8 @@ impl Settings {
                 _ => {}
             }
         }
-        if tx.try_send((func.to_string(), payload.clone())).is_err() {
+        let message = (func.to_string(), payload.clone());
+        if self.0.tx.try_send(message).is_err() {
             tracing::warn!(
                 func,
                 "settings queue full; dropping change (Protect resends at connect)"
@@ -122,20 +114,14 @@ impl Settings {
 
     /// The ChangeIspSettings reply: `base` (the fixed defaults), the camera's
     /// values (`cam`), then what Protect has set, this request's fields included:
-    /// [`Settings::submit`] it first. Without an applier it is `base` as is.
+    /// [`Settings::submit`] it first.
     pub fn isp_reply(&self, base: Value, cam: &Image) -> Value {
-        if self.0.tx.get().is_none() {
-            return base;
-        }
         merge_isp(base, cam, &self.0.sent.lock().unwrap().isp)
     }
 
     /// The `audio.volume` ChangeVideoSettings reports: 100, which keeps the mic
     /// enabled (`Video::video_payload`), unless Protect itself set another.
     pub fn mic_volume(&self) -> u64 {
-        if self.0.tx.get().is_none() {
-            return 100;
-        }
         self.0.sent.lock().unwrap().audio_volume.unwrap_or(100)
     }
 }
@@ -363,12 +349,14 @@ pub fn masks(p: &Value) -> Option<Vec<Polygon>> {
 }
 
 /// ChangeOsdSettings `_1` (video1, the one the camera draws on): enableDate,
-/// a tag (the name on; empty = off), enableLogo, overlayLocation.
+/// a tag (the name; empty = off), enableLogo, overlayLocation; and the shared
+/// datetimeFormat.
 pub fn overlay(p: &Value) -> Option<Overlay> {
     let s = p["_1"].as_object()?;
     Some(Overlay {
         date: s.get("enableDate").and_then(flag),
-        name: s.get("tag").and_then(Value::as_str).map(|t| !t.is_empty()),
+        date_format: p["datetimeFormat"].as_str().map(String::from),
+        name: s.get("tag").and_then(Value::as_str).map(String::from),
         logo: s.get("enableLogo").and_then(flag),
         position: match p["overlayLocation"].as_str() {
             Some("topLeft") => Some(Corner::TopLeft),
@@ -405,16 +393,28 @@ pub fn name(p: &Value) -> Option<String> {
     p["name"].as_str().map(String::from)
 }
 
-/// ChangeVideoSettings: video1 and video2's fps and bitRateVbrMax (null =
-/// auto = leave), and `audio.volume` 0 -> no audio in the streams.
-pub fn encoding(p: &Value) -> Option<Encoding> {
-    let stream = |k: &str| StreamEncoding {
-        fps: p["video"][k]["fps"].as_u64().map(|v| v as u32),
-        max_bitrate: p["video"][k]["bitRateVbrMax"].as_u64().map(|v| v as u32),
+/// One stream's entry in ChangeVideoSettings (bitRateVbrMax null = auto =
+/// leave). Values no encoder can have are left out.
+pub fn stream_encoding(v: &Value) -> StreamEncoding {
+    let within = |key: &str, range: RangeInclusive<u32>| {
+        let n = u32::try_from(v[key].as_u64()?).ok()?;
+        range.contains(&n).then_some(n)
     };
+    StreamEncoding {
+        fps: within("fps", 1..=30),
+        max_bitrate: within("bitRateVbrMax", 32_000..=u32::MAX),
+        idr_secs: within("nMultiplier", 1..=10),
+    }
+}
+
+/// ChangeVideoSettings: each stream's encoder, and `audio.volume` 0 -> no
+/// audio in the streams.
+pub fn encoding(p: &Value) -> Option<Encoding> {
+    let stream = |k: &str| stream_encoding(&p["video"][k]);
     let e = Encoding {
         high: stream("video1"),
         medium: stream("video2"),
+        low: stream("video3"),
         audio: p["audio"]["volume"].as_i64().map(|v| v > 0),
     };
     (e != Encoding::default()).then_some(e)
@@ -480,18 +480,6 @@ mod tests {
             d,
             json!({"video":{"video1":{"fps":15},"video2":{"fps":10}},"audio":{"volume":0}})
         );
-    }
-
-    #[test]
-    fn replies_without_an_applier_are_the_defaults() {
-        let settings = Settings::default();
-        let base = json!({"brightness":50});
-        let cam = Image {
-            brightness: Some(60),
-            ..Image::default()
-        };
-        assert_eq!(settings.isp_reply(base.clone(), &cam), base);
-        assert_eq!(settings.mic_volume(), 100);
     }
 
     #[test]
@@ -662,7 +650,7 @@ mod tests {
             e.high,
             StreamEncoding {
                 fps: Some(15),
-                max_bitrate: None
+                ..StreamEncoding::default()
             }
         );
     }

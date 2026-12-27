@@ -64,7 +64,6 @@ async fn stream_buffer_h265_reaches_media_server() {
             audio_bps: 64_000,
         },
         idr_secs: 5,
-        osd: Default::default(),
         on_codec: Some(Arc::new(move |c| {
             *seen.lock().unwrap() = Some(c);
         })),

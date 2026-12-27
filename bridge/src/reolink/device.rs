@@ -164,7 +164,6 @@ async fn watch_card(bus: bus::Bus, card: watch::Sender<Option<SdCard>>) {
 impl Camera for Device {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            settings: true,
             // Reolink's SetMask takes rectangles (settings.rs).
             privacy_masks: Some(private_mask::AREAS as u32),
             // `dvr.xml` is the same source `device_info` reads for its

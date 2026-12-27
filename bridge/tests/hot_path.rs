@@ -82,7 +82,6 @@ fn start_stream(channel: u32, counted: bool) -> (Writer, TcpStream) {
             audio_bps: 64_000,
         },
         idr_secs: 5,
-        osd: Default::default(),
         on_codec: None,
         connected: Default::default(),
     };
