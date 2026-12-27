@@ -9,15 +9,20 @@ use crate::camera::{BBox, ObjectType};
 use crate::clock::{now_ms, START};
 use crate::media::xflv;
 use serde_json::{json, Map, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 /// The least time between two pictures of one object.
 const PICTURE_EVERY: Duration = Duration::from_secs(2);
 
 /// Clock fields every camera event carries, on the video stream clock.
 fn clock_fields() -> Map<String, Value> {
-    let up = xflv::stream_clock_ms()
-        .unwrap_or_else(|| START.get_or_init(Instant::now).elapsed().as_millis() as u64);
+    let up = xflv::stream_clock_ms().unwrap_or_else(|| {
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+    });
     let mut p = Map::new();
     merge(
         &mut p,

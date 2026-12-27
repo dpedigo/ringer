@@ -23,6 +23,16 @@ use tokio_tungstenite::tungstenite::Message;
 pub mod api;
 pub mod emulator;
 
+/// Say that a test can't run here for lack of `why`; the caller returns, and
+/// the test passes. With `RINGER_TEST_STRICT` set it fails.
+pub fn skip(why: &str) {
+    assert!(
+        std::env::var_os("RINGER_TEST_STRICT").is_none(),
+        "can't run: {why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 /// The tags of an extended-FLV byte stream (type, body), starting at the FLV
 /// header or at a tag; a cut-off last one is left out.
 pub fn flv_tags(mut b: &[u8]) -> Vec<(u8, &[u8])> {

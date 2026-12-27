@@ -1,7 +1,9 @@
 //! The on-camera Reolink backend: the bridge runs on the camera and talks to
 //! its hardware through the message bus (`--reolink-bus`).
 
-use super::{bus, config, ctl, recovery, sd, settings, snap, speaker, store, timezone, wifi};
+use super::config::EncRange;
+use super::fields::private_mask;
+use super::{bus, config, ctl, info, recovery, sd, settings, snap, speaker, store, timezone, wifi};
 use crate::camera::settings::{Change, Image};
 use crate::camera::{
     Camera, Capabilities, Event, ObjectType, RecordStream, Recording, RecordingSettings, SdCard,
@@ -153,17 +155,17 @@ impl Camera for Device {
         Capabilities {
             settings: true,
             // Reolink's SetMask takes rectangles (settings.rs).
-            privacy_masks: Some(settings::MASK_AREAS as u32),
+            privacy_masks: Some(private_mask::AREAS as u32),
             // `dvr.xml` is the same source `device_info` reads for its
             // supported AI, and unlike the bus it is available synchronously
             // before the first hello.
-            objects: store::dvr_supported_ai()
+            objects: info::dvr_supported_ai()
                 .into_iter()
                 .filter_map(ObjectType::from_name)
                 .collect(),
             main_codec,
-            main: config::encoder("mainStream"),
-            sub: config::encoder("subStream"),
+            main: Some(EncRange::MAIN.encoder()),
+            sub: Some(EncRange::SUB.encoder()),
             sd_card: self.sd_card().is_some(),
         }
     }
@@ -173,7 +175,7 @@ impl Camera for Device {
         let bus = self.bus.clone();
         tokio::spawn(async move {
             let d = config::retry(&bus, "read the camera's device info", || {
-                store::device_info(&bus)
+                info::device_info(&bus)
             })
             .await;
             tracing::info!(
@@ -203,7 +205,7 @@ impl Camera for Device {
         const NAME_WAIT: Duration = Duration::from_secs(30);
         let r = tokio::time::timeout(NAME_WAIT, async {
             config::wait_connected_for(&self.bus, NAME_WAIT).await?;
-            store::device_name(&self.bus).await
+            info::device_name(&self.bus).await
         })
         .await;
         match r {
@@ -389,7 +391,7 @@ impl Camera for Device {
 mod tests {
     use super::*;
     use crate::fsutil::TestDir;
-    use crate::reolink::bus::fake_router::{start, Seen};
+    use crate::reolink::bus::fake_router::{self, Seen};
     use crate::reolink::bus::Frame;
     use tokio::sync::mpsc;
 
@@ -414,7 +416,7 @@ mod tests {
                 ..Seen::default()
             }));
             let cam = Device::new(sock.to_string_lossy().into_owned());
-            let (_broadcasts, _events) = start(&cam.bus, &sock, seen.clone()).await;
+            let (_broadcasts, _events) = fake_router::device(&cam.bus, &sock, seen.clone()).await;
             Bench {
                 _events,
                 cam,
@@ -445,21 +447,20 @@ mod tests {
     /// card is asked again.
     #[tokio::test]
     async fn card_broadcast_during_a_query_is_not_lost() {
-        use crate::reolink::bus::fake_router::{connect, serve_answers};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let dir = TestDir::new("card-watch");
         let sock = dir.join("bus");
         let cam = Device::new(sock.to_string_lossy().into_owned());
         let queries = Arc::new(AtomicUsize::new(0));
         let (bus, asked) = (cam.bus.clone(), queries.clone());
-        tokio::spawn(serve_answers(sock.clone(), move |to, msg, _| {
+        let _broadcasts = fake_router::spawn(&sock, move |to, msg, _| {
             let card_query = (to, msg) == (sd::STG, sd::MSG_STG_INFO_GET);
             if card_query && asked.fetch_add(1, Ordering::SeqCst) == 0 {
                 bus.card_changed();
             }
             async move { card_query.then(|| (0, vec![0; 0xa88])) }
-        }));
-        let _events = connect(&cam.bus, &sock).await;
+        });
+        let _events = fake_router::connect(&cam.bus, &sock).await;
         tokio::spawn(watch_card(cam.bus.clone(), cam.card.clone()));
         tokio::time::timeout(Duration::from_secs(5), async {
             while queries.load(Ordering::SeqCst) < 2 {

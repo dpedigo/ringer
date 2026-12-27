@@ -1,44 +1,33 @@
 //! Protect's settings ([`Change`]) applied to a Reolink through its
-//! config store on the message bus ([`config`]).
+//! config store on the message bus (`store.rs`).
 //!
-//! Each change is applied when it differs from what the camera reports now:
-//! a `Get*`, then a `Set*` only for what differs (nothing is set when nothing
-//! differs). The mapping functions (`plan_*`) are pure: a change and the
-//! camera's current values in, `Set*` steps out. The fixtures in the tests
-//! are the stock `cgiserver.cgi`'s own answers (`getall.out` under qemu).
+//! Each change reads the structs it touches, changes the fields that differ
+//! and writes back the structs that changed. The mapping functions (`plan_*`)
+//! are pure: a change and the camera's structs in, the changed structs out.
 //!
-//! The motion table's orientation (row-major from the top left) and the
-//! sensitivity direction (a higher camera value is less sensitive) match
-//! `cgiserver`'s and `device`'s code. The sandbox tests
-//! (`bridge/tests/sandbox.rs`) exercise the `Set*` shapes under qemu.
-//!
-//! Protect's values win. On the bench camera `Enc`, `Osd`, `PowerLed`,
-//! `IrLights`, `Isp`, `Image`, `MdAlarm` and `AiAlarm` visibly apply. Not
+//! Protect's values win. On the bench camera the encoder, overlay, status
+//! light, IR lights, picture, motion and AI settings visibly apply. Not
 //! mapped: `icrSwitchMode`/`icrSensitivity`, Protect's bitrate OSD
-//! (`enableStreamerStatsLevel`; Reolink has none), and `MdAlarm`'s four
-//! time-window schedule entries (Protect sends zones and sensitivity, no
+//! (`enableStreamerStatsLevel`; Reolink has none), and the motion config's
+//! four time-window schedule entries (Protect sends zones and sensitivity, no
 //! schedule).
 
 use anyhow::Result;
-use serde_json::{json, Value};
 
 use super::bus::Bus;
-use super::{chime, config};
+use super::chime;
+use super::config::{self, EncRange};
+use super::fields::private_mask::Orientation;
+use super::fields::*;
+use super::store::{self, Family};
 use crate::camera::settings::{
     Change, Corner, DetectZone, Encoding, Image, IrMode, MotionZone, Overlay, Polygon, Sound,
 };
 use crate::camera::ObjectType;
 
-/// Reolink's name length limit (GetDevName/GetOsd `maxLen`).
-const NAME_MAX: usize = 31;
-
-/// The motion and AI scope grid (GetMdAlarm `scope`, GetAiAlarm `scope`).
-const COLS: usize = 80;
-const ROWS: usize = 60;
-
 #[derive(Debug, Default)]
 pub struct Applied {
-    /// Notes of the `Set*` calls that went through.
+    /// What was changed: "ISP_ADVANCE irLights Off (was Auto)".
     pub set: Vec<String>,
     /// The ones the camera refused ("note: error").
     pub failed: Vec<String>,
@@ -58,24 +47,84 @@ impl Applied {
     }
 }
 
+/// One of the camera's config structs and what was changed in it.
+struct Edit {
+    family: &'static Family,
+    data: Vec<u8>,
+    notes: Vec<String>,
+}
+
+impl Edit {
+    fn new(family: &'static Family, data: Vec<u8>) -> Self {
+        Edit {
+            family,
+            data,
+            notes: Vec::new(),
+        }
+    }
+
+    async fn read(bus: &Bus, family: &'static Family) -> Result<Self> {
+        Ok(Edit::new(family, store::read(bus, family).await?))
+    }
+
+    /// Write it back if anything changed; false if the camera refused it.
+    async fn write(self, bus: &Bus, out: &mut Applied) -> bool {
+        if self.notes.is_empty() {
+            return true;
+        }
+        let note = format!("{} {}", self.family.name, self.notes.join(", "));
+        let r = store::write(bus, self.family, self.data).await;
+        let ok = r.is_ok();
+        out.record(note, r.map(drop));
+        ok
+    }
+
+    /// Set `field` to `new`; true if it differed.
+    fn set<T: Stored>(&mut self, field: &Field<T>, new: T) -> Result<bool> {
+        let was = field.get(&self.data)?;
+        if was == new {
+            return Ok(false);
+        }
+        field.put(&mut self.data, &new)?;
+        self.notes.push(format!("{} {new} (was {was})", field.name));
+        Ok(true)
+    }
+}
+
 /// Read what `change` touches from the camera and set what differs.
 pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
+    config::wait_connected(bus).await?;
     let mut out = Applied::default();
-    let steps = match change {
+    let mut edits = Vec::new();
+    match change {
         Change::Image(img) => {
-            let cam = CamIsp {
-                isp: cfg(bus, "Isp").await?,
-                ir: cfg(bus, "IrLights").await?,
-                image: cfg(bus, "Image").await?,
-            };
-            out.image = Some(isp_view(&cam));
-            plan_isp(img, &cam)
+            let mut base = Edit::read(bus, &store::ISP_BASE).await?;
+            let mut advance = Edit::read(bus, &store::ISP_ADVANCE).await?;
+            out.image = Some(image_view(&base.data, &advance.data)?);
+            let was = Orientation::of(&base.data)?;
+            plan_image(img, &mut base, &mut advance)?;
+            let now = Orientation::of(&base.data)?;
+            advance.write(bus, &mut out).await;
+            if base.write(bus, &mut out).await && now != was {
+                let mut e = Edit::read(bus, &store::PRIVATE_MASK).await?;
+                turn_masks(was, now, &mut e)?;
+                edits.push(e);
+            }
         }
-        Change::PrivacyMasks(m) => plan_mask(m, &cfg(bus, "Mask").await?),
-        Change::Overlay(o) => plan_osd(o, &cfg(bus, "Osd").await?),
+        Change::PrivacyMasks(m) => {
+            let turned = Orientation::of(&store::read(bus, &store::ISP_BASE).await?)?;
+            let mut e = Edit::read(bus, &store::PRIVATE_MASK).await?;
+            plan_masks(m, turned, &mut e)?;
+            edits.push(e);
+        }
+        Change::Overlay(o) => {
+            let mut e = Edit::read(bus, &store::OSD).await?;
+            plan_overlay(o, &mut e)?;
+            edits.push(e);
+        }
         Change::Sound(s) => {
-            let led = cfg(bus, "PowerLed").await?;
-            let audio = cfg(bus, "AudioCfg").await?;
+            let mut led = Edit::read(bus, &store::POWER_LED).await?;
+            let mut audio = Edit::read(bus, &store::AUDIO_CUSTOM).await?;
             if let Some(on) = s.chime {
                 match chime::set_button(bus, on).await {
                     Ok(Some(note)) => out.record(note, Ok(())),
@@ -83,382 +132,226 @@ pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
                     Err(e) => out.record("chime button ring".into(), Err(e)),
                 }
             }
-            plan_sound(s, &led, &audio)
+            plan_sound(s, &mut led, &mut audio)?;
+            edits.extend([led, audio]);
         }
-        Change::Name(n) => plan_name(n, &cfg(bus, "DevName").await?),
-        Change::Encoding(e) => plan_enc(e, &cfg(bus, "Enc").await?, &config::ENC_RANGE),
-        Change::MotionZones(z) => plan_motion(z, &cfg(bus, "MdAlarm").await?),
+        Change::Name(n) => {
+            let mut device = Edit::read(bus, &store::DEV_NAME).await?;
+            let mut overlay = Edit::read(bus, &store::OSD).await?;
+            device.set(&dev_name::NAME, Name::new(n))?;
+            overlay.set(&osd::NAME, Name::new(n))?;
+            edits.extend([device, overlay]);
+        }
+        Change::Encoding(p) => {
+            let mut e = Edit::read(bus, &store::ENC).await?;
+            plan_encoding(p, &mut e)?;
+            edits.push(e);
+        }
+        Change::MotionZones(z) => {
+            let mut e = Edit::read(bus, &store::MD).await?;
+            plan_motion(z, &mut e)?;
+            edits.push(e);
+        }
         Change::DetectZones { zones, exclude } => {
-            let mut steps = Vec::new();
+            let mut types = Edit::read(bus, &store::AI_CFG).await?;
+            plan_detect_type(zones, &mut types)?;
+            edits.push(types);
             for w in ai_wants(zones, exclude) {
-                let param = json!({ "ai_type": w.ai_type });
-                let cam = config::get(bus, "AiAlarm", &param).await?;
-                steps.extend(plan_ai(&w, &cam));
+                let mut e = Edit::read(bus, w.family).await?;
+                e.set(&ai_alarm::AREA, w.area)?;
+                if let Some(s) = w.sensitivity {
+                    e.set(&ai_alarm::SENSITIVITY, s)?;
+                }
+                edits.push(e);
             }
-            let animal = zones
-                .iter()
-                .any(|z| z.objects.contains(&ObjectType::Animal));
-            let cur = config::detect_type(bus).await?;
-            let want = if animal {
-                cur | AI_ANIMAL_BIT
-            } else {
-                cur & !AI_ANIMAL_BIT
-            };
-            if want != cur {
-                let note = format!("AiCfg detect_type {want} (was {cur})");
-                out.record(note, config::set_detect_type(bus, want).await);
-            }
-            steps
         }
-    };
-    for s in steps {
-        let r = config::set(bus, s.key, &s.obj).await;
-        out.record(s.note, r);
+    }
+    for e in edits {
+        e.write(bus, &mut out).await;
     }
     Ok(out)
-}
-
-async fn cfg(bus: &Bus, key: &str) -> Result<Value> {
-    config::get(bus, key, &json!({})).await
 }
 
 fn max_of(it: impl Iterator<Item = f64>) -> Option<f64> {
     it.reduce(f64::max)
 }
 
-/// One config object to write and what it changes, for the log.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Step {
-    pub key: &'static str,
-    pub obj: Value,
-    /// "IrLights state Off (was Auto)".
-    pub note: String,
-}
-
-/// A copy of one of the camera's config objects, changed where it differs.
-struct Edit {
-    key: &'static str,
-    obj: Value,
-    notes: Vec<String>,
-}
-
-impl Edit {
-    fn new(key: &'static str, obj: &Value) -> Self {
-        Edit {
-            key,
-            obj: obj.clone(),
-            notes: Vec::new(),
-        }
-    }
-
-    /// Set `path` (object keys, array indexes) to `new`; true if it differed.
-    fn set(&mut self, path: &[&str], new: Value) -> bool {
-        let Some(slot) = slot(&mut self.obj, path) else {
-            return false;
-        };
-        if *slot == new {
-            return false;
-        }
-        self.notes.push(format!(
-            "{} {} {} (was {})",
-            self.key,
-            path.join("."),
-            show(&new),
-            show(slot)
-        ));
-        *slot = new;
-        true
-    }
-
-    fn finish(self) -> Option<Step> {
-        if self.notes.is_empty() {
-            return None;
-        }
-        Some(Step {
-            key: self.key,
-            obj: self.obj,
-            note: self.notes.join(", "),
-        })
-    }
-}
-
-fn slot<'v>(v: &'v mut Value, path: &[&str]) -> Option<&'v mut Value> {
-    let mut cur = v;
-    for k in path {
-        cur = match cur {
-            Value::Array(a) => a.get_mut(k.parse::<usize>().ok()?)?,
-            _ => {
-                if cur.is_null() {
-                    *cur = json!({});
-                }
-                cur.as_object_mut()?
-                    .entry(k.to_string())
-                    .or_insert(Value::Null)
-            }
-        };
-    }
-    Some(cur)
-}
-
-fn show(v: &Value) -> String {
-    match v.as_str() {
-        // A zone grid (80x60 '0'/'1'): how much of it is on, not 4800 digits
-        // (the debug log has the whole request).
-        Some(g) if g.len() > 64 && g.bytes().all(|b| b == b'0' || b == b'1') => {
-            let on = g.bytes().filter(|b| *b == b'1').count();
-            format!("{on}/{} cells", g.len())
-        }
-        Some(s) => s.to_string(),
-        None => v.to_string(),
-    }
-}
-
-fn flag(v: &Value) -> Option<i64> {
-    v.as_bool().map(i64::from).or_else(|| v.as_i64())
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    s.chars().take(max).collect()
-}
-
-/// 0..100 -> Reolink 0..255 (Image bright/contrast/saturation/sharpen).
-fn to_cam(v: i64) -> i64 {
-    (v.clamp(0, 100) as f64 * 255.0 / 100.0).round() as i64
+/// 0..100 -> Reolink 0..255 (bright/contrast/saturation/sharpen).
+fn to_cam(v: u8) -> u32 {
+    (f64::from(v.min(100)) * 255.0 / 100.0).round() as u32
 }
 
 /// Reolink 0..255 -> 0..100.
-fn to_level(v: i64) -> u8 {
-    (v.clamp(0, 255) as f64 * 100.0 / 255.0).round() as u8
+fn to_level(v: u32) -> u8 {
+    (f64::from(v.min(255)) * 100.0 / 255.0).round() as u8
 }
 
-/// Protect's night-vision threshold (0..10, 10 the darkest) -> Isp
-/// `dayNightThreshold` (100..0 in steps of 10).
-fn threshold_to_cam(v: u8) -> i64 {
-    i64::from(10 - v.min(10)) * 10
+/// Protect's night-vision threshold (0..10, 10 the darkest) -> Reolink's
+/// (100..0 in steps of 10).
+fn threshold_to_cam(v: u8) -> u32 {
+    u32::from(10 - v.min(10)) * 10
 }
 
-/// Isp `dayNightThreshold` -> Protect's 0..10.
-fn threshold_from_cam(v: i64) -> u8 {
-    (10 - (v / 10).clamp(0, 10)) as u8
+fn threshold_from_cam(v: u32) -> u8 {
+    10 - (v / 10).min(10) as u8
 }
 
-pub struct CamIsp {
-    pub isp: Value,
-    pub ir: Value,
-    pub image: Value,
-}
-
-/// The picture's levels and their Image keys (scales differ: see [`to_cam`]).
-fn levels(img: &Image) -> [(Option<u8>, &'static str); 4] {
-    [
-        (img.brightness, "bright"),
-        (img.contrast, "contrast"),
-        (img.saturation, "saturation"),
-        (img.sharpness, "sharpen"),
-    ]
-}
-
-/// IrMode -> (IrLights state, Isp dayNight). On is the IR LEDs with the
-/// IR-cut filter out (black and white). Off keeps colour with the LEDs off;
-/// FilterOnly keeps day/night Auto with the LEDs off. Hue (`ispHue` permit 0)
-/// and wdr are left alone.
-fn ir_mode_to_cam(mode: IrMode) -> (&'static str, &'static str) {
+/// On is the IR LEDs with the IR-cut filter out (black and white). Off keeps
+/// colour with the LEDs off; FilterOnly keeps day/night Auto with the LEDs
+/// off. Hue (`ispHue` permit 0) and wdr are left alone.
+fn ir_mode_to_cam(mode: IrMode) -> (IrLights, DayNight) {
     match mode {
-        IrMode::Auto => ("Auto", "Auto"),
-        IrMode::On => ("Auto", "Black&White"),
-        IrMode::Off => ("Off", "Color"),
-        IrMode::FilterOnly => ("Off", "Auto"),
+        IrMode::Auto => (IrLights::AUTO, DayNight::AUTO),
+        IrMode::On => (IrLights::AUTO, DayNight::BLACK_WHITE),
+        IrMode::Off => (IrLights::OFF, DayNight::COLOR),
+        IrMode::FilterOnly => (IrLights::OFF, DayNight::AUTO),
     }
 }
 
 /// The camera's state as an IrMode (the reverse of the above).
-fn ir_mode_from_cam(ir: &str, day_night: &str) -> IrMode {
-    if day_night == "Black&White" {
-        IrMode::On
-    } else if ir == "Off" {
-        if day_night == "Color" {
-            IrMode::Off
-        } else {
-            IrMode::FilterOnly
-        }
-    } else {
-        IrMode::Auto
+fn ir_mode_from_cam(ir: IrLights, day_night: DayNight) -> IrMode {
+    match (ir, day_night) {
+        (_, DayNight::BLACK_WHITE) => IrMode::On,
+        (IrLights::OFF, DayNight::COLOR) => IrMode::Off,
+        (IrLights::OFF, _) => IrMode::FilterOnly,
+        _ => IrMode::Auto,
     }
 }
 
-pub fn isp_view(cam: &CamIsp) -> Image {
-    let lvl = |k: &str| cam.image[k].as_i64().map(to_level);
-    Image {
-        brightness: lvl("bright"),
-        contrast: lvl("contrast"),
-        saturation: lvl("saturation"),
-        sharpness: lvl("sharpen"),
-        flip: flag(&cam.isp["rotation"]).map(|v| v != 0),
-        mirror: flag(&cam.isp["mirroring"]).map(|v| v != 0),
-        ir: match (cam.ir["state"].as_str(), cam.isp["dayNight"].as_str()) {
-            (Some(ir), Some(dn)) => Some(ir_mode_from_cam(ir, dn)),
-            _ => None,
-        },
-        ir_threshold: cam.isp["dayNightThreshold"]
-            .as_i64()
-            .map(threshold_from_cam),
-    }
+/// The picture settings in ISP_BASE and ISP_ADVANCE.
+fn image_view(base: &[u8], advance: &[u8]) -> Result<Image> {
+    let level = |f: Field<u32>| anyhow::Ok(Some(to_level(f.get(base)?)));
+    Ok(Image {
+        brightness: level(isp_base::BRIGHT)?,
+        contrast: level(isp_base::CONTRAST)?,
+        saturation: level(isp_base::SATURATION)?,
+        sharpness: level(isp_base::SHARPEN)?,
+        flip: Some(isp_base::ROTATION.get(base)?),
+        mirror: Some(isp_base::MIRRORING.get(base)?),
+        ir: Some(ir_mode_from_cam(
+            isp_advance::IR_LIGHTS.get(advance)?,
+            isp_advance::DAY_NIGHT.get(advance)?,
+        )),
+        ir_threshold: Some(threshold_from_cam(
+            isp_advance::DAY_NIGHT_THRESHOLD.get(advance)?,
+        )),
+    })
 }
 
-/// The picture: ir -> IrLights.state + Isp.dayNight, flip -> Isp.rotation,
-/// mirror -> Isp.mirroring, the levels -> Image (0..100 -> 0..255; compared
-/// on 0..100, so the camera's 128 equals 50).
-pub fn plan_isp(p: &Image, cam: &CamIsp) -> Vec<Step> {
-    let mut ir = Edit::new("IrLights", &cam.ir);
-    let mut isp = Edit::new("Isp", &cam.isp);
-    let mut image = Edit::new("Image", &cam.image);
+/// The levels are compared on 0..100, so the camera's 128 equals 50.
+fn plan_image(p: &Image, base: &mut Edit, advance: &mut Edit) -> Result<()> {
     if let Some(mode) = p.ir {
-        let (state, day_night) = ir_mode_to_cam(mode);
-        ir.set(&["state"], json!(state));
-        isp.set(&["dayNight"], json!(day_night));
-    }
-    if let Some(f) = p.flip {
-        isp.set(&["rotation"], json!(i64::from(f)));
-    }
-    if let Some(m) = p.mirror {
-        isp.set(&["mirroring"], json!(i64::from(m)));
+        let (ir, day_night) = ir_mode_to_cam(mode);
+        advance.set(&isp_advance::IR_LIGHTS, ir)?;
+        advance.set(&isp_advance::DAY_NIGHT, day_night)?;
     }
     if let Some(v) = p.ir_threshold {
-        isp.set(&["dayNightThreshold"], json!(threshold_to_cam(v)));
+        advance.set(&isp_advance::DAY_NIGHT_THRESHOLD, threshold_to_cam(v))?;
     }
-    for (want, ck) in levels(p) {
+    if let Some(f) = p.flip {
+        base.set(&isp_base::ROTATION, f)?;
+    }
+    if let Some(m) = p.mirror {
+        base.set(&isp_base::MIRRORING, m)?;
+    }
+    for (want, field) in [
+        (p.brightness, isp_base::BRIGHT),
+        (p.contrast, isp_base::CONTRAST),
+        (p.saturation, isp_base::SATURATION),
+        (p.sharpness, isp_base::SHARPEN),
+    ] {
         let Some(want) = want else { continue };
-        if cam.image[ck].as_i64().map(to_level) != Some(want) {
-            image.set(&[ck], json!(to_cam(want.into())));
+        if to_level(field.get(&base.data)?) != want {
+            base.set(&field, to_cam(want))?;
         }
     }
-    [ir.finish(), isp.finish(), image.finish()]
-        .into_iter()
-        .flatten()
-        .collect()
+    Ok(())
 }
 
-/// The overlay -> Osd: date -> osdTime.enable, name -> osdChannel.enable,
-/// logo -> watermark, position -> both osdTime.pos and osdChannel.pos (the
-/// Reolink has one position per overlay and Protect has one for all). The
-/// Reolink draws its one device name there (osdChannel.name is DevName),
-/// which follows Protect's camera name (`plan_name`). When both the time and
-/// name are on they cannot share a corner without overlapping, so the name
-/// moves to the centre of the time's row. The watermark/logo has no position; the
-/// bitrate/debug overlay has no Reolink equivalent.
-pub fn plan_osd(o: &Overlay, cam: &Value) -> Vec<Step> {
-    let mut e = Edit::new("Osd", cam);
-    if let Some(f) = o.date {
-        e.set(&["osdTime", "enable"], json!(u8::from(f)));
+/// The camera has a position each for the time and the name, Protect one for
+/// all. The name drawn is the device's, which follows Protect's camera name.
+/// With both shown the name goes beside the time, so they don't overlap: the
+/// layout depends only on the position and what is shown. The logo has no
+/// position; the bitrate/debug overlay has no Reolink equivalent.
+fn plan_overlay(o: &Overlay, e: &mut Edit) -> Result<()> {
+    if let Some(on) = o.date {
+        e.set(&osd::TIME_ON, on)?;
     }
-    if let Some(f) = o.name {
-        e.set(&["osdChannel", "enable"], json!(u8::from(f)));
+    if let Some(on) = o.name {
+        e.set(&osd::NAME_ON, on)?;
     }
-    if let Some(f) = o.logo {
-        e.set(&["watermark"], json!(u8::from(f)));
+    if let Some(on) = o.logo {
+        e.set(&osd::WATERMARK, on)?;
     }
-    let corner = |c: Corner| match c {
-        Corner::TopLeft => "Upper Left",
-        Corner::TopRight => "Upper Right",
-        Corner::BottomLeft => "Lower Left",
-        Corner::BottomRight => "Lower Right",
+    let time = match o.position {
+        Some(Corner::TopLeft) => OsdPos::TOP_LEFT,
+        Some(Corner::TopRight) => OsdPos::TOP_RIGHT,
+        Some(Corner::BottomLeft) => OsdPos::BOTTOM_LEFT,
+        Some(Corner::BottomRight) => OsdPos::BOTTOM_RIGHT,
+        None => osd::TIME_POS.get(&e.data)?,
     };
-    let date_on = o
-        .date
-        .or_else(|| cam["osdTime"]["enable"].as_i64().map(|v| v != 0));
-    let name_on = o
-        .name
-        .or_else(|| cam["osdChannel"]["enable"].as_i64().map(|v| v != 0));
-    let time_pos = o
-        .position
-        .map(corner)
-        .or_else(|| cam["osdTime"]["pos"].as_str());
-    // The name follows the time, and with both on it moves to the centre of
-    // the time's row (or a corner of it when the time is at the centre), so
-    // the layout depends only on the position and what is shown.
-    let name_pos = if date_on == Some(true) && name_on == Some(true) {
-        time_pos.map(|t| match t {
-            "Lower Left" | "Lower Right" => "Bottom Center",
-            "Bottom Center" => "Lower Right",
-            "Top Center" => "Upper Right",
-            _ => "Top Center",
-        })
-    } else {
-        time_pos
-    };
-    if let Some(pos) = time_pos {
-        e.set(&["osdTime", "pos"], json!(pos));
-    }
-    if let Some(pos) = name_pos {
-        e.set(&["osdChannel", "pos"], json!(pos));
-    }
-    e.finish().into_iter().collect()
+    let both = osd::TIME_ON.get(&e.data)? && osd::NAME_ON.get(&e.data)?;
+    e.set(&osd::TIME_POS, time)?;
+    e.set(&osd::NAME_POS, if both { time.beside() } else { time })?;
+    Ok(())
 }
 
-/// Sound -> status light: PowerLed.eDoorbellLightState On/Off (state stays);
-/// speaker volume -> AudioCfg.volume; chime -> AudioCfg.visitorLoudspeaker
-/// (and the paired chimes, `chime::set_button`).
-pub fn plan_sound(s: &Sound, led: &Value, audio: &Value) -> Vec<Step> {
-    let mut l = Edit::new("PowerLed", led);
+/// The chime is the doorbell's own ring here; `chime::set_button` does the
+/// paired ones.
+fn plan_sound(s: &Sound, led: &mut Edit, audio: &mut Edit) -> Result<()> {
     if let Some(on) = s.status_light {
-        l.set(
-            &["eDoorbellLightState"],
-            json!(if on { "On" } else { "Off" }),
-        );
+        let light = if on {
+            DoorbellLight::ON
+        } else {
+            DoorbellLight::OFF
+        };
+        led.set(&power_led::DOORBELL_LIGHT, light)?;
     }
-    let mut a = Edit::new("AudioCfg", audio);
     if let Some(v) = s.speaker_volume {
-        a.set(&["volume"], json!(v));
+        audio.set(&audio_custom::VOLUME, v.into())?;
     }
-    if let Some(c) = s.chime {
-        a.set(&["visitorLoudspeaker"], json!(i64::from(c)));
+    if let Some(on) = s.chime {
+        audio.set(&audio_custom::VISITOR_LOUDSPEAKER, on)?;
     }
-    [l.finish(), a.finish()].into_iter().flatten().collect()
-}
-
-pub fn plan_name(name: &str, cam: &Value) -> Vec<Step> {
-    let mut e = Edit::new("DevName", cam);
-    e.set(&["name"], json!(truncate(name, NAME_MAX)));
-    e.finish().into_iter().collect()
+    Ok(())
 }
 
 /// The allowed value nearest `want` (the lower on a tie).
-fn snap(list: &Value, want: i64) -> Option<i64> {
-    list.as_array()?
+fn snap(allowed: &[u32], want: u32) -> Option<u32> {
+    allowed
         .iter()
-        .filter_map(Value::as_i64)
-        .min_by_key(|v| ((v - want).abs(), *v))
+        .copied()
+        .min_by_key(|v| (v.abs_diff(want), *v))
 }
 
-/// Encoding -> Enc: high -> mainStream, medium -> subStream; fps -> the
-/// nearest allowed frameRate, max bitrate (bps) -> the nearest allowed
-/// bitRate (kbps); audio -> Enc.audio. Protect 7.4.114 sends a bitrate only for
-/// video1, so the subStream gets its highest. `range` has the allowed lists
-/// ([`config::ENC_RANGE`]). Each change restarts the camera's
-/// encoder, so only a snapped value that differs is set.
-pub fn plan_enc(p: &Encoding, cam: &Value, range: &Value) -> Vec<Step> {
-    let mut e = Edit::new("Enc", cam);
-    for (v, sk) in [(&p.high, "mainStream"), (&p.medium, "subStream")] {
-        if let Some(fps) = v.fps {
-            if let Some(f) = snap(&range[sk]["frameRate"], fps.into()) {
-                e.set(&[sk, "frameRate"], json!(f));
-            }
+/// High is the main stream, medium the sub stream. Protect 7.4.114 sends a
+/// bitrate only for video1, so the sub stream gets its highest. Each change
+/// restarts the camera's encoder, so only a snapped value that differs is set.
+fn plan_encoding(p: &Encoding, e: &mut Edit) -> Result<()> {
+    let sub_bitrate = p
+        .medium
+        .max_bitrate
+        .or(p.medium.fps.is_some().then_some(u32::MAX));
+    for (fps, bps, stream, range) in [
+        (p.high.fps, p.high.max_bitrate, enc::MAIN, EncRange::MAIN),
+        (p.medium.fps, sub_bitrate, enc::SUB, EncRange::SUB),
+    ] {
+        if let Some(v) = fps.and_then(|v| snap(range.frame_rates, v)) {
+            e.set(&stream.frame_rate, v)?;
         }
-        let highest = sk == "subStream" && v.fps.is_some();
-        let kbps = v
-            .max_bitrate
-            .map(|bps| (i64::from(bps) + 500) / 1000)
-            .or(highest.then_some(i64::from(u32::MAX)));
-        if let Some(kbps) = kbps {
-            if let Some(b) = snap(&range[sk]["bitRate"], kbps) {
-                e.set(&[sk, "bitRate"], json!(b));
-            }
+        // To the nearest kbps.
+        let kbps = bps.map(|v| v / 1000 + u32::from(v % 1000 >= 500));
+        if let Some(v) = kbps.and_then(|v| snap(range.bit_rates, v)) {
+            e.set(&stream.bit_rate, v)?;
         }
     }
-    if let Some(a) = p.audio {
-        e.set(&["audio"], json!(i64::from(a)));
+    if let Some(on) = p.audio {
+        // The main stream's decides, as in the stock HTTP API.
+        if e.set(&enc::MAIN.audio, on)? {
+            e.set(&enc::SUB.audio, on)?;
+        }
     }
-    e.finish().into_iter().collect()
+    Ok(())
 }
 
 /// Even-odd point in polygon.
@@ -475,264 +368,227 @@ fn inside(poly: &[(f64, f64)], x: f64, y: f64) -> bool {
     on
 }
 
-/// The 80x60 grid, row-major from the top left: a cell is on when its centre
-/// is inside any `on` polygon and no `off` one. Polygons with fewer than 3
-/// points cover nothing.
-fn rasterize(on: &[&Polygon], off: &[&Polygon]) -> String {
-    let on: Vec<_> = on.iter().filter(|p| p.len() >= 3).collect();
-    let off: Vec<_> = off.iter().filter(|p| p.len() >= 3).collect();
-    (0..ROWS * COLS)
-        .map(|i| {
-            let x = ((i % COLS) as f64 + 0.5) * 1000.0 / COLS as f64;
-            let y = ((i / COLS) as f64 + 0.5) * 1000.0 / ROWS as f64;
-            let lit = on.iter().any(|z| inside(z, x, y)) && !off.iter().any(|z| inside(z, x, y));
-            if lit {
-                '1'
-            } else {
-                '0'
-            }
-        })
-        .collect()
+/// A cell is on when its centre is inside any `on` polygon and no `off` one.
+/// Polygons with fewer than 3 points cover nothing.
+fn rasterize(on: &[&Polygon], off: &[Polygon]) -> Grid {
+    let covers = |p: &Polygon, x, y| p.len() >= 3 && inside(p, x, y);
+    Grid::new(|col, row| {
+        let x = (col as f64 + 0.5) * 1000.0 / Grid::COLS as f64;
+        let y = (row as f64 + 0.5) * 1000.0 / Grid::ROWS as f64;
+        on.iter().any(|p| covers(p, x, y)) && !off.iter().any(|p| covers(p, x, y))
+    })
 }
-
-/// Most mask areas Reolink's `SetMask` takes (GetMask `range.maxAreas`).
-/// The bridge tells Protect this as `privacyMasks.maxZones`, rectangle-only.
-pub const MASK_AREAS: usize = 4;
-
-/// The `screen` our mask blocks are measured in: Protect's 0..1000 zone
-/// coordinates as they are. Reolink's web UI sends the size of its drawing
-/// area and blocks in the same units (default 1024x768), so `screen` is only
-/// the frame the block is a fraction of.
-const MASK_SCREEN: i64 = 1000;
-
-/// A mask rectangle on 0..1000: x, y, width, height.
-pub type Rect = [i64; 4];
 
 /// The rectangles to set: each mask's bounding box (the camera only takes
 /// rectangles: the bridge reports `rectangleOnly`), in order, at most
-/// [`MASK_AREAS`].
-fn mask_rects(masks: &[Polygon]) -> Vec<Rect> {
-    let rects: Vec<Rect> = masks
+/// [`private_mask::AREAS`].
+fn mask_rects(masks: &[Polygon]) -> Vec<private_mask::Rect> {
+    let mut rects: Vec<_> = masks
         .iter()
         .filter(|m| m.len() >= 3)
         .filter_map(|pts| {
-            let (mut x0, mut y0, mut x1, mut y1) = (1000.0f64, 1000.0f64, 0.0f64, 0.0f64);
+            let (mut x0, mut y0, mut x1, mut y1) = (1000, 1000, 0, 0);
             for &(x, y) in pts {
-                let (x, y) = (x.clamp(0.0, 1000.0), y.clamp(0.0, 1000.0));
+                let [x, y] = [x, y].map(|v| v.clamp(0.0, 1000.0).round() as u32);
                 (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
             }
-            let r =
-                [x0.round(), y0.round(), (x1 - x0).round(), (y1 - y0).round()].map(|v| v as i64);
-            (r[2] > 0 && r[3] > 0).then_some(r)
+            (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
         })
         .collect();
-    if rects.len() > MASK_AREAS {
+    if rects.len() > private_mask::AREAS {
         tracing::warn!(
-            "reolink: {} privacy masks, the camera takes {MASK_AREAS}; the rest are left off",
-            rects.len()
+            "reolink: {} privacy masks, the camera takes {}; the rest are left off",
+            rects.len(),
+            private_mask::AREAS
         );
+        rects.truncate(private_mask::AREAS);
     }
-    rects.into_iter().take(MASK_AREAS).collect()
+    rects
 }
 
-/// The camera's mask rectangles (GetMask `Mask`) on 0..1000; none when off.
-pub fn cam_mask_rects(cam: &Value) -> Vec<Rect> {
-    if cam["enable"].as_i64() != Some(1) {
-        return Vec::new();
-    }
-    cam["area"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|ar| {
-                    let (b, s) = (&ar["block"], &ar["screen"]);
-                    let (sw, sh) = (s["width"].as_i64()?, s["height"].as_i64()?);
-                    if sw <= 0 || sh <= 0 {
-                        return None;
-                    }
-                    let f = |v: &Value, of: i64| Some(v.as_i64()? * MASK_SCREEN / of);
-                    let r = [
-                        f(&b["x"], sw)?,
-                        f(&b["y"], sh)?,
-                        f(&b["width"], sw)?,
-                        f(&b["height"], sh)?,
-                    ];
-                    (r[2] > 0 && r[3] > 0).then_some(r)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The masks -> SetMask, when the rectangles differ from the camera's. No
-/// masks turns masking off.
-pub fn plan_mask(masks: &[Polygon], cam: &Value) -> Vec<Step> {
+fn plan_masks(masks: &[Polygon], turned: Orientation, e: &mut Edit) -> Result<()> {
     let want = mask_rects(masks);
-    let have = cam_mask_rects(cam);
-    // Within a few thousandths: the camera may keep blocks at its own scale.
+    let have = private_mask::load(&e.data, turned)?;
+    // Within a few thousandths: the camera may keep them at its own scale.
     let same = want.len() == have.len()
         && want
             .iter()
-            .zip(&have)
-            .all(|(a, b)| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 3));
-    if same {
-        return Vec::new();
+            .flatten()
+            .zip(have.iter().flatten())
+            .all(|(a, b)| a.abs_diff(*b) <= 3);
+    if !same {
+        private_mask::store(&mut e.data, &want, turned)?;
+        e.notes.push(format!("areas {want:?} (was {have:?})"));
     }
-    let area: Vec<Value> = want
-        .iter()
-        .map(|[x, y, w, h]| {
-            json!({
-                "block": { "x": x, "y": y, "width": w, "height": h },
-                "screen": { "width": MASK_SCREEN, "height": MASK_SCREEN },
-            })
-        })
-        .collect();
-    vec![Step {
-        key: "Mask",
-        obj: json!({ "channel": 0, "enable": i64::from(!want.is_empty()), "area": area }),
-        note: format!("Mask {} areas {want:?} (was {have:?})", want.len()),
-    }]
+    Ok(())
 }
 
-/// Motion sensitivity 0..100 -> MdAlarm newSens 1..50. Reolink reads a higher
-/// value as less sensitive: `device` multiplies its pixel-overlap threshold
-/// by `sensDef`, so 100 -> 1.
-fn md_sens(level: f64) -> i64 {
-    (51.0 - (level / 2.0).round()).clamp(1.0, 50.0) as i64
+/// Protect's masks are on the picture as shown, so they stay where they are
+/// in it when the picture turns, also if Protect doesn't send them again.
+fn turn_masks(was: Orientation, now: Orientation, e: &mut Edit) -> Result<()> {
+    let areas = private_mask::load(&e.data, was)?;
+    if !areas.is_empty() {
+        private_mask::store(&mut e.data, &areas, now)?;
+        e.notes.push(format!("areas {areas:?} (picture turned)"));
+    }
+    Ok(())
 }
 
-/// Motion zones -> MdAlarm.scope.table (a cell is on when its centre is
-/// inside a zone; row-major from the top left, as `cgiserver` maps it) and
-/// newSens (sensDef and every slot) from the most sensitive zone. No zone
-/// with an area: untouched.
-pub fn plan_motion(zs: &[MotionZone], cam: &Value) -> Vec<Step> {
+/// Motion sensitivity 0..100 -> Reolink's 50..1.
+fn md_sens(level: f64) -> MdSens {
+    MdSens((51.0 - (level / 2.0).round()).clamp(1.0, 50.0) as u32)
+}
+
+/// The area is every zone's, the sensitivity (the default and every schedule
+/// entry) the most sensitive zone's. No zone with an area: untouched.
+fn plan_motion(zs: &[MotionZone], e: &mut Edit) -> Result<()> {
     let polys: Vec<_> = zs
         .iter()
         .map(|z| &z.area)
         .filter(|a| a.len() >= 3)
         .collect();
     if polys.is_empty() {
-        return Vec::new();
+        return Ok(());
     }
-    let mut e = Edit::new("MdAlarm", cam);
-    e.set(&["scope", "table"], json!(rasterize(&polys, &[])));
+    e.set(&md::AREA, rasterize(&polys, &[]))?;
     if let Some(level) = max_of(zs.iter().filter_map(|z| z.sensitivity)) {
-        let s = json!(md_sens(level));
-        e.set(&["newSens", "sensDef"], s.clone());
-        let n = cam["newSens"]["sens"].as_array().map_or(0, Vec::len);
-        for i in 0..n {
-            e.set(
-                &["newSens", "sens", &i.to_string(), "sensitivity"],
-                s.clone(),
-            );
+        for field in [md::SENS_DEFAULT].iter().chain(&md::SENS) {
+            e.set(field, md_sens(level))?;
         }
     }
-    e.finish().into_iter().collect()
+    Ok(())
 }
 
-#[derive(Debug, PartialEq)]
-pub struct AiWant {
-    pub ai_type: &'static str,
-    pub area: String,
-    pub sensitivity: Option<i64>,
+struct AiWant {
+    family: &'static Family,
+    area: Grid,
+    sensitivity: Option<u32>,
 }
 
-/// `ai.cfg` `detect_type` bit for dog/cat (Protect's animal), as `device`'s
+/// `detect_type` bit for dog/cat (Protect's animal), as `device`'s
 /// `FUN_00027930` checks it.
 const AI_ANIMAL_BIT: u32 = 1 << 22;
 
-/// Reolink ai_type -> object type. Package is left alone.
-const AI_MAP: [(&str, ObjectType); 3] = [
-    ("people", ObjectType::Person),
-    ("vehicle", ObjectType::Vehicle),
-    ("dog_cat", ObjectType::Animal),
+fn plan_detect_type(zones: &[DetectZone], e: &mut Edit) -> Result<()> {
+    let animal = zones
+        .iter()
+        .any(|z| z.objects.contains(&ObjectType::Animal));
+    let others = ai_cfg::DETECT_TYPE.get(&e.data)? & !AI_ANIMAL_BIT;
+    let want = others | if animal { AI_ANIMAL_BIT } else { 0 };
+    e.set(&ai_cfg::DETECT_TYPE, want)?;
+    Ok(())
+}
+
+/// Package is left alone.
+const AI_FAMILIES: [(&Family, ObjectType); 3] = [
+    (&store::AI_PEOPLE, ObjectType::Person),
+    (&store::AI_VEHICLE, ObjectType::Vehicle),
+    (&store::AI_DOG_CAT, ObjectType::Animal),
 ];
 
 /// Per AI type: the union of the zones listing its object type minus every
 /// exclusion, and the highest of those zones' sensitivity (0..100, same
 /// direction). Types no zone lists are left alone.
-pub fn ai_wants(zones: &[DetectZone], exclude: &[Polygon]) -> Vec<AiWant> {
-    let off: Vec<_> = exclude.iter().collect();
-    AI_MAP
+fn ai_wants(zones: &[DetectZone], exclude: &[Polygon]) -> Vec<AiWant> {
+    AI_FAMILIES
         .iter()
-        .filter_map(|(ai, obj)| {
+        .filter_map(|(family, object)| {
             let mine: Vec<_> = zones
                 .iter()
-                .filter(|z| z.objects.iter().any(|o| o == obj))
+                .filter(|z| z.objects.contains(object))
                 .collect();
             if mine.is_empty() {
                 return None;
             }
             let on: Vec<_> = mine.iter().map(|z| &z.area).collect();
-            let sensitivity = max_of(mine.iter().filter_map(|z| z.sensitivity))
-                .map(|s| s.round().clamp(0.0, 100.0) as i64);
             Some(AiWant {
-                ai_type: ai,
-                area: rasterize(&on, &off),
-                sensitivity,
+                family,
+                area: rasterize(&on, exclude),
+                sensitivity: max_of(mine.iter().filter_map(|z| z.sensitivity))
+                    .map(|s| s.round().clamp(0.0, 100.0) as u32),
             })
         })
         .collect()
-}
-
-/// SetAiAlarm for one type when its area or sensitivity differs; the other
-/// fields (stay_time, target sizes) come from the camera's own.
-pub fn plan_ai(w: &AiWant, cam: &Value) -> Vec<Step> {
-    let mut e = Edit::new("AiAlarm", cam);
-    e.set(&["scope", "area"], json!(w.area));
-    if let Some(s) = w.sensitivity {
-        e.set(&["sensitivity"], json!(s));
-    }
-    e.finish().into_iter().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protect::settings as ps;
+    use serde_json::{json, Value};
 
-    // Protect's payloads, through the Protect side's parser, as the camera
-    // gets them.
-    fn isp(p: &Value, cam: &CamIsp) -> Vec<Step> {
-        plan_isp(&ps::image(p).unwrap_or_default(), cam)
+    // Protect's payloads (7.4.114's own, captured), through the Protect side's
+    // parser, as the camera gets them.
+
+    const UPRIGHT: Orientation = Orientation {
+        mirrored: false,
+        flipped: false,
+    };
+
+    fn blank(family: &'static Family) -> Edit {
+        Edit::new(family, vec![0; family.len])
     }
-    fn mask(p: &Value, cam: &Value) -> Vec<Step> {
-        plan_mask(&ps::masks(p).unwrap_or_default(), cam)
+
+    /// The same struct with nothing changed in it yet.
+    fn again(e: &Edit) -> Edit {
+        Edit::new(e.family, e.data.clone())
     }
-    fn osd(p: &Value, cam: &Value) -> Vec<Step> {
-        ps::overlay(p).map_or_else(Vec::new, |o| plan_osd(&o, cam))
+
+    fn cam<T: Stored>(e: &mut Edit, field: &Field<T>, v: T) {
+        field.put(&mut e.data, &v).unwrap();
     }
-    fn sound(p: &Value, led: &Value, audio: &Value, restore: u8) -> Vec<Step> {
-        ps::sound(p, restore).map_or_else(Vec::new, |s| plan_sound(&s, led, audio))
+
+    fn get<T: Stored>(e: &Edit, field: &Field<T>) -> T {
+        field.get(&e.data).unwrap()
     }
-    fn name(p: &Value, cam: &Value) -> Vec<Step> {
-        ps::name(p).map_or_else(Vec::new, |n| plan_name(&n, cam))
+
+    /// ISP_BASE and ISP_ADVANCE as the camera ships: levels in the middle,
+    /// everything else Auto or off.
+    fn cam_image() -> (Edit, Edit) {
+        let mut base = blank(&store::ISP_BASE);
+        for f in [
+            isp_base::BRIGHT,
+            isp_base::CONTRAST,
+            isp_base::SATURATION,
+            isp_base::SHARPEN,
+        ] {
+            cam(&mut base, &f, 128);
+        }
+        (base, blank(&store::ISP_ADVANCE))
     }
-    fn enc(p: &Value, cam: &Value) -> Vec<Step> {
-        ps::encoding(p).map_or_else(Vec::new, |e| {
-            plan_enc(&e, &cam["value"]["Enc"], &cam["range"]["Enc"][0])
-        })
+
+    fn image(p: &Value) -> (Edit, Edit) {
+        let (mut base, mut advance) = cam_image();
+        plan_image(&ps::image(p).unwrap_or_default(), &mut base, &mut advance).unwrap();
+        (base, advance)
     }
-    fn motion(p: &Value, cam: &Value) -> Vec<Step> {
-        ps::motion_zones(p).map_or_else(Vec::new, |z| plan_motion(&z, cam))
+
+    fn masks(p: &Value, e: &Edit) -> Edit {
+        let mut e = again(e);
+        plan_masks(&ps::masks(p).unwrap_or_default(), UPRIGHT, &mut e).unwrap();
+        e
     }
-    fn wants(p: &Value) -> Vec<AiWant> {
-        let (z, x) = ps::detect_zones(p);
-        ai_wants(&z, &x)
+
+    fn overlay(p: &Value, e: &Edit) -> Edit {
+        let mut e = again(e);
+        plan_overlay(&ps::overlay(p).unwrap(), &mut e).unwrap();
+        e
     }
+
+    fn encoding(p: &Value, e: &Edit) -> Edit {
+        let mut e = again(e);
+        plan_encoding(&ps::encoding(p).unwrap(), &mut e).unwrap();
+        e
+    }
+
+    fn motion(p: &Value, e: &Edit) -> Edit {
+        let mut e = again(e);
+        plan_motion(&ps::motion_zones(p).unwrap_or_default(), &mut e).unwrap();
+        e
+    }
+
     fn poly(coord: &[f64]) -> Polygon {
         coord.chunks(2).map(|c| (c[0], c[1])).collect()
-    }
-    // The stock cgiserver.cgi's answers (getall.out) and Protect 7.4.114's
-    // own payloads (captured).
-    fn cam_isp() -> CamIsp {
-        CamIsp {
-            isp: json!({"antiFlicker":"Off","backLight":"Off","channel":0,"dayNight":"Auto",
-                "mirroring":0,"rotation":0,"gain":{"max":62,"min":1}}),
-            ir: json!({"state":"Auto"}),
-            image: json!({"bright":128,"channel":0,"contrast":128,"hue":128,
-                "saturation":128,"sharpen":128}),
-        }
     }
 
     fn protect_isp() -> Value {
@@ -743,35 +599,51 @@ mod tests {
 
     #[test]
     fn masks_become_bounding_rectangles() {
-        let off = json!({"area":null,"channel":0,"enable":0});
+        let off = blank(&store::PRIVATE_MASK);
         // Protect's "no masks" against a camera without any: nothing to do.
-        assert!(mask(&protect_isp(), &off).is_empty());
+        assert!(masks(&protect_isp(), &off).notes.is_empty());
         let p = json!({"masks":{"color":[0,128,128],
             "7":{"update":false,"coord":[600,100,900,100,900,300,600,300,600,100]},
             "3":{"update":true,"coord":[100,200,400,250,300,600,100,200]}}});
-        let s = mask(&p, &off);
-        assert_eq!(s.len(), 1);
-        let m = &s[0].obj;
-        assert_eq!(m["enable"], 1);
+        let on = masks(&p, &off);
         // In zone-id order; a polygon becomes its bounding box.
+        let rects = [[100, 200, 300, 400], [600, 100, 300, 200]];
+        assert_eq!(private_mask::load(&on.data, UPRIGHT).unwrap(), rects);
         assert_eq!(
-            m["area"][0],
-            json!({"block":{"x":100,"y":200,"width":300,"height":400},
-                "screen":{"width":1000,"height":1000}})
+            on.notes,
+            ["areas [[100, 200, 300, 400], [600, 100, 300, 200]] (was [])"]
         );
-        assert_eq!(
-            m["area"][1]["block"],
-            json!({"x":600,"y":100,"width":300,"height":200})
-        );
-        // The camera already has them (at its own scale): nothing to do.
-        let cam = json!({"channel":0,"enable":1,"area":[
-            {"block":{"x":64,"y":96,"width":192,"height":192},"screen":{"width":640,"height":480}},
-            {"block":{"x":384,"y":48,"width":192,"height":96},"screen":{"width":640,"height":480}}]});
-        assert!(mask(&p, &cam).is_empty());
+        // The camera already has them, to a few thousandths: nothing to do.
+        assert!(masks(&p, &on).notes.is_empty());
+        let mut near = again(&on);
+        private_mask::store(&mut near.data, &[[102, 199, 300, 400], rects[1]], UPRIGHT).unwrap();
+        assert!(masks(&p, &near).notes.is_empty());
         // Protect removed them: masking goes off.
-        let s = mask(&protect_isp(), &cam);
-        assert_eq!(s[0].obj["enable"], 0);
-        assert_eq!(s[0].obj["area"], json!([]));
+        let none = masks(&protect_isp(), &on);
+        assert_eq!(none.notes.len(), 1);
+        assert!(private_mask::load(&none.data, UPRIGHT).unwrap().is_empty());
+    }
+
+    #[test]
+    fn masks_turn_with_the_picture() {
+        let mirrored = Orientation {
+            mirrored: true,
+            flipped: false,
+        };
+        let mut e = blank(&store::PRIVATE_MASK);
+        turn_masks(UPRIGHT, mirrored, &mut e).unwrap();
+        assert!(e.notes.is_empty(), "no masks: nothing to do");
+        let shown = [[100, 200, 300, 400]];
+        private_mask::store(&mut e.data, &shown, UPRIGHT).unwrap();
+        turn_masks(UPRIGHT, mirrored, &mut e).unwrap();
+        assert_eq!(e.notes.len(), 1);
+        assert_eq!(private_mask::load(&e.data, mirrored).unwrap(), shown);
+    }
+
+    #[test]
+    fn masks_to_the_edge_stay_in_the_picture() {
+        let m = poly(&[500.5, 0., 1000., 0., 1000., 999.5, 500.5, 999.5]);
+        assert_eq!(mask_rects(&[m]), [[501, 0, 499, 1000]]);
     }
 
     #[test]
@@ -781,74 +653,67 @@ mod tests {
             let x = i * 100;
             z.insert(i.to_string(), json!({"coord":[x,0,x+50,0,x+50,50,x,50]}));
         }
-        let s = mask(&json!({ "masks": z }), &json!({"enable":0}));
-        assert_eq!(s[0].obj["area"].as_array().unwrap().len(), MASK_AREAS);
-    }
-
-    fn param<'a>(s: &'a Step, key: &str, field: &str) -> &'a Value {
-        assert_eq!(s.key, key);
-        &s.obj[field]
+        let e = masks(&json!({ "masks": z }), &blank(&store::PRIVATE_MASK));
+        assert_eq!(private_mask::load(&e.data, UPRIGHT).unwrap().len(), 4);
     }
 
     #[test]
-    fn isp_equal_is_a_no_op() {
-        assert!(isp(&protect_isp(), &cam_isp()).is_empty());
-        assert!(isp(&json!({}), &cam_isp()).is_empty());
+    fn image_equal_is_a_no_op() {
+        for p in [protect_isp(), json!({})] {
+            let (base, advance) = image(&p);
+            assert!(base.notes.is_empty(), "{:?}", base.notes);
+            // The threshold isn't in it.
+            assert!(advance.notes.is_empty(), "{:?}", advance.notes);
+        }
     }
 
     #[test]
-    fn isp_modes() {
-        for (mode, ir, dn) in [
-            ("auto", None, None),
-            ("on", None, Some("Black&White")),
-            ("off", Some("Off"), Some("Color")),
-            ("autoFilterOnly", Some("Off"), None),
+    fn ir_modes() {
+        for (mode, ir, day_night) in [
+            ("auto", IrLights::AUTO, DayNight::AUTO),
+            ("on", IrLights::AUTO, DayNight::BLACK_WHITE),
+            ("off", IrLights::OFF, DayNight::COLOR),
+            ("autoFilterOnly", IrLights::OFF, DayNight::AUTO),
         ] {
-            let steps = isp(&json!({ "irLedMode": mode }), &cam_isp());
-            let find = |c| steps.iter().find(|s| s.key == c);
+            let (base, e) = image(&json!({ "irLedMode": mode }));
+            assert!(base.notes.is_empty());
+            assert_eq!(get(&e, &isp_advance::IR_LIGHTS), ir, "{mode}");
+            assert_eq!(get(&e, &isp_advance::DAY_NIGHT), day_night, "{mode}");
             assert_eq!(
-                find("IrLights").map(|s| param(s, "IrLights", "state").clone()),
-                ir.map(|v| json!(v)),
-                "{mode}"
-            );
-            assert_eq!(
-                find("Isp").map(|s| param(s, "Isp", "dayNight").clone()),
-                dn.map(|v| json!(v)),
-                "{mode}"
+                ir_mode_to_cam(ir_mode_from_cam(ir, day_night)),
+                (ir, day_night)
             );
         }
-        let off = isp(&json!({"irLedMode":"off"}), &cam_isp());
-        assert_eq!(off[0].note, "IrLights state Off (was Auto)");
-        assert_eq!(show(&json!("10".repeat(40))), "40/80 cells");
-    }
-
-    #[test]
-    fn isp_flip_mirror_and_image() {
-        let p = json!({"flip":1,"mirror":true,"brightness":70,"contrast":50,"sharpness":0});
-        let steps = isp(&p, &cam_isp());
-        let keys: Vec<_> = steps.iter().map(|s| s.key).collect();
-        assert_eq!(keys, ["Isp", "Image"]);
-        assert_eq!(param(&steps[0], "Isp", "rotation"), &json!(1));
-        assert_eq!(param(&steps[0], "Isp", "mirroring"), &json!(1));
-        // The rest of the object rides along.
-        assert_eq!(param(&steps[0], "Isp", "antiFlicker"), &json!("Off"));
-        assert_eq!(param(&steps[1], "Image", "bright"), &json!(179));
-        assert_eq!(param(&steps[1], "Image", "contrast"), &json!(128));
-        assert_eq!(param(&steps[1], "Image", "sharpen"), &json!(0));
-    }
-
-    #[test]
-    fn custom_night_threshold_maps_to_day_night_threshold() {
-        let steps = isp(
-            &json!({"icrSwitchMode":"sensitivity","icrCustomValue":7}),
-            &cam_isp(),
+        let (_, e) = image(&json!({"irLedMode":"off"}));
+        assert_eq!(
+            e.notes,
+            ["irLights Off (was Auto)", "dayNight Color (was Auto)"]
         );
-        let isp_step = steps.iter().find(|s| s.key == "Isp").unwrap();
-        assert_eq!(param(isp_step, "Isp", "dayNightThreshold"), &json!(30));
     }
 
     #[test]
-    fn night_threshold_round_trips() {
+    fn image_flip_mirror_and_levels() {
+        let p = json!({"flip":1,"mirror":true,"brightness":70,"contrast":50,"sharpness":0});
+        let (base, advance) = image(&p);
+        assert!(advance.notes.is_empty());
+        assert!(get(&base, &isp_base::ROTATION));
+        assert!(get(&base, &isp_base::MIRRORING));
+        assert_eq!(get(&base, &isp_base::BRIGHT), 179);
+        assert_eq!(get(&base, &isp_base::CONTRAST), 128);
+        assert_eq!(get(&base, &isp_base::SHARPEN), 0);
+        assert_eq!(base.notes.len(), 4);
+        let v = image_view(&base.data, &advance.data).unwrap();
+        assert_eq!(v.brightness, Some(70));
+        assert_eq!(v.contrast, Some(50));
+        assert_eq!((v.flip, v.mirror), (Some(true), Some(true)));
+        assert_eq!(v.ir, Some(IrMode::Auto));
+        assert_eq!(v.ir_threshold, Some(10));
+    }
+
+    #[test]
+    fn custom_night_threshold() {
+        let (_, e) = image(&json!({"icrSwitchMode":"sensitivity","icrCustomValue":7}));
+        assert_eq!(get(&e, &isp_advance::DAY_NIGHT_THRESHOLD), 30);
         for v in 0..=10 {
             assert_eq!(threshold_from_cam(threshold_to_cam(v)), v);
         }
@@ -857,227 +722,181 @@ mod tests {
     #[test]
     fn image_scale_round_trips() {
         for v in 0..=100 {
-            assert_eq!(i64::from(to_level(to_cam(v))), v);
+            assert_eq!(to_level(to_cam(v)), v);
         }
         assert_eq!(to_cam(50), 128);
         assert_eq!(to_level(128), 50);
         assert_eq!(to_cam(100), 255);
     }
 
-    #[test]
-    fn isp_view_reverses() {
-        let mut cam = cam_isp();
-        cam.ir = json!({"state":"Off"});
-        cam.image["bright"] = json!(255);
-        cam.isp["rotation"] = json!(1);
-        let v = isp_view(&cam);
-        assert_eq!(v.ir, Some(IrMode::FilterOnly));
-        assert_eq!(v.brightness, Some(100));
-        assert_eq!(v.contrast, Some(50));
-        assert_eq!(v.flip, Some(true));
-        assert_eq!(v.mirror, Some(false));
-        cam.isp["dayNight"] = json!("Color");
-        assert_eq!(isp_view(&cam).ir, Some(IrMode::Off));
-        cam.isp["dayNight"] = json!("Black&White");
-        assert_eq!(isp_view(&cam).ir, Some(IrMode::On));
-    }
-
-    fn cam_osd() -> Value {
-        json!({"bgcolor":0,"channel":0,"osdChannel":{"enable":1,"name":"Camera1","pos":"Lower Right"},
-            "osdTime":{"enable":1,"pos":"Top Center"},"watermark":1})
+    fn cam_osd() -> Edit {
+        let mut e = blank(&store::OSD);
+        cam(&mut e, &osd::NAME_ON, true);
+        cam(&mut e, &osd::NAME, Name::new("Camera1"));
+        cam(&mut e, &osd::NAME_POS, OsdPos::BOTTOM_RIGHT);
+        cam(&mut e, &osd::TIME_ON, true);
+        cam(&mut e, &osd::TIME_POS, OsdPos::TOP_CENTER);
+        cam(&mut e, &osd::WATERMARK, true);
+        e
     }
 
     #[test]
-    fn osd_from_protect() {
+    fn overlay_from_protect() {
         let p = json!({"_1":{"tag":"","enableDate":0,"enableLogo":1,"enableStreamerStatsLevel":0},
             "_2":{"tag":"x","enableDate":1},"datetimeFormat":"%Y-%m-%d  %r","overlayLocation":"topLeft"});
-        let steps = osd(&p, &cam_osd());
-        assert_eq!(steps.len(), 1);
-        let o = &steps[0].obj;
-        assert_eq!(o["osdTime"], json!({"enable":0,"pos":"Upper Left"}));
-        assert_eq!(
-            o["osdChannel"],
-            json!({"enable":0,"name":"Camera1","pos":"Upper Left"})
-        );
-        assert_eq!(o["watermark"], 1);
+        let e = overlay(&p, &cam_osd());
+        assert!(!get(&e, &osd::TIME_ON) && !get(&e, &osd::NAME_ON));
+        assert!(get(&e, &osd::WATERMARK));
+        assert_eq!(get(&e, &osd::TIME_POS), OsdPos::TOP_LEFT);
+        assert_eq!(get(&e, &osd::NAME_POS), OsdPos::TOP_LEFT);
         // A tag turns the name on; the name itself stays the device's, and
         // it goes beside the time (Top Center).
-        let mut cam = cam_osd();
-        cam["osdChannel"]["enable"] = json!(0);
-        let steps = osd(&json!({"_1":{"tag":"Front"}}), &cam);
-        assert_eq!(
-            steps[0].obj["osdChannel"],
-            json!({"enable":1,"name":"Camera1","pos":"Upper Right"})
-        );
-        // Equal is a no-op when the name and time are separated.
+        let mut c = cam_osd();
+        cam(&mut c, &osd::NAME_ON, false);
+        let e = overlay(&json!({"_1":{"tag":"Front"}}), &c);
+        assert!(get(&e, &osd::NAME_ON));
+        assert_eq!(get(&e, &osd::NAME), Name::new("Camera1"));
+        assert_eq!(get(&e, &osd::NAME_POS), OsdPos::TOP_RIGHT);
+        // Both on in one corner: the name moves to the center.
         let p = json!({"_1":{"tag":"Camera1","enableDate":1,"enableLogo":true},
             "overlayLocation":"bottomRight"});
-        let mut cam = cam_osd();
-        cam["osdTime"]["pos"] = json!("Lower Right");
-        cam["osdChannel"]["pos"] = json!("Bottom Center");
-        assert!(osd(&p, &cam).is_empty());
-        // Both on in one corner: the name moves to the center.
-        cam["osdChannel"]["pos"] = json!("Lower Right");
-        let steps = osd(&p, &cam);
-        assert_eq!(steps[0].obj["osdTime"]["pos"], "Lower Right");
-        assert_eq!(steps[0].obj["osdChannel"]["pos"], "Bottom Center");
+        let e = overlay(&p, &cam_osd());
+        assert_eq!(get(&e, &osd::TIME_POS), OsdPos::BOTTOM_RIGHT);
+        assert_eq!(get(&e, &osd::NAME_POS), OsdPos::BOTTOM_CENTER);
+        assert!(overlay(&p, &e).notes.is_empty());
         // The date off: the name goes back to the chosen corner.
-        cam["osdChannel"]["pos"] = json!("Bottom Center");
         let p = json!({"_1":{"tag":"Camera1","enableDate":0},"overlayLocation":"bottomRight"});
-        let steps = osd(&p, &cam);
-        assert_eq!(steps[0].obj["osdChannel"]["pos"], "Lower Right");
+        let e = overlay(&p, &e);
+        assert_eq!(get(&e, &osd::NAME_POS), OsdPos::BOTTOM_RIGHT);
+    }
+
+    /// The status light, the speaker's volume and whether the doorbell rings
+    /// after `p`, and how many of them changed.
+    fn sound(p: &Value, volume: u32, restore: u8) -> (DoorbellLight, u32, bool, usize) {
+        let (mut led, mut audio) = (blank(&store::POWER_LED), blank(&store::AUDIO_CUSTOM));
+        cam(&mut led, &power_led::DOORBELL_LIGHT, DoorbellLight::ON);
+        cam(&mut audio, &audio_custom::VOLUME, volume);
+        cam(&mut audio, &audio_custom::VISITOR_LOUDSPEAKER, true);
+        plan_sound(&ps::sound(p, restore).unwrap(), &mut led, &mut audio).unwrap();
+        (
+            get(&led, &power_led::DOORBELL_LIGHT),
+            get(&audio, &audio_custom::VOLUME),
+            get(&audio, &audio_custom::VISITOR_LOUDSPEAKER),
+            led.notes.len() + audio.notes.len(),
+        )
     }
 
     #[test]
     fn sound_and_led_parts() {
-        let led = json!({"channel":0,"eDoorbellLightState":"On","state":"On"});
-        let audio = json!({"visitorLoudspeaker":1,"volume":100});
-        // The real captured message.
+        const ON: DoorbellLight = DoorbellLight::ON;
         let p = json!({"ledFaceEnabled":1,"ledFaceAlwaysOnWhenManaged":1,"speakerEnabled":1,
             "systemSoundsEnabled":0,"speakerVolume":100,"welcomeType":"text","ringVolume":100});
-        assert!(sound(&p, &led, &audio, 100).is_empty());
-
-        let steps = sound(&json!({"ledFaceEnabled":0}), &led, &audio, 100);
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].key, "PowerLed");
-        assert_eq!(param(&steps[0], "PowerLed", "eDoorbellLightState"), "Off");
-        assert_eq!(param(&steps[0], "PowerLed", "state"), "On");
-
-        let steps = sound(
-            &json!({"speakerEnabled":0,"speakerVolume":80,"ringVolume":0}),
-            &led,
-            &audio,
-            100,
-        );
-        assert_eq!(steps[0].key, "AudioCfg");
-        assert_eq!(param(&steps[0], "AudioCfg", "volume"), 0);
-        assert_eq!(param(&steps[0], "AudioCfg", "visitorLoudspeaker"), 0);
-        let steps = sound(&json!({"speakerVolume":35}), &led, &audio, 100);
-        assert_eq!(param(&steps[0], "AudioCfg", "volume"), 35);
+        assert_eq!(sound(&p, 100, 100), (ON, 100, true, 0));
+        let p = json!({"ledFaceEnabled":0});
+        assert_eq!(sound(&p, 100, 100), (DoorbellLight::OFF, 100, true, 1));
+        let p = json!({"speakerEnabled":0,"speakerVolume":80,"ringVolume":0});
+        assert_eq!(sound(&p, 100, 100), (ON, 0, false, 2));
+        let p = json!({"speakerVolume":35});
+        assert_eq!(sound(&p, 100, 100), (ON, 35, true, 1));
     }
 
     #[test]
     fn speaker_enabled_restores_the_last_volume() {
-        let led = json!({"eDoorbellLightState":"On"});
-        let muted = json!({"visitorLoudspeaker":1,"volume":0});
-        let steps = sound(&json!({"speakerEnabled":1}), &led, &muted, 80);
-        assert_eq!(param(&steps[0], "AudioCfg", "volume"), 80);
+        let volume = |p| sound(&p, 0, 80).1;
+        assert_eq!(volume(json!({"speakerEnabled":1})), 80);
         // An explicit volume wins; nothing named leaves it alone.
-        let steps = sound(
-            &json!({"speakerEnabled":1,"speakerVolume":40}),
-            &led,
-            &muted,
-            80,
-        );
-        assert_eq!(param(&steps[0], "AudioCfg", "volume"), 40);
-        assert!(sound(&json!({"ringVolume":100}), &led, &muted, 80).is_empty());
+        assert_eq!(volume(json!({"speakerEnabled":1,"speakerVolume":40})), 40);
+        assert_eq!(volume(json!({"ringVolume":100})), 0);
+    }
+
+    fn cam_enc() -> Edit {
+        let mut e = blank(&store::ENC);
+        for (s, fps, kbps) in [(enc::MAIN, 20, 4096), (enc::SUB, 10, 256)] {
+            cam(&mut e, &s.frame_rate, fps);
+            cam(&mut e, &s.bit_rate, kbps);
+            cam(&mut e, &s.audio, true);
+        }
+        e
     }
 
     #[test]
-    fn device_name() {
-        let cam = json!({"name":"Reolink Video Doorbell WiFi"});
-        let s = name(&json!({"name":"G4 Doorbell"}), &cam);
-        assert_eq!(s[0].obj, json!({"name":"G4 Doorbell"}));
-        assert!(name(&json!({"timezone":"America/Denver"}), &cam).is_empty());
-        assert!(name(&json!({"name":"Reolink Video Doorbell WiFi"}), &cam).is_empty());
-        let s = name(&json!({"name":"b".repeat(50)}), &cam);
-        assert_eq!(s[0].obj["name"], "b".repeat(31));
-    }
-
-    fn cam_enc() -> Value {
-        json!({"value":{"Enc":{"audio":1,"channel":0,
-            "mainStream":{"bitRate":4096,"frameRate":20,"gop":2,"height":1920,"width":2560},
-            "subStream":{"bitRate":256,"frameRate":10,"gop":4,"height":480,"width":640}}},
-          "range":{"Enc":[{"mainStream":{"bitRate":[1024,1536,2048,3072,4096,5120,6144],
-              "frameRate":[20,18,16,15,12,10,8,6,4,2]},
-            "subStream":{"bitRate":[64,128,160,192,256,384,512],"frameRate":[15,10,7,4]}}]}})
-    }
-
-    #[test]
-    fn enc_snaps_to_allowed_values() {
+    fn encoding_snaps_to_allowed_values() {
         let p = json!({"video":{"video1":{"fps":15,"bitRateVbrMax":5_000_000},
             "video2":{"fps":12,"bitRateVbrMax":300_000},"video3":{"fps":5,"bitRateVbrMax":1}}});
-        let s = enc(&p, &cam_enc());
-        assert_eq!(s.len(), 1);
-        let e = &s[0].obj;
-        assert_eq!(e["mainStream"]["bitRate"], 5120);
-        assert_eq!(e["mainStream"]["frameRate"], 15);
-        assert_eq!(e["subStream"]["frameRate"], 10);
-        assert_eq!(e["subStream"]["bitRate"], 256);
-        assert_eq!(e["audio"], 1);
-        // Snapped to what it has already: no SetEnc.
+        let e = encoding(&p, &cam_enc());
+        assert_eq!(get(&e, &enc::MAIN.bit_rate), 5120);
+        assert_eq!(get(&e, &enc::MAIN.frame_rate), 15);
+        assert_eq!(get(&e, &enc::SUB.frame_rate), 10);
+        assert_eq!(get(&e, &enc::SUB.bit_rate), 256);
+        assert_eq!(e.notes.len(), 2);
+        // Snapped to what it has already: nothing to set.
         let p = json!({"video":{"video1":{"fps":21,"bitRateVbrMax":4_000_000},
             "video2":{"fps":9,"bitRateVbrMax":256_000}}});
-        assert!(enc(&p, &cam_enc()).is_empty());
+        assert!(encoding(&p, &cam_enc()).notes.is_empty());
         let p = json!({"video":{"video1":{"fps":20},"video2":{"fps":10}}});
-        let e = &enc(&p, &cam_enc())[0].obj;
-        assert_eq!(e["mainStream"]["bitRate"], 4096);
-        assert_eq!(e["subStream"]["bitRate"], 512, "Protect doesn't choose it");
+        let e = encoding(&p, &cam_enc());
+        assert_eq!(get(&e, &enc::MAIN.bit_rate), 4096);
+        assert_eq!(
+            get(&e, &enc::SUB.bit_rate),
+            512,
+            "Protect doesn't choose it"
+        );
     }
 
     #[test]
-    fn enc_audio_volume() {
-        let s = enc(&json!({"audio":{"bitRate":64000,"volume":0}}), &cam_enc());
-        assert_eq!(s[0].obj["audio"], 0);
-        assert!(enc(&json!({"audio":{"bitRate":64000,"volume":100}}), &cam_enc()).is_empty());
+    fn encoding_audio() {
+        let p = json!({"audio":{"bitRate":64000,"volume":0}});
+        let e = encoding(&p, &cam_enc());
+        assert!(!get(&e, &enc::MAIN.audio) && !get(&e, &enc::SUB.audio));
+        let p = json!({"audio":{"bitRate":64000,"volume":100}});
+        assert!(encoding(&p, &cam_enc()).notes.is_empty());
     }
 
     #[test]
     fn snap_ties_go_low() {
-        assert_eq!(snap(&json!([15, 10, 7, 4]), 12), Some(10));
-        assert_eq!(snap(&json!([15, 10, 7, 4]), 13), Some(15));
-        assert_eq!(snap(&json!([15, 10]), 12), Some(10)); // 2 and 3 apart
-        assert_eq!(snap(&json!([10, 14]), 12), Some(10)); // tie
-        assert_eq!(snap(&json!("x"), 12), None);
+        assert_eq!(snap(&[15, 10, 7, 4], 12), Some(10));
+        assert_eq!(snap(&[15, 10, 7, 4], 13), Some(15));
+        assert_eq!(snap(&[10, 14], 12), Some(10)); // tie
+        assert_eq!(snap(&[], 12), None);
     }
 
     #[test]
     fn full_frame_and_half_zones() {
         let full = poly(&[0., 0., 1000., 0., 1000., 1000., 0., 1000.]);
-        let t = rasterize(&[&full], &[]);
-        assert_eq!(t.len(), 4800);
-        assert_eq!(t.matches('1').count(), 4800);
-
+        assert_eq!(rasterize(&[&full], &[]), Grid::new(|_, _| true));
         let left = poly(&[0., 0., 500., 0., 500., 1000., 0., 1000.]);
-        let t = rasterize(&[&left], &[]);
-        assert_eq!(t.matches('1').count(), 40 * 60);
-        for row in t.as_bytes().chunks(80) {
-            assert!(row[..40].iter().all(|c| *c == b'1'));
-            assert!(row[40..].iter().all(|c| *c == b'0'));
-        }
-        // Subtract a top strip.
+        assert_eq!(rasterize(&[&left], &[]), Grid::new(|c, _| c < 40));
+        // Subtract a top strip: rows 0..=5 have their centre above 100.
         let top = poly(&[0., 0., 1000., 0., 1000., 100., 0., 100.]);
-        let t = rasterize(&[&full], &[&top]);
-        assert_eq!(t.matches('0').count(), 80 * 6); // rows 0..=5 centre < 100
-    }
-
-    fn cam_md() -> Value {
-        json!({"channel":0,"newSens":{"sens":[{"id":0,"sensitivity":10},{"id":1,"sensitivity":10}],
-            "sensDef":10},"scope":{"cols":80,"rows":60,"table":"0".repeat(4800)},"useNewSens":1})
+        assert_eq!(rasterize(&[&full], &[top]), Grid::new(|_, r| r > 5));
     }
 
     #[test]
     fn motion_zone_and_sensitivity() {
-        assert_eq!(md_sens(50.0), 26);
-        assert_eq!(md_sens(100.0), 1);
-        assert_eq!(md_sens(0.0), 50);
+        assert_eq!(md_sens(50.0), MdSens(26));
+        assert_eq!(md_sens(100.0), MdSens(1));
+        assert_eq!(md_sens(0.0), MdSens(50));
         // The captured message: full frame, level 50.
         let p = json!({"enable":false,"zones":{"1":{"coord":[0,0,1000,0,1000,1000,0,1000],
             "level":50,"triggerLight":true}}});
-        let s = motion(&p, &cam_md());
-        assert_eq!(s.len(), 1);
-        let m = &s[0].obj;
-        assert_eq!(m["scope"]["table"].as_str().unwrap(), "1".repeat(4800));
-        assert_eq!(m["newSens"]["sensDef"], 26);
-        assert_eq!(m["newSens"]["sens"][1]["sensitivity"], 26);
-        assert_eq!(m["useNewSens"], 1);
+        let e = motion(&p, &blank(&store::MD));
+        assert_eq!(get(&e, &md::AREA).on(), 4800);
+        for f in [md::SENS_DEFAULT].iter().chain(&md::SENS) {
+            assert_eq!(get(&e, f), MdSens(26));
+        }
+        assert_eq!(e.notes[0], "area 4800/4800 cells (was 0/4800 cells)");
         // Already there: nothing to set.
-        let mut cam = cam_md();
-        cam["scope"]["table"] = json!("1".repeat(4800));
-        cam["newSens"] = json!({"sens":[{"id":0,"sensitivity":26}],"sensDef":26});
-        assert!(motion(&p, &cam).is_empty());
+        assert!(motion(&p, &e).notes.is_empty());
         // No zones: motion untouched.
-        assert!(motion(&json!({"zones":{}}), &cam_md()).is_empty());
+        assert!(motion(&json!({"zones":{}}), &e).notes.is_empty());
+    }
+
+    fn wants(p: &Value) -> Vec<(&'static str, Grid, Option<u32>)> {
+        let (zones, exclude) = ps::detect_zones(p);
+        ai_wants(&zones, &exclude)
+            .into_iter()
+            .map(|w| (w.family.name, w.area, w.sensitivity))
+            .collect()
     }
 
     #[test]
@@ -1085,21 +904,11 @@ mod tests {
         // The captured message: one full-frame zone for person, vehicle, animal.
         let p = json!({"zones":{"1":{"coord":[0,0,1000,0,1000,1000,0,1000],"sensitivity":50,
             "objectTypes":["person","vehicle","animal"]}},"excludeZones":{}});
-        let w = wants(&p);
-        let types: Vec<_> = w.iter().map(|w| w.ai_type).collect();
-        assert_eq!(types, ["people", "vehicle", "dog_cat"]);
-        assert!(w.iter().all(|w| w.area == "1".repeat(4800)));
-        assert!(w.iter().all(|w| w.sensitivity == Some(50)));
-
-        let cam = json!({"ai_type":"people","channel":0,"max_target_height":0.0,
-            "scope":{"area":"1".repeat(4800),"cols":80,"rows":60},"sensitivity":60,"stay_time":3});
-        let s = plan_ai(&w[0], &cam);
-        assert_eq!(s[0].key, "AiAlarm");
-        assert_eq!(s[0].obj["sensitivity"], 50);
-        assert_eq!(s[0].obj["stay_time"], 3);
-        let mut same = cam.clone();
-        same["sensitivity"] = json!(50);
-        assert!(plan_ai(&w[0], &same).is_empty());
+        let full = || Grid::new(|_, _| true);
+        assert_eq!(
+            wants(&p),
+            ["AI_PEOPLE", "AI_VEHICLE", "AI_DOG_CAT"].map(|f| (f, full(), Some(50)))
+        );
     }
 
     #[test]
@@ -1109,13 +918,27 @@ mod tests {
                 "1":{"coord":[0,0,500,0,500,1000,0,1000],"sensitivity":30,"objectTypes":["person"]},
                 "2":{"coord":[500,0,1000,0,1000,1000,500,1000],"sensitivity":80,"objectTypes":["person","animal"]}},
             "excludeZones":{"1":{"coord":[0,0,1000,0,1000,500,0,500]}}});
-        let w = wants(&p);
-        assert_eq!(w.len(), 2); // no vehicle zone: left alone
-        assert_eq!(w[0].ai_type, "people");
-        assert_eq!(w[0].sensitivity, Some(80));
-        assert_eq!(w[0].area.matches('1').count(), 80 * 30); // lower half only
-        assert_eq!(w[1].ai_type, "dog_cat");
-        assert_eq!(w[1].sensitivity, Some(80));
-        assert!(w[0].area.starts_with(&"0".repeat(80 * 30)));
+        assert_eq!(
+            wants(&p),
+            [
+                // No vehicle zone: left alone.
+                ("AI_PEOPLE", Grid::new(|_, r| r >= 30), Some(80)),
+                ("AI_DOG_CAT", Grid::new(|c, r| c >= 40 && r >= 30), Some(80)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_animal_bit_leaves_the_others() {
+        let zone = |types: Value| {
+            let p = json!({"zones":{"1":{"coord":[0,0,1000,0,1000,1000],"objectTypes":types}}});
+            ps::detect_zones(&p).0
+        };
+        let mut e = blank(&store::AI_CFG);
+        cam(&mut e, &ai_cfg::DETECT_TYPE, 0xc0000);
+        plan_detect_type(&zone(json!(["animal"])), &mut e).unwrap();
+        assert_eq!(e.notes, ["detect_type 4980736 (was 786432)"]);
+        plan_detect_type(&zone(json!(["person"])), &mut e).unwrap();
+        assert_eq!(get(&e, &ai_cfg::DETECT_TYPE), 0xc0000);
     }
 }

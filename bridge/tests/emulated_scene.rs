@@ -411,12 +411,12 @@ async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
         &emu,
         "animal detection enabled over the bus",
         Duration::from_secs(30),
-        |l| l.contains("reolink: set AiCfg detect_type 4980736"),
+        |l| l.contains("reolink: set AI_CFG detect_type 4980736"),
     );
     println!(
         "{}",
         log.lines()
-            .find(|l| l.contains("reolink: set AiCfg detect_type"))
+            .find(|l| l.contains("reolink: set AI_CFG detect_type"))
             .unwrap_or("")
     );
 

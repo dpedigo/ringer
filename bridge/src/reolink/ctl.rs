@@ -11,7 +11,7 @@
 //!   `error <message>`.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::future::Future;
 use std::path::Path;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -21,8 +21,8 @@ use tokio::sync::mpsc;
 use super::bus::Bus;
 use super::chime;
 use super::config::{self, wait_connected};
-use super::store;
 use super::upgrade;
+use super::view;
 
 pub const DEFAULT_CTL_SOCKET: &str = "/mnt/tmp/ringer/ctl.sock";
 
@@ -40,7 +40,7 @@ pub struct BridgeArgs {
 }
 
 /// `ringer store-get [--bus /dev/ROUT] [--ctl-socket ...] KEY...`: read
-/// the camera's bus config store (`store::get`) and print each object as JSON.
+/// the camera's bus config store (`view.rs`) and print each object as JSON.
 #[derive(clap::Args, Debug)]
 pub struct StoreGetArgs {
     #[command(flatten)]
@@ -63,7 +63,7 @@ pub async fn store_get(args: StoreGetArgs) -> Result<Vec<Value>> {
             direct = Some(config::connect(&args.bridge.bus, config::BUS_WAIT).await?);
         }
         let bus = direct.as_ref().unwrap();
-        values.push(store::get(bus, key, &json!({})).await?);
+        values.push(view::get(bus, key).await?);
     }
     Ok(values)
 }
@@ -186,7 +186,7 @@ async fn handle_ctl(stream: UnixStream, bus: Bus) -> Result<()> {
 async fn store_get_request(bus: &Bus, key: &str) -> Result<String> {
     ensure!(!key.is_empty(), "expected: store-get <key>");
     wait_connected(bus).await?;
-    Ok(store::get(bus, key, &json!({})).await?.to_string())
+    Ok(view::get(bus, key).await?.to_string())
 }
 
 async fn chime_request(bus: &Bus, args: &str, w: &mut OwnedWriteHalf) -> Result<String> {

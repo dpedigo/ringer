@@ -45,7 +45,7 @@ use generic::Generic;
 use protect::hello::{self, Model};
 use protect::state::State;
 use protect::{adopt, events, session, tls};
-use reolink::{store, Device};
+use reolink::{info, Device};
 
 /// The name Protect sees when neither --name nor the camera supplies one.
 const DEFAULT_NAME: &str = "Ringer";
@@ -186,7 +186,7 @@ fn resolve_model(a: &Args) -> Result<&'static Model> {
     let (preset, why) = match &a.preset {
         Some(p) => (p.as_str(), "--preset"),
         None if a.reolink_bus.is_none() => ("g5pro", "test pattern (no --reolink-bus)"),
-        None if store::dvr_is_doorbell() => (
+        None if info::dvr_is_doorbell() => (
             "g4doorbell",
             "the camera's /mnt/app/dvr.xml has support_doorbell=\"1\"",
         ),

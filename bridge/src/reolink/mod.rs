@@ -14,6 +14,8 @@ pub mod bus;
 pub mod chime;
 pub mod config;
 pub mod ctl;
+pub mod fields;
+pub mod info;
 pub mod le;
 pub mod mac;
 pub mod paths;
@@ -27,6 +29,7 @@ pub mod store;
 pub mod streambuf;
 pub mod timezone;
 pub mod upgrade;
+pub mod view;
 pub mod wifi;
 
 mod device;

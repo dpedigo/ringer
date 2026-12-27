@@ -88,7 +88,8 @@ fn patch_record_mode(b: &mut [u8], mode: RecordMode) -> Result<()> {
 /// Set Reolink's recording mode from Protect's Internal Storage Manage. An
 /// unchanged schedule isn't written again.
 pub async fn set_record_mode(bus: &Bus, mode: RecordMode) -> Result<()> {
-    store::edit(bus, &store::REC_TASK, |b| patch_record_mode(b, mode)).await
+    store::edit(bus, &store::REC_TASK, |b| patch_record_mode(b, mode)).await?;
+    Ok(())
 }
 
 /// `MSG_STG_FORMAT`: 72 bytes `{u32 count, [u32 id, u32 fs_type] x 8}`.

@@ -290,7 +290,7 @@ pub trait Camera: Send + Sync + 'static {
     }
 
     /// A watch for the SD card state, changed whenever [`Camera::sd_card`]
-    /// changes. Default: none; the session then checks every 2 s.
+    /// changes. Default: none, for a camera whose card never changes.
     fn sd_card_watch(&self) -> Option<tokio::sync::watch::Receiver<Option<SdCard>>> {
         None
     }

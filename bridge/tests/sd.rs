@@ -6,15 +6,18 @@
 
 use ringer::camera::{Camera, Capabilities, Event, Recording, SdCard, TalkSink, VideoSource};
 use ringer::protect::tls;
+use ringer::reolink::bus::fake_router;
+use ringer::reolink::le;
 use ringer::reolink::timezone::TimeZone;
 use ringer::Args;
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::watch;
 
 mod common;
 
@@ -382,13 +385,13 @@ async fn upload_skips_deleted_recordings() {
 }
 
 struct ToggleCam {
-    sd: Arc<AtomicBool>,
+    sd: watch::Sender<Option<SdCard>>,
 }
 
 impl Camera for ToggleCam {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            sd_card: self.sd.load(Ordering::SeqCst),
+            sd_card: self.sd.borrow().is_some(),
             ..Capabilities::default()
         }
     }
@@ -406,12 +409,10 @@ impl Camera for ToggleCam {
         None
     }
     fn sd_card(&self) -> Option<SdCard> {
-        self.sd.load(Ordering::SeqCst).then(|| SdCard {
-            mount_point: "/mnt/sda".into(),
-            serial: "TOGGLE".into(),
-            size: 1,
-            used: 0,
-        })
+        self.sd.borrow().clone()
+    }
+    fn sd_card_watch(&self) -> Option<watch::Receiver<Option<SdCard>>> {
+        Some(self.sd.subscribe())
     }
 }
 
@@ -442,7 +443,7 @@ async fn sd_hotplug_sends_feature_flags_update() {
     .unwrap();
     let bridge =
         ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    let sd = Arc::new(AtomicBool::new(false));
+    let sd = watch::Sender::new(None);
     let cam = ToggleCam { sd: sd.clone() };
     let protect_side = async {
         let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -453,7 +454,12 @@ async fn sd_hotplug_sends_feature_flags_update() {
             false
         );
 
-        sd.store(true, Ordering::SeqCst);
+        sd.send_replace(Some(SdCard {
+            mount_point: "/mnt/sda".into(),
+            serial: "TOGGLE".into(),
+            size: 1,
+            used: 0,
+        }));
         let added = c
             .recv_where("EventFeatureFlagsUpdated", |m| {
                 m["functionName"] == "EventFeatureFlagsUpdated"
@@ -466,7 +472,7 @@ async fn sd_hotplug_sends_feature_flags_update() {
         assert_eq!(added["payload"]["hotplug"]["sd"]["attached"], true);
         assert_eq!(added["payload"]["storage"]["sdSlotCount"], 1);
 
-        sd.store(false, Ordering::SeqCst);
+        sd.send_replace(None);
         let removed = c
             .recv_where("EventFeatureFlagsUpdated", |m| {
                 m["functionName"] == "EventFeatureFlagsUpdated"
@@ -482,190 +488,25 @@ async fn sd_hotplug_sends_feature_flags_update() {
     }
 }
 
-/// A minimal stand-in for the stock router and `recorder`'s STG_ module:
-/// registers module 144, answers `MSG_STG_INFO_GET` (21101) with the current
-/// card state, records how many times it was asked, and broadcasts
-/// `MSG_STG_MOUNT_INFO_NOTIFY` (21106) on request.
-mod fake_router {
-    use ringer::reolink::bus::Frame;
-    use ringer::reolink::le::u32_at as word;
-    use std::io;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::Arc;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::unix::OwnedReadHalf;
-    use tokio::net::UnixListener;
-    use tokio::sync::mpsc;
+/// `recorder`'s STG_ module, and its broadcast that the card changed.
+const STG: u32 = 125;
+const MSG_STG_INFO_GET: u32 = 21101;
+const MSG_STG_MOUNT_INFO_NOTIFY: u32 = 21106;
 
-    const MAGIC: u32 = 0xa5f32c6d;
-    const HEADER: usize = 36;
-    const ME: u32 = 144;
-    const STG: u32 = 125;
-    const MSG_APP_REG: u32 = 2;
-    const MSG_APP_HB: u32 = 5;
-    const MSG_STG_INFO_GET: u32 = 21101;
-    const MSG_STG_MOUNT_INFO_NOTIFY: u32 = 21106;
-
-    #[derive(Default)]
-    pub struct State {
-        pub queries: AtomicU64,
-        pub mounted: AtomicBool,
-    }
-
-    async fn read_frame(r: &mut OwnedReadHalf) -> io::Result<Frame> {
-        let mut h = [0u8; HEADER];
-        r.read_exact(&mut h).await?;
-        let body_len = word(&h, 32) as usize;
-        let mut body = vec![0u8; body_len];
-        r.read_exact(&mut body).await?;
-        let len = (word(&body, 16) as usize).min(body.len().saturating_sub(20));
-        Ok(Frame {
-            seq: word(&h, 4),
-            flag: word(&h, 12),
-            from: word(&h, 16),
-            to: word(&h, 20),
-            is_ack: word(&h, 24) == 1,
-            ret: word(&h, 28) as i32,
-            msg: word(&body, 0),
-            mask: u64::from_le_bytes(body[8..16].try_into().unwrap()),
-            data: body[20..20 + len].to_vec(),
-        })
-    }
-
-    async fn write_frame(w: &mut tokio::net::unix::OwnedWriteHalf, f: &Frame) -> io::Result<()> {
-        let body_len = 24 + f.data.len();
-        let mut b = Vec::with_capacity(HEADER + body_len);
-        for w in [
-            MAGIC,
-            f.seq,
-            0,
-            f.flag,
-            f.from,
-            f.to,
-            u32::from(f.is_ack),
-            f.ret as u32,
-            body_len as u32,
-        ] {
-            b.extend_from_slice(&w.to_le_bytes());
-        }
-        b.extend_from_slice(&f.msg.to_le_bytes());
-        b.extend_from_slice(&[0; 4]);
-        b.extend_from_slice(&f.mask.to_le_bytes());
-        b.extend_from_slice(&(f.data.len() as u32).to_le_bytes());
-        b.extend_from_slice(&f.data);
-        b.resize(HEADER + body_len, 0);
-        w.write_all(&b).await
-    }
-
-    async fn send_ack(
-        w: &mut tokio::net::unix::OwnedWriteHalf,
-        req: &Frame,
-        ret: i32,
-        data: Vec<u8>,
-    ) -> io::Result<()> {
-        let ack = Frame {
-            seq: req.seq,
-            flag: 0,
-            from: 0,
-            to: 0,
-            is_ack: true,
-            ret,
-            msg: req.msg,
-            mask: req.mask,
-            data,
-        };
-        write_frame(w, &ack).await
-    }
-
-    /// A 2696-byte `MSG_STG_INFO_GET` reply: mounted card or no card.
-    fn stg_reply(mounted: bool) -> Vec<u8> {
-        let mut d = vec![0u8; 0xa88];
-        if !mounted {
-            return d;
-        }
-        let put = |d: &mut Vec<u8>, at: usize, v: u32| {
-            d[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        };
-        put(&mut d, 0, 1); // count
-        put(&mut d, 0x30, 1); // formatted
-        put(&mut d, 0x34, 1); // mounted
-        let size: u64 = 1024 * 1024 * 1024;
-        let free: u64 = size / 2;
+/// A 2696-byte `MSG_STG_INFO_GET` reply: a mounted card, or none.
+fn stg_reply(mounted: bool) -> Vec<u8> {
+    let mut d = vec![0u8; 0xa88];
+    if mounted {
+        let size = 1024 * 1024 * 1024u64;
         d[0x20..0x28].copy_from_slice(&size.to_le_bytes());
-        d[0x28..0x30].copy_from_slice(&free.to_le_bytes());
-        d
-    }
-
-    pub async fn serve(
-        listener: UnixListener,
-        state: Arc<State>,
-        mut broadcasts: mpsc::UnboundedReceiver<(u32, u32)>,
-    ) {
-        let (s, _) = listener.accept().await.unwrap();
-        let (mut r, mut w) = s.into_split();
-        let hb = read_frame(&mut r).await.unwrap();
-        assert_eq!(hb.msg, MSG_APP_HB);
-        send_ack(&mut w, &hb, -1, Vec::new()).await.unwrap();
-        let reg = read_frame(&mut r).await.unwrap();
-        assert_eq!(reg.msg, MSG_APP_REG);
-        assert_eq!(word(&reg.data, 4), ME);
-        let n = word(&reg.data, 20) as usize;
-        let wanted: Vec<u32> = (0..n).map(|i| word(&reg.data, 24 + i * 24)).collect();
-        assert!(wanted.contains(&MSG_STG_MOUNT_INFO_NOTIFY), "{wanted:?}");
-        send_ack(&mut w, &reg, 0, Vec::new()).await.unwrap();
-
-        let (frames_tx, mut frames) = mpsc::channel::<io::Result<Frame>>(64);
-        let reader = tokio::spawn(async move {
-            loop {
-                let f = read_frame(&mut r).await;
-                let failed = f.is_err();
-                if frames_tx.send(f).await.is_err() || failed {
-                    return;
-                }
-            }
-        });
-        loop {
-            tokio::select! {
-                f = frames.recv() => {
-                    let Some(f) = f else { break };
-                    let f = f.unwrap();
-                    if f.flag != 2 {
-                        continue;
-                    }
-                    if f.to == STG && f.msg == MSG_STG_INFO_GET {
-                        state.queries.fetch_add(1, Ordering::SeqCst);
-                        let data = stg_reply(state.mounted.load(Ordering::SeqCst));
-                        send_ack(&mut w, &f, 0, data).await.unwrap();
-                    } else {
-                        send_ack(&mut w, &f, -1, Vec::new()).await.unwrap();
-                    }
-                }
-                Some((mounted, count)) = broadcasts.recv() => {
-                    let mut data = Vec::with_capacity(8);
-                    data.extend_from_slice(&mounted.to_le_bytes());
-                    data.extend_from_slice(&count.to_le_bytes());
-                    let f = Frame {
-                        seq: u32::MAX,
-                        flag: 0,
-                        from: STG,
-                        to: ME,
-                        is_ack: false,
-                        ret: 0,
-                        msg: MSG_STG_MOUNT_INFO_NOTIFY,
-                        mask: u64::MAX,
-                        data,
-                    };
-                    write_frame(&mut w, &f).await.unwrap();
-                }
-            }
+        // Free.
+        d[0x28..0x30].copy_from_slice(&(size / 2).to_le_bytes());
+        // Count, formatted, mounted.
+        for at in [0, 0x30, 0x34] {
+            le::put(&mut d, at, 1).unwrap();
         }
-        reader.abort();
     }
-
-    pub fn sock(dir: &std::path::Path) -> PathBuf {
-        dir.join("ROUT")
-    }
+    d
 }
 
 #[tokio::test]
@@ -675,13 +516,18 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let state_file = dir.join("state.json");
-    let sock = fake_router::sock(&dir);
-    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-    let state = Arc::new(fake_router::State::default());
-    let (bc_tx, bc_rx) = tokio::sync::mpsc::unbounded_channel();
-    let router_state = state.clone();
-    let router = tokio::spawn(async move {
-        fake_router::serve(listener, router_state, bc_rx).await;
+    let sock = dir.join("ROUT");
+    let queries = Arc::new(AtomicU64::new(0));
+    let mounted = Arc::new(AtomicBool::new(false));
+    let (asked, card) = (queries.clone(), mounted.clone());
+    let broadcasts = fake_router::spawn(&sock, move |to, msg, _| {
+        let reply = if (to, msg) == (STG, MSG_STG_INFO_GET) {
+            asked.fetch_add(1, Ordering::SeqCst);
+            (0, stg_reply(card.load(Ordering::SeqCst)))
+        } else {
+            (-1, Vec::new())
+        };
+        std::future::ready(Some(reply))
     });
 
     let protect = common::FakeProtect::bind().await;
@@ -714,17 +560,24 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
         let hello = c.recv("ubnt_avclient_hello").await;
         assert_eq!(hello["payload"]["features"]["edgeRecording"], false);
         common::step("the initial card query", async {
-            while state.queries.load(Ordering::SeqCst) < 1 {
+            while queries.load(Ordering::SeqCst) < 1 {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
         .await;
-        assert_eq!(state.queries.load(Ordering::SeqCst), 1);
+        assert_eq!(queries.load(Ordering::SeqCst), 1);
 
         // The card is mounted: the firmware broadcasts 21106, the bridge
         // queries 21101 once and tells Protect its feature flags changed.
-        state.mounted.store(true, Ordering::SeqCst);
-        bc_tx.send((1, 1)).unwrap();
+        mounted.store(true, Ordering::SeqCst);
+        let change = le::words(&[1, 1], 8);
+        broadcasts
+            .send(fake_router::broadcast(
+                STG,
+                MSG_STG_MOUNT_INFO_NOTIFY,
+                change,
+            ))
+            .unwrap();
         let updated = c
             .recv_where("EventFeatureFlagsUpdated", |m| {
                 m["functionName"] == "EventFeatureFlagsUpdated"
@@ -733,12 +586,12 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
         assert_eq!(updated["payload"]["edgeRecording"], true);
         assert_eq!(updated["payload"]["hasEdgeRecording"], true);
         assert_eq!(updated["payload"]["hotplug"]["sdCardAttached"], true);
-        assert_eq!(state.queries.load(Ordering::SeqCst), 2);
+        assert_eq!(queries.load(Ordering::SeqCst), 2);
 
         // No timer poll: longer than 2 s, still 2 queries.
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         assert_eq!(
-            state.queries.load(Ordering::SeqCst),
+            queries.load(Ordering::SeqCst),
             2,
             "MSG_STG_INFO_GET must not be polled"
         );
@@ -748,7 +601,6 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
         r = task => panic!("the bridge stopped: {r:?}"),
         _ = protect_side => {}
     }
-    router.abort();
 }
 
 #[tokio::test]

@@ -346,6 +346,7 @@ struct Inner {
     card_changed: watch::Sender<()>,
     /// How often we heartbeat the router, in ms (10 s; shorter in tests).
     heartbeat_ms: AtomicU64,
+    chime_locks: super::chime::Locks,
 }
 
 impl Default for Bus {
@@ -360,6 +361,7 @@ impl Default for Bus {
             connection: watch::channel(0).0,
             card_changed: watch::channel(()).0,
             heartbeat_ms: AtomicU64::new(10_000),
+            chime_locks: Default::default(),
         }))
     }
 }
@@ -371,6 +373,10 @@ impl Bus {
         self.0
             .heartbeat_ms
             .store(every.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn chime_locks(&self) -> &super::chime::Locks {
+        &self.0.chime_locks
     }
 
     pub fn doorbell_presses(&self) -> u64 {
@@ -750,8 +756,13 @@ async fn serve_loop(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "fake_router.rs"]
+pub mod fake_router;
+
 #[cfg(test)]
 mod tests {
+    use super::fake_router::FakeRouter;
     use super::*;
     use crate::fsutil::TestDir;
 
@@ -938,7 +949,7 @@ mod tests {
         let dir = TestDir::new("bus-boxes");
         let sock = dir.join("bus");
         let bus = Bus::default();
-        let (broadcasts, mut rx) = fake_router::start(&bus, &sock, Arc::default()).await;
+        let (broadcasts, mut rx) = fake_router::device(&bus, &sock, Arc::default()).await;
 
         let mut d = vec![0u8; 1320];
         d[4..8].copy_from_slice(&(1u32 << 18).to_le_bytes());
@@ -1004,46 +1015,22 @@ mod tests {
     async fn reconnects_and_reregisters_after_router_restart() {
         let dir = TestDir::new("bus-restart");
         let sock = dir.join("bus");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let regs = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
-        let regs2 = regs.clone();
-        let (drop_first_tx, drop_first_rx) = tokio::sync::oneshot::channel::<()>();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            let mut drop_first = Some(drop_first_rx);
-            let mut done = Some(done_rx);
-            for n in 0..2 {
-                let (s, _) = listener.accept().await.unwrap();
-                let (mut r, w) = s.into_split();
-                let mut w = Writer { w, seq: 0 };
-                let hb = read_frame(&mut r).await.unwrap();
-                assert_eq!(hb.msg, MSG_APP_HB);
-                let mut ack = Frame::ack_for(&hb);
-                ack.ret = -1;
-                w.send(&ack).await.unwrap();
-                let reg = read_frame(&mut r).await.unwrap();
-                assert_eq!(reg.msg, MSG_APP_REG);
-                assert_eq!(le::u32_at(&reg.data, 4), ME);
-                regs2.lock().unwrap().push(reg.data.clone());
-                let mut ack = Frame::ack_for(&reg);
-                ack.ret = 0;
-                w.send(&ack).await.unwrap();
-                if n == 0 {
-                    drop_first.take().unwrap().await.unwrap();
-                    // Dropping r/w closes the connection, as a dead router would.
-                } else {
-                    let f = read_frame(&mut r).await.unwrap();
-                    assert_eq!((f.to, f.msg), (1, 13001));
-                    let mut ack = Frame::ack_for(&f);
-                    ack.data = vec![1, 2, 3];
-                    w.send(&ack).await.unwrap();
-                    let _ = done.take().unwrap().await;
-                }
-            }
+        let router = FakeRouter::bind(&sock);
+        let (die, died) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let first = router.accept().await;
+            died.await.unwrap();
+            drop(first);
+            let (_broadcasts, rx) = mpsc::unbounded_channel();
+            let answer = |to, msg, _: &[u8]| {
+                assert_eq!((to, msg), (1, 13001));
+                std::future::ready(Some((0, vec![1, 2, 3])))
+            };
+            router.accept().await.serve(rx, answer).await;
         });
         let bus = Bus::default();
         let _events = fake_router::connect(&bus, &sock).await;
-        drop_first_tx.send(()).unwrap();
+        die.send(()).unwrap();
         fake_router::wait_connected(&bus, false).await;
         fake_router::wait_connected(&bus, true).await;
         let a = bus
@@ -1051,16 +1038,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((a.ret, a.data), (0, vec![1, 2, 3]));
-        {
-            let regs = regs.lock().unwrap();
-            assert_eq!(regs.len(), 2);
-            for r in regs.iter() {
-                assert_eq!(le::u32_at(r, 4), ME);
-                assert_eq!(r.len(), 2616);
-            }
-        }
-        let _ = done_tx.send(());
-        let _ = server.await;
     }
 
     /// The router can drop our registration on a live connection (a second
@@ -1070,35 +1047,16 @@ mod tests {
     async fn reregisters_when_router_drops_registration() {
         let dir = TestDir::new("bus-dropped");
         let sock = dir.join("bus");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let regs = Arc::new(Mutex::new(0));
-        let regs2 = regs.clone();
-        let server = tokio::spawn(async move {
-            for n in 0..2 {
-                let (s, _) = listener.accept().await.unwrap();
-                let (mut r, w) = s.into_split();
-                let mut w = Writer { w, seq: 0 };
-                loop {
-                    let f = read_frame(&mut r).await;
-                    let Ok(f) = f else { break };
-                    let mut ack = Frame::ack_for(&f);
-                    match f.msg {
-                        // Unregistered (the first heartbeat), or dropped (the
-                        // first connection's heartbeat after registering).
-                        MSG_APP_HB if *regs2.lock().unwrap() == n => ack.ret = -1,
-                        MSG_APP_HB if n == 0 => ack.ret = -1,
-                        MSG_APP_HB => ack.ret = 0,
-                        MSG_APP_REG => {
-                            *regs2.lock().unwrap() += 1;
-                            ack.ret = 0;
-                        }
-                        _ => continue,
-                    }
-                    if w.send(&ack).await.is_err() {
-                        break;
-                    }
-                }
-            }
+        let router = FakeRouter::bind(&sock);
+        tokio::spawn(async move {
+            let mut first = router.accept().await;
+            let hb = first.read().await.unwrap();
+            assert_eq!(hb.msg, MSG_APP_HB);
+            first.answer(&hb, -1, Vec::new()).await.unwrap();
+            assert!(first.read().await.is_err(), "the bridge closes it");
+            let (_broadcasts, rx) = mpsc::unbounded_channel();
+            let answer = |_, _, _: &[u8]| std::future::ready(None);
+            router.accept().await.serve(rx, answer).await;
         });
         let (events, _rx) = mpsc::unbounded_channel();
         let bus = Bus::default();
@@ -1112,169 +1070,9 @@ mod tests {
         })
         .await
         .expect("registered again after the router dropped us");
-        assert_eq!(*regs.lock().unwrap(), 2);
         // Registered on the second connection, it stays registered.
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert!(bus.connected());
-        assert_eq!(*regs.lock().unwrap(), 2);
-        server.abort();
-    }
-}
-
-/// A stand-in for the stock `router` and `device`'s audio module, for tests:
-/// it registers the bridge, acks heartbeats, and answers talk OPEN with handle
-/// 0 and FEED/CLOSE like `device` (speaker.rs), and
-/// SNAPPIC with a path and DEL like `device`'s `SNAP` (snap.rs).
-#[cfg(test)]
-pub mod fake_router {
-    use super::*;
-    use std::future::Future;
-    use std::path::{Path, PathBuf};
-    use tokio::net::UnixListener;
-
-    /// What the bridge sent to module 105.
-    #[derive(Default, Debug)]
-    pub struct Seen {
-        pub opens: Vec<Vec<u8>>,
-        pub feeds: Vec<(std::time::Instant, Vec<u8>)>,
-        pub closes: Vec<Vec<u8>>,
-        /// The path SNAPPIC (to `AUTO`) is answered with; None answers -1.
-        pub snap_path: Option<String>,
-        /// Answer sized SNAPPIC requests (nonzero width/height) with -1.
-        pub snap_refuse_sized: bool,
-        /// SNAPPIC requests and DEL posts the bridge sent.
-        pub snaps: Vec<Vec<u8>>,
-        pub snap_dels: Vec<Vec<u8>>,
-    }
-
-    async fn accept(path: &Path) -> Result<(OwnedReadHalf, Writer)> {
-        let (s, _) = UnixListener::bind(path)?.accept().await?;
-        let (r, w) = s.into_split();
-        let w = Writer { w, seq: 0 };
-        Ok((r, w))
-    }
-
-    /// Serve one connection on `path`, answering each request to a module with
-    /// `answer(to, msg, data)`: the ack's `ret` and data, or None for no ack.
-    pub async fn serve_answers<F: Future<Output = Option<(i32, Vec<u8>)>>>(
-        path: PathBuf,
-        mut answer: impl FnMut(u32, u32, &[u8]) -> F,
-    ) -> Result<()> {
-        let (mut r, mut w) = accept(&path).await?;
-        loop {
-            let f = read_frame(&mut r).await?;
-            let reply = match f.to {
-                ROUTER => Some((0, Vec::new())),
-                to => answer(to, f.msg, &f.data).await,
-            };
-            if let (Some((ret, data)), FLAG_REQUEST) = (reply, f.flag) {
-                let mut ack = Frame::ack_for(&f);
-                (ack.ret, ack.data) = (ret, data);
-                w.send(&ack).await?;
-            }
-        }
-    }
-
-    /// A doorbell press, for `broadcasts`.
-    pub fn press() -> Frame {
-        broadcast(61, MSG_DOORBELL, vec![0, 0, 0, 0, 1, 0, 0, 0])
-    }
-
-    pub fn broadcast(from: u32, msg: u32, data: Vec<u8>) -> Frame {
-        let mut f = Frame::to(ME, NO_REPLY, 0, msg, data);
-        f.from = from;
-        f
-    }
-
-    /// Run `bus` on the router just spawned on `sock`, and wait until it's up.
-    pub async fn connect(bus: &Bus, sock: &Path) -> mpsc::UnboundedReceiver<Event> {
-        while !sock.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let (events, rx) = mpsc::unbounded_channel();
-        tokio::spawn(bus.clone().run(sock.to_string_lossy().into_owned(), events));
-        wait_connected(bus, true).await;
-        rx
-    }
-
-    /// [`serve`] on `sock` with `bus` connected to it: where to send
-    /// broadcasts, and the bus's events. Both must be kept.
-    pub async fn start(
-        bus: &Bus,
-        sock: &Path,
-        seen: Arc<Mutex<Seen>>,
-    ) -> (mpsc::UnboundedSender<Frame>, mpsc::UnboundedReceiver<Event>) {
-        let (broadcasts, rx) = mpsc::unbounded_channel();
-        tokio::spawn(serve(sock.to_path_buf(), seen, rx));
-        (broadcasts, connect(bus, sock).await)
-    }
-
-    /// Wait up to 5 s for `bus` to be connected, or not.
-    pub async fn wait_connected(bus: &Bus, connected: bool) {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while bus.connected() != connected {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("not connected={connected} within 5 s"));
-    }
-
-    /// Serve one connection on `path`, recording into `seen`; send the bridge
-    /// the frames from `broadcasts`.
-    pub async fn serve(
-        path: PathBuf,
-        seen: Arc<Mutex<Seen>>,
-        mut broadcasts: mpsc::UnboundedReceiver<Frame>,
-    ) -> Result<()> {
-        let (mut r, mut w) = accept(&path).await?;
-        loop {
-            let f = tokio::select! {
-                f = read_frame(&mut r) => f?,
-                Some(b) = broadcasts.recv() => {
-                    w.send(&b).await?;
-                    continue;
-                }
-            };
-            let mut ack = Frame::ack_for(&f);
-            match (f.to, f.msg) {
-                (ROUTER, MSG_APP_HB | MSG_APP_REG) => {}
-                (105, 6002) => {
-                    seen.lock().unwrap().opens.push(f.data.clone());
-                    ack.data = 0u32.to_le_bytes().to_vec();
-                }
-                (105, 6004) => seen
-                    .lock()
-                    .unwrap()
-                    .feeds
-                    .push((std::time::Instant::now(), f.data.clone())),
-                (105, 6003) => seen.lock().unwrap().closes.push(f.data.clone()),
-                (1, 13001) => {
-                    let mut s = seen.lock().unwrap();
-                    s.snaps.push(f.data.clone());
-                    let sized = f.data.get(8..16).is_some_and(|b| b.iter().any(|&x| x != 0));
-                    match &s.snap_path {
-                        Some(p) if !(s.snap_refuse_sized && sized) => {
-                            let mut d = vec![0u8; 144];
-                            d[..p.len()].copy_from_slice(p.as_bytes());
-                            if let Ok(m) = std::fs::metadata(p) {
-                                d[128..132].copy_from_slice(&(m.len() as u32).to_le_bytes());
-                            }
-                            ack.data = d;
-                        }
-                        _ => ack.ret = -1,
-                    }
-                }
-                (1, 13004) => {
-                    // Released: `device` deletes the file, as here.
-                    let _ = std::fs::remove_file(le::cstr(&f.data, 0, f.data.len()));
-                    seen.lock().unwrap().snap_dels.push(f.data.clone());
-                }
-                _ => continue,
-            }
-            if f.flag == FLAG_REQUEST {
-                w.send(&ack).await?;
-            }
-        }
+        assert_eq!(*connections.borrow(), 2);
     }
 }

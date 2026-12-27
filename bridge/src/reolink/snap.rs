@@ -151,7 +151,7 @@ async fn snap_request(bus: &Bus, request: Vec<u8>) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reolink::bus::fake_router::{start, Seen};
+    use crate::reolink::bus::fake_router::{device, Seen};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -213,7 +213,7 @@ mod tests {
             ..Seen::default()
         }));
         let bus = Bus::default();
-        let _router = start(&bus, &sock, seen.clone()).await;
+        let _router = device(&bus, &sock, seen.clone()).await;
 
         let jpeg = snap(&bus).await.unwrap();
         assert_eq!(jpeg, [0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]);

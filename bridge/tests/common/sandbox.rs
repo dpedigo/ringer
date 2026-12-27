@@ -168,7 +168,7 @@ impl Drop for TempDir {
 
 fn run_outside(test_name: &str, opts: Opts) {
     if let Some(why) = unavailable(opts) {
-        eprintln!("skipped: {why}");
+        super::skip(&why);
         return;
     }
     let _lock = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());

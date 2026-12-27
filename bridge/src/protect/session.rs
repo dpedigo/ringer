@@ -179,20 +179,13 @@ impl Drop for Tasks<'_> {
 /// advertised feature flags.
 async fn report_sd_card<C: Camera>(
     cam: Arc<C>,
-    mut changed: Option<watch::Receiver<Option<SdCard>>>,
+    changed: Option<watch::Receiver<Option<SdCard>>>,
     mut reported: bool,
     dev: Device,
     ctrl: Ctrl,
 ) {
-    loop {
-        match &mut changed {
-            Some(watch) => {
-                if watch.changed().await.is_err() {
-                    return;
-                }
-            }
-            None => tokio::time::sleep(Duration::from_secs(2)).await,
-        }
+    let Some(mut changed) = changed else { return };
+    while changed.changed().await.is_ok() {
         let now = cam.sd_card().is_some();
         if now == reported {
             continue;

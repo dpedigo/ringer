@@ -182,7 +182,7 @@ where
     F: FnMut(u64, u64, u32),
 {
     check_pak_magic(path)?;
-    let board = super::store::dvr_board().context("no board_type in /mnt/app/dvr.xml")?;
+    let board = super::info::dvr_board().context("no board_type in /mnt/app/dvr.xml")?;
     check_board(path, &board)?;
     let meta = tokio::fs::metadata(path)
         .await

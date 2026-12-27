@@ -29,10 +29,11 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::ValueEnum;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 use super::bus::Bus;
+use super::fields::audio_custom::VISITOR_LOUDSPEAKER;
 use super::store::{self, Family};
 use super::{config, ctl, le};
 
@@ -75,13 +76,16 @@ const ENTRY_LEN: usize = 96;
 const RULES_AT: usize = 36;
 const FREE: u32 = u32::MAX;
 
-/// Held across the config's read-modify-write: Protect's settings and the
-/// command line may overlap.
-static CONFIG_LOCK: Mutex<()> = Mutex::const_new(());
-
-/// Held while pairing: the bridge finishes a search whose command was
-/// interrupted, and leaving pairing mode would end another one's.
-static PAIRING: Mutex<()> = Mutex::const_new(());
+/// Kept with the bus the commands go over.
+#[derive(Default)]
+pub(super) struct Locks {
+    /// Held across the config's read-modify-write: Protect's settings and the
+    /// command line may overlap.
+    config: Mutex<()>,
+    /// Held while pairing: the bridge finishes a search whose command was
+    /// interrupted, and leaving pairing mode would end another one's.
+    pairing: Mutex<()>,
+}
 
 /// Tunes by number, named as in Reolink's app (names and the volume range
 /// 0-4 from the reolink_aio project, not from the firmware).
@@ -391,7 +395,7 @@ pub async fn execute(bus: &Bus, cmd: &ChimeCommand, mut say: impl FnMut(String))
             say(format!("{} {}: {tune}", c.id, value_name(event)));
         }
         ChimeCommand::Pair { seconds } => {
-            let _pairing = PAIRING.try_lock().context(
+            let _pairing = bus.chime_locks().pairing.try_lock().context(
                 "already looking for a chime: put it in pairing mode, or try again later",
             )?;
             let known: Vec<u32> = paired(bus).await?.iter().map(|c| c.id).collect();
@@ -467,8 +471,9 @@ async fn find(bus: &Bus, known: &[u32]) -> Result<u32> {
 /// A new chime rings on the button; turn that off if Protect's ring volume
 /// is 0, which the doorbell's own ring setting records.
 async fn follow_ring_volume(bus: &Bus, id: u32) -> Result<()> {
-    let on = match config::get(bus, "AudioCfg", &json!({})).await {
-        Ok(audio) => audio["visitorLoudspeaker"].as_i64() != Some(0),
+    let audio = store::read(bus, &store::AUDIO_CUSTOM).await;
+    let on = match audio.and_then(|b| VISITOR_LOUDSPEAKER.get(&b)) {
+        Ok(on) => on,
         Err(e) => {
             tracing::warn!("chime: ring volume unknown, the button will ring it: {e:#}");
             true
@@ -583,8 +588,9 @@ fn ring_payload(id: u32, tune: u32) -> Vec<u8> {
 
 /// Change the chimes' config, writing it only if `change` changed it.
 async fn edit(bus: &Bus, change: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> Result<()> {
-    let _lock = CONFIG_LOCK.lock().await;
-    store::edit(bus, &CONFIG, change).await
+    let _lock = bus.chime_locks().config.lock().await;
+    store::edit(bus, &CONFIG, change).await?;
+    Ok(())
 }
 
 /// Offsets of the used entries.
@@ -806,24 +812,18 @@ mod tests {
             writes: 0,
         }));
         let f = fake.clone();
-        tokio::spawn(fake_router::serve_answers(
-            sock.clone(),
-            move |to, msg, d: &[u8]| {
-                let mut f = f.lock().unwrap();
-                let a = f.answer(to, msg, d);
-                let wait = match msg {
-                    MSG_ADD => f.add_takes,
-                    _ => Duration::ZERO,
-                };
-                async move {
-                    tokio::time::sleep(wait).await;
-                    a
-                }
-            },
-        ));
-        while !sock.exists() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        fake_router::spawn(&sock, move |to, msg, d: &[u8]| {
+            let mut f = f.lock().unwrap();
+            let a = f.answer(to, msg, d);
+            let wait = match msg {
+                MSG_ADD => f.add_takes,
+                _ => Duration::ZERO,
+            };
+            async move {
+                tokio::time::sleep(wait).await;
+                a
+            }
+        });
         let bus = config::connect(&sock.to_string_lossy(), Duration::from_secs(5))
             .await
             .unwrap();
@@ -832,9 +832,6 @@ mod tests {
         (fake, bus)
     }
 
-    /// Held by the tests that pair: [`PAIRING`] is the process's.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
-
     async fn pair(bus: &Bus, seconds: u32) -> Result<()> {
         execute(bus, &ChimeCommand::Pair { seconds }, |_| {}).await
     }
@@ -842,7 +839,6 @@ mod tests {
     /// A chime found just before the time is up is still paired properly.
     #[tokio::test]
     async fn the_time_limit_does_not_cut_pairing_off() {
-        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("limit").await;
         fake.lock().unwrap().add_takes = Duration::from_secs(2);
         let r = pair(&bus, 2).await;
@@ -857,7 +853,6 @@ mod tests {
     /// one meanwhile doesn't disturb it.
     #[tokio::test]
     async fn one_search_at_a_time() {
-        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("twice").await;
         fake.lock().unwrap().in_range.clear();
         let second = async {
@@ -897,7 +892,6 @@ mod tests {
 
     #[tokio::test]
     async fn commands_against_a_fake_alarmcenter() {
-        let _alone = ONE_AT_A_TIME.lock().await;
         let (fake, bus) = start("commands").await;
         let run = |line: &'static str| {
             let bus = bus.clone();

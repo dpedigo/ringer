@@ -16,11 +16,12 @@ use common::{FakeProtect, MAC, STEP, TOKEN};
 use ringer::camera::{Camera, Event, ObjectType};
 use ringer::protect::{settings as ps, tls as protect_tls};
 use ringer::reolink::bus::Bus;
-use ringer::reolink::settings::{apply, cam_mask_rects, Applied};
-use ringer::reolink::{config, store, Device};
+use ringer::reolink::fields::private_mask::{self, Orientation};
+use ringer::reolink::fields::update;
+use ringer::reolink::settings::{apply, Applied};
+use ringer::reolink::{config, info, le, store, view, Device};
 use ringer::Args;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -34,11 +35,6 @@ async fn apply_msg(bus: &Bus, func: &str, p: &Value) -> anyhow::Result<Applied> 
         out.failed.extend(r.failed);
     }
     Ok(out)
-}
-
-/// A GetMask area at (x, y), 100x50 on a 1000x1000 screen.
-fn area(x: u64, y: u64) -> Value {
-    json!({"block":{"x":x,"y":y,"width":100,"height":50},"screen":{"width":1000,"height":1000}})
 }
 
 fn protect_msgs() -> Vec<(&'static str, Value)> {
@@ -78,74 +74,79 @@ fn protect_msgs() -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// Read every setting `settings::apply` touches, as `config::get` returns it.
-async fn read_settings(bus: &Bus) -> HashMap<&'static str, Value> {
-    let mut got = HashMap::new();
-    for (key, param) in [
-        ("Isp", json!({})),
-        ("IrLights", json!({})),
-        ("Image", json!({})),
-        ("Osd", json!({})),
-        ("DevName", json!({})),
-        ("PowerLed", json!({})),
-        ("AudioCfg", json!({})),
-        ("Enc", json!({})),
-        ("MdAlarm", json!({})),
-        ("Mask", json!({})),
-        ("AiAlarm", json!({"ai_type":"people"})),
-    ] {
-        let v = config::get(bus, key, &param)
-            .await
-            .unwrap_or_else(|e| panic!("Get{key}: {e:#}"));
-        println!("{key} {v}");
-        got.insert(key, v);
-    }
-    got
+/// What the stock cgiserver should read after [`protect_msgs`]: the HTTP API's
+/// command, its param and the fields.
+fn protect_msgs_applied() -> Vec<(&'static str, Value, Value)> {
+    let sens: Vec<Value> = (0..4).map(|i| json!({"id":i,"sensitivity":11})).collect();
+    // The left half.
+    let grid = ("1".repeat(40) + &"0".repeat(40)).repeat(60);
+    vec![
+        (
+            "Isp",
+            json!({}),
+            json!({"rotation":1,"mirroring":1,"dayNight":"Color"}),
+        ),
+        ("IrLights", json!({}), json!({"state":"Off"})),
+        (
+            "Image",
+            json!({}),
+            json!({"bright":179,"contrast":102,"saturation":153,"sharpen":77}),
+        ),
+        (
+            "Mask",
+            json!({}),
+            json!({"enable":1,"area":[{
+                "block":{"x":100,"y":200,"width":300,"height":400},
+                "screen":{"width":1000,"height":1000}}]}),
+        ),
+        // The OSD channel name is the device name.
+        (
+            "Osd",
+            json!({}),
+            json!({"osdChannel":{"enable":1,"name":"G4 Doorbell","pos":"Upper Left"},
+                "osdTime":{"enable":0,"pos":"Upper Left"},"watermark":0}),
+        ),
+        ("DevName", json!({}), json!({"name":"G4 Doorbell"})),
+        ("PowerLed", json!({}), json!({"eDoorbellLightState":"Off"})),
+        (
+            "AudioCfg",
+            json!({}),
+            json!({"volume":35,"visitorLoudspeaker":0}),
+        ),
+        (
+            "Enc",
+            json!({}),
+            json!({"audio":0,"mainStream":{"bitRate":5120,"frameRate":15},
+                "subStream":{"frameRate":10}}),
+        ),
+        (
+            "MdAlarm",
+            json!({"channel":0}),
+            json!({"newSens":{"sensDef":11,"sens":sens},"scope":{"table":grid}}),
+        ),
+        (
+            "AiAlarm",
+            json!({"channel":0,"ai_type":"people"}),
+            json!({"sensitivity":70,"scope":{"area":grid}}),
+        ),
+    ]
 }
 
-fn assert_read_back(got: &HashMap<&'static str, Value>) {
-    let (isp, ir, image) = (&got["Isp"], &got["IrLights"], &got["Image"]);
-    assert_eq!(ir["state"], "Off");
-    assert_eq!(
-        (isp["rotation"].clone(), isp["mirroring"].clone()),
-        (json!(1), json!(1))
-    );
-    assert_eq!(image["bright"], 179);
-    assert_eq!(image["sharpen"], 77);
-    assert_eq!(cam_mask_rects(&got["Mask"]), vec![[100, 200, 300, 400]]);
-    let osd = &got["Osd"];
-    // The OSD channel name is the device name (SetDevName below).
-    assert_eq!(osd["osdChannel"]["name"], "G4 Doorbell");
-    assert_eq!(osd["osdTime"]["pos"], "Upper Left");
-    assert_eq!(osd["osdChannel"]["enable"], 1);
-    assert_eq!(osd["osdTime"]["enable"], 0);
-    assert_eq!(osd["watermark"], 0);
-    assert_eq!(got["DevName"]["name"], "G4 Doorbell");
-    assert_eq!(got["PowerLed"]["eDoorbellLightState"], "Off");
-    assert_eq!(got["AudioCfg"]["volume"], 35);
-    assert_eq!(got["AudioCfg"]["visitorLoudspeaker"], 0);
-    let enc = &got["Enc"];
-    assert_eq!(enc["mainStream"]["bitRate"], 5120);
-    assert_eq!(enc["mainStream"]["frameRate"], 15);
-    assert_eq!(enc["subStream"]["frameRate"], 10);
-    assert_eq!(enc["audio"], 0);
-    let md = &got["MdAlarm"];
-    let t = md["scope"]["table"].as_str().unwrap();
-    assert_eq!(t.matches('1').count(), 40 * 60);
-    assert_eq!(md["newSens"]["sensDef"], 11);
-    for (i, s) in md["newSens"]["sens"].as_array().unwrap().iter().enumerate() {
-        assert_eq!(s["id"], i, "MdAlarm.newSens.sens[{i}].id");
-        assert_eq!(
-            s["sensitivity"], 11,
-            "MdAlarm.newSens.sens[{i}].sensitivity"
-        );
+/// Every value in `want` is in `got`.
+fn assert_has(got: &Value, want: &Value, path: &str) {
+    match want {
+        Value::Object(m) => {
+            for (k, v) in m {
+                assert_has(&got[k], v, &format!("{path}.{k}"));
+            }
+        }
+        Value::Array(a) => {
+            for (i, v) in a.iter().enumerate() {
+                assert_has(&got[i], v, &format!("{path}.{i}"));
+            }
+        }
+        _ => assert_eq!(got, want, "{path}"),
     }
-    let ai = &got["AiAlarm"];
-    assert_eq!(ai["sensitivity"], 70);
-    assert_eq!(
-        ai["scope"]["area"].as_str().unwrap().matches('1').count(),
-        40 * 60
-    );
 }
 
 /// A tracing writer that keeps the formatted log in memory, for checking what
@@ -175,15 +176,16 @@ fn only(on: Option<ObjectType>) -> Vec<(ObjectType, bool)> {
     ObjectType::ALL.map(|o| (o, Some(o) == on)).to_vec()
 }
 
-/// Every command mapped in `reolink/store.rs` written to the router and read
-/// back, no cgiserver.
+/// Protect's settings written to the stock router's config store, and read
+/// back by the stock cgiserver and by the bridge.
 #[tokio::test]
-async fn store_round_trip() {
-    common::sandbox::run("store_round_trip", Opts::default(), |ctx| async move {
+async fn settings_over_bus() {
+    let opts = Opts {
+        cgiserver: true,
+        ..Default::default()
+    };
+    common::sandbox::run("settings_over_bus", opts, |ctx| async move {
         let (bus, _rx) = start_bus(&ctx.bus).await;
-
-        // Apply Protect's changes through the bus Config, as the bridge does on
-        // the camera, and read them back.
         let msgs = protect_msgs();
         for (f, p) in &msgs {
             let r = apply_msg(&bus, f, p)
@@ -193,110 +195,81 @@ async fn store_round_trip() {
             assert!(!r.set.is_empty(), "{f}: nothing differed");
             assert!(r.failed.is_empty(), "{f}: REJECTED {:?}", r.failed);
         }
-        let got = read_settings(&bus).await;
-        assert_read_back(&got);
+        let api_base = ctx.api.clone().unwrap();
+        let mut client = Client::new(&api_base, "admin", "").unwrap();
+        for (key, param, want) in protect_msgs_applied() {
+            let v = client.get(&format!("Get{key}"), param).await.unwrap();
+            println!("cgiserver {key}: {}", v[key]);
+            assert_has(&v[key], &want, &format!("cgiserver {key}"));
+            let ours = if key == "AiAlarm" { "AiPeople" } else { key };
+            let v = view::get(&bus, ours).await.unwrap();
+            println!("bridge {ours}: {}", v[ours]);
+            assert_has(&v[ours], &want, &format!("bridge {ours}"));
+        }
         // Again: everything already matches, so nothing is set.
         for (f, p) in &msgs {
             let r = apply_msg(&bus, f, p).await.unwrap();
-            println!("bus {f} again: set {:?}", r.set);
             assert!(r.set.is_empty(), "{f} again: {:?}", r.set);
             assert!(r.failed.is_empty(), "{f} again: {:?}", r.failed);
         }
 
-        let half = "1".repeat(2400) + &"0".repeat(2400);
-        let sets = [
-            (
-                "Isp",
-                json!({"dayNight":"Black&White","mirroring":1,"rotation":1,"antiFlicker":"60HZ"}),
-            ),
-            ("IrLights", json!({"state":"Off"})),
-            (
-                "Image",
-                json!({"bright":179,"contrast":102,"saturation":153,"hue":128,"sharpen":77}),
-            ),
-            (
-                "Osd",
-                json!({"osdChannel":{"enable":1,"pos":"Lower Right"},
-                       "osdTime":{"enable":0,"pos":"Bottom Center"},"watermark":0}),
-            ),
-            ("DevName", json!({"name":"Front Door"})),
-            (
-                "PowerLed",
-                json!({"state":"On","eDoorbellLightState":"KeepOff"}),
-            ),
-            ("AudioCfg", json!({"volume":35,"visitorLoudspeaker":0})),
-            (
-                "Enc",
-                json!({"audio":0,"mainStream":{"frameRate":15,"bitRate":5120},
-                       "subStream":{"frameRate":10,"bitRate":256}}),
-            ),
-            (
-                "MdAlarm",
-                json!({
-                    "useNewSens":1,
-                    "newSens":{
-                        "sensDef":11,
-                        "sens":[
-                            {"id":0,"enable":1,"beginHour":1,"beginMin":2,"endHour":3,
-                             "endMin":4,"sensitivity":5,"priority":1},
-                            {"id":1,"enable":1,"beginHour":3,"beginMin":4,"endHour":5,
-                             "endMin":6,"sensitivity":7,"priority":2},
-                            {"id":2,"enable":0,"beginHour":6,"beginMin":7,"endHour":8,
-                             "endMin":9,"sensitivity":10,"priority":3},
-                            {"id":3,"enable":1,"beginHour":9,"beginMin":10,"endHour":11,
-                             "endMin":12,"sensitivity":13,"priority":4}
-                        ]
-                    },
-                    "scope":{"table":half}
-                }),
-            ),
-            (
-                "AiAlarm",
-                json!({"ai_type":"vehicle","sensitivity":33,"scope":{"area":half}}),
-            ),
-            ("AutoUpgrade", json!({"enable":0})),
-            ("Mask", json!({"enable":1,"area":[area(100,200)]})),
-        ];
-        let mut failed = Vec::new();
-        for (key, v) in &sets {
-            if let Err(e) = store::set(&bus, key, v).await {
-                failed.push(format!("Set{key}: {e:#}"));
-                continue;
-            }
-            let got = store::get(&bus, key, v)
+        let mut raw = store::read(&bus, &store::UPDATE).await.unwrap();
+        for on in [true, false] {
+            update::AUTO_UPGRADE.put(&mut raw, &on).unwrap();
+            store::write(&bus, &store::UPDATE, raw.clone())
                 .await
-                .unwrap_or_else(|e| panic!("Get{key}: {e:#}"));
-            println!("{key}: {}", got[*key]);
-            for p in store::leaf_paths(v) {
-                let (want, have) = (store::pick(v, &p), store::pick(&got[*key], &p));
-                if want != have {
-                    failed.push(format!("{key}.{p}: wrote {want:?}, read {have:?}"));
+                .unwrap();
+            let v = client.get("GetAutoUpgrade", json!({})).await.unwrap();
+            assert_eq!(v["AutoUpgrade"]["enable"], u32::from(on), "{v}");
+        }
+
+        // A mask covers the same part of the picture whichever way the picture
+        // is turned, whether or not Protect sends it again.
+        let masks = json!({"1":{"coord":[100,200,400,200,400,600,100,600]}});
+        for with_masks in [true, false] {
+            for (mirror, flip) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut p = json!({"mirror":mirror,"flip":flip});
+                if with_masks {
+                    p["masks"] = masks.clone();
                 }
+                let r = apply_msg(&bus, "ChangeIspSettings", &p).await.unwrap();
+                assert!(r.failed.is_empty(), "{:?}", r.failed);
+                let v = client.get("GetMask", json!({})).await.unwrap();
+                assert_eq!(
+                    v["Mask"]["area"][0]["block"],
+                    json!({"x":100,"y":200,"width":300,"height":400}),
+                    "mirror {mirror}, flip {flip}, masks sent {with_masks}"
+                );
             }
         }
-        assert!(failed.is_empty(), "{failed:#?}");
 
-        // The privacy mask's two non-coordinate words per 24-byte slot are
-        // layer and color; an active slot keeps them and an unused one is
-        // cleared completely.
-        let mut raw = vec![0u8; store::PRIVATE_MASK.len];
+        // A used mask slot keeps its layer and color, an unused one is
+        // cleared.
+        let mut raw = store::read(&bus, &store::PRIVATE_MASK).await.unwrap();
         raw[12..16].copy_from_slice(&3u32.to_le_bytes()); // slot 0 layer
         raw[32..36].copy_from_slice(&5u32.to_le_bytes()); // slot 0 color
         raw[36..40].copy_from_slice(&1u32.to_le_bytes()); // slot 1 layer
         raw[56..60].copy_from_slice(&2u32.to_le_bytes()); // slot 1 color
         store::write(&bus, &store::PRIVATE_MASK, raw).await.unwrap();
-        store::set(&bus, "Mask", &json!({"enable":1,"area":[area(100,200)]}))
-            .await
-            .unwrap();
+        let p = json!({"masks":{"1":{"coord":[100,200,200,200,200,250,100,250]}}});
+        apply_msg(&bus, "ChangeIspSettings", &p).await.unwrap();
         let raw = store::read(&bus, &store::PRIVATE_MASK).await.unwrap();
-        assert_eq!(u32::from_le_bytes(raw[12..16].try_into().unwrap()), 3);
-        assert_eq!(u32::from_le_bytes(raw[32..36].try_into().unwrap()), 5);
+        let both = Orientation {
+            mirrored: true,
+            flipped: true,
+        };
+        assert_eq!(
+            private_mask::load(&raw, both).unwrap(),
+            [[100, 200, 100, 50]]
+        );
+        assert_eq!(le::u32_at(&raw, 12), 3);
+        assert_eq!(le::u32_at(&raw, 32), 5);
         assert!(raw[36..60].iter().all(|&b| b == 0));
 
         // Device identity from DEV_NAME, DEV_INFO, SYS_VERSION and dvr.xml.
-        let info = store::device_info(&bus).await.unwrap();
+        let info = info::device_info(&bus).await.unwrap();
         println!("device info: {info:?}");
-        assert_eq!(info.name, "Front Door");
+        assert_eq!(info.name, "G4 Doorbell");
         assert_eq!(info.model, "Reolink Video Doorbell WiFi");
         assert_eq!(info.hardware_version, "DB_566128M5MP_W");
         assert_eq!(info.firmware_version, "v3.0.0.7106_2609241882");
@@ -307,7 +280,7 @@ async fn store_round_trip() {
         assert_eq!(info.item_no, "D340W");
         assert_eq!(info.channel_count, 1);
         assert_eq!(info.supported_ai, ["person", "vehicle", "animal"]);
-        let devinfo = store::get(&bus, "DevInfo", &json!({})).await.unwrap();
+        let devinfo = view::get(&bus, "DevInfo").await.unwrap();
         assert_eq!(devinfo["DevInfo"]["serial"], info.serial.as_str());
     })
     .await;
@@ -416,7 +389,7 @@ async fn chime_rules_over_bus() {
             ..Default::default()
         },
         |ctx| async move {
-            use ringer::reolink::{chime, le};
+            use ringer::reolink::chime;
             let bus = config::connect(&ctx.bus, STEP).await.unwrap();
             assert_eq!(
                 chime::set_button(&bus, false).await.unwrap(),
@@ -481,16 +454,16 @@ async fn store_ai_cfg_animal_detect_type() {
         Opts::default(),
         |ctx| async move {
             let (bus, _rx) = start_bus(&ctx.bus).await;
-            let get = |bus: ringer::reolink::bus::Bus| async move {
-                store::get(&bus, "AiCfg", &json!({ "channel": 0 }))
-                    .await
-                    .expect("GetAiCfg")["AiCfg"]
-                    .clone()
+            // The six words, detect_type the second.
+            let read = || async {
+                let raw = store::read(&bus, &store::AI_CFG).await.unwrap();
+                raw.chunks(4).map(|w| le::u32_at(w, 0)).collect::<Vec<_>>()
             };
-            let before = get(bus.clone()).await;
-            let base = before["detect_type"].as_u64().expect("detect_type") as u32;
-            assert_eq!(base & 0x400000, 0, "animal off by default: {before}");
-            println!("AiCfg before: {before}");
+            let before = read().await;
+            println!("AI_CFG before: {before:x?}");
+            assert_eq!(before[1] & 0x400000, 0, "animal off by default");
+            let mut with_animal = before.clone();
+            with_animal[1] |= 0x400000;
 
             let full = json!([0, 0, 1000, 0, 1000, 1000, 0, 1000]);
             let on = json!({
@@ -504,19 +477,7 @@ async fn store_ai_cfg_animal_detect_type() {
             println!("enable animal: set {:?}", r.set);
             assert!(r.failed.is_empty(), "enable animal: {:?}", r.failed);
             assert!(r.set.iter().any(|s| s.contains("detect_type")));
-            let after = get(bus.clone()).await;
-            let want = base | 0x400000;
-            assert_eq!(after["detect_type"], want, "after enable: {after}");
-            assert_eq!(want & !0x400000, base, "other detect_type bits kept");
-            for k in [
-                "smart_track",
-                "ai_trace",
-                "ai_trace_type",
-                "run_pt",
-                "bai_info",
-            ] {
-                assert_eq!(after[k], before[k], "AiCfg.{k} changed: {after}");
-            }
+            assert_eq!(read().await, with_animal, "after enable");
 
             let off = json!({
                 "zones": {"1": {"coord": full, "sensitivity": 50,
@@ -529,8 +490,7 @@ async fn store_ai_cfg_animal_detect_type() {
             println!("disable animal: set {:?}", r.set);
             assert!(r.failed.is_empty(), "disable animal: {:?}", r.failed);
             assert!(r.set.iter().any(|s| s.contains("detect_type")));
-            let after = get(bus.clone()).await;
-            assert_eq!(after["detect_type"], base, "after disable: {after}");
+            assert_eq!(read().await, before, "after disable");
 
             // Applying the same settings again changes nothing.
             let r = apply_msg(&bus, "ChangeSmartDetectSettings", &off)
@@ -796,17 +756,8 @@ async fn ai_bits_match_cgiserver() {
 /// table, so its `killall` fails before the updater would run.
 #[tokio::test]
 async fn firmware_upgrade_over_bus() {
-    let fw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("firmware/fw");
-    let pak = std::fs::read_dir(&fw).ok().and_then(|rd| {
-        rd.filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "pak"))
-    });
-    let Some(pak) = pak else {
-        eprintln!("skipped: no firmware/fw/*.pak");
+    let Some(pak) = common::emulator::find_stock_pak() else {
+        common::skip("no stock .pak in firmware/fw (or REOLINK_PAK)");
         return;
     };
     common::sandbox::run(
@@ -859,17 +810,8 @@ async fn firmware_upgrade_over_bus() {
 /// comes a few seconds later, after the test ends).
 #[tokio::test]
 async fn firmware_upgrade_through_bridge_socket() {
-    let fw = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("firmware/fw");
-    let pak = std::fs::read_dir(&fw).ok().and_then(|rd| {
-        rd.filter_map(Result::ok)
-            .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|x| x == "pak"))
-    });
-    let Some(pak) = pak else {
-        eprintln!("skipped: no firmware/fw/*.pak");
+    let Some(pak) = common::emulator::find_stock_pak() else {
+        common::skip("no stock .pak in firmware/fw (or REOLINK_PAK)");
         return;
     };
     common::sandbox::run(
@@ -1023,7 +965,7 @@ async fn store_get_through_bridge_socket() {
                 let mut direct = Vec::new();
                 for key in keys {
                     direct.push(
-                        store::get(&bus, key, &json!({}))
+                        view::get(&bus, key)
                             .await
                             .unwrap_or_else(|e| panic!("direct Get{key}: {e:#}")),
                     );

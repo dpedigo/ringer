@@ -3,10 +3,10 @@
 What is known about the stock camera and its firmware that isn't tied to
 one piece of the bridge's code. Facts about something the bridge uses live
 next to that code: the message bus in `bridge/src/reolink/bus.rs`, the
-config store in `store.rs`, the stream buffer in `streambuf.rs`, snapshots in
-`snap.rs`, the SD card in `sd.rs`, setting Wi-Fi in `wifi.rs`, updates in
-`upgrade.rs` and `firmware/pakfs.sh`, the flash layout in
-`firmware/qemu/flash.py`.
+config store in `store.rs` and `fields.rs`, the stream buffer in
+`streambuf.rs`, snapshots in `snap.rs`, the SD card in `sd.rs`, setting Wi-Fi
+in `wifi.rs`, updates in `upgrade.rs` and `firmware/pakfs.sh`, the flash
+layout in `firmware/qemu/flash.py`.
 
 Sources: static analysis of firmware v3.0.0.7106_2609241882 (hardware
 `DB_566128M5MP_W`), the emulated camera, and the bench camera (a Video

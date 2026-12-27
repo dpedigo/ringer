@@ -500,7 +500,7 @@ mod tests {
     /// doorbell press. Takes ~10 s.
     #[tokio::test]
     async fn speaker_end_to_end_over_a_fake_bus() {
-        use crate::reolink::bus::fake_router::{press, start, Seen};
+        use crate::reolink::bus::fake_router::{device, press, Seen};
         use std::sync::{Arc, Mutex};
         let aac = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -520,7 +520,7 @@ mod tests {
         let path = dir.join("bus");
         let seen = Arc::new(Mutex::new(Seen::default()));
         let bus = Bus::default();
-        let (broadcasts, _events) = start(&bus, &path, seen.clone()).await;
+        let (broadcasts, _events) = device(&bus, &path, seen.clone()).await;
 
         let (tx, rx) = mpsc::unbounded_channel();
         let session = tokio::spawn(bus_session(bus, rx));

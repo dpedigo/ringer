@@ -20,11 +20,12 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver},
     Notify,
 };
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 
 /// How often a track's moving message is sent.
@@ -754,7 +755,7 @@ mod tests {
     use super::*;
 
     /// A camera's events, through `run`, as the messages Protect gets.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn camera_events_become_protect_messages() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
         let events = Events::new(true, vec![ObjectType::Person]);
@@ -822,7 +823,7 @@ mod tests {
     /// The pictures move a detection and keep it open after the detector
     /// dropped the person, until they've been gone for a while; and the
     /// picture kept for the thumbnail is of its best box.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn pictures_move_and_hold_a_person() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
         let events = Events::new(true, vec![ObjectType::Person]);
@@ -961,7 +962,7 @@ mod tests {
         (events, detections)
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn each_detection_gets_its_own_picture() {
         let (ev, mut sent) = session();
         let mut l = Live::new(None);
@@ -995,7 +996,7 @@ mod tests {
     }
 
     /// Objects that come together are in the same picture.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_picture_serves_all_that_wait() {
         let (ev, _) = session();
         let mut l = Live::new(None);
@@ -1022,7 +1023,7 @@ mod tests {
 
     /// Without a picture the thumbnail is live, so it's cut where the object
     /// was last.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_picture_doesnt_pin_the_box() {
         let (ev, mut sent) = session();
         let mut l = Live::new(None);
@@ -1079,7 +1080,7 @@ mod tests {
         assert_eq!(sent(), vec![]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_test_event_crosses_the_picture() {
         let (ev, mut sent) = session();
         ev.fire(Some(ObjectType::Person)).await;
@@ -1097,7 +1098,7 @@ mod tests {
         assert!(moving.iter().all(|(edge, _)| edge == "moving"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_test_event_has_no_older_picture() {
         let (ev, _) = session();
         let mut l = Live::new(None);
@@ -1128,7 +1129,7 @@ mod tests {
         assert_eq!(probe.dropped(), 3, "dropped events are counted");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unadvertised_objects_never_reach_protect() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
         let events = Events::new(false, vec![ObjectType::Person]);
@@ -1192,7 +1193,7 @@ mod tests {
 
     #[test]
     fn live_plan_follows_detector_edges() {
-        use std::time::{Duration as D, Instant};
+        use std::time::Duration as D;
         use Action::*;
         let mut l = Live::new(None);
         let t0 = Instant::now();
@@ -1244,7 +1245,7 @@ mod tests {
 
     #[test]
     fn parked_vehicle_leaves_and_stays_quiet() {
-        use std::time::{Duration as D, Instant};
+        use std::time::Duration as D;
         use Action::*;
         let mut l = Live::new(Some(D::from_secs(60)));
         let t0 = Instant::now();
@@ -1291,7 +1292,7 @@ mod tests {
 
     #[test]
     fn stationary_off_by_default_in_new() {
-        use std::time::{Duration as D, Instant};
+        use std::time::Duration as D;
         let mut l = Live::new(None);
         let t0 = Instant::now();
         l.plan(false, &[(ObjectType::Vehicle, true)], t0);

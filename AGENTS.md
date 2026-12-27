@@ -81,8 +81,8 @@ python3 -m unittest discover -s firmware/re/probe -p 'test_*.py'
 
 `cargo test` in `bridge/` runs the unit and integration tests.
 
-**Tests whose tools are missing print `skipped: ...` and pass:** run with
-`-- --nocapture` and read the output, a green run can mean nothing ran. The
+**Tests whose tools are missing print `skipped: ...` and pass**, so a green run
+can mean nothing ran: with `RINGER_TEST_STRICT=1` they fail instead. The
 sandbox tests need podman or docker and a stock `.pak` in `firmware/fw/` (or
 `REOLINK_PAK`); the test pattern's need ffmpeg.
 

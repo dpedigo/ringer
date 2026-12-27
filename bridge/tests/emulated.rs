@@ -7,7 +7,7 @@
 //! the bridge registers on the camera's message bus, takes snapshots from the
 //! real `device`, receives video and AAC audio from the shared-memory stream
 //! buffer (no RTSP), applies Protect's settings over the bus and reads them
-//! back from the bus store (`store::get`).
+//! back from the bus store (`ringer store-get`).
 //!
 //! Each test fails without what `require_emulator` checks, and takes about
 //! four minutes: it boots the emulator twice (a fresh flash needs one boot to
@@ -179,7 +179,7 @@ fn process_names(emu: &Emu) -> Vec<String> {
         .collect()
 }
 
-/// Read config keys with the bridge's `store::get` subcommand (JSON lines).
+/// Read config keys with `ringer store-get` (JSON lines).
 fn store_get(emu: &Emu, keys: &[&str]) -> Vec<Value> {
     let cmd = format!(
         "RUST_LOG=error /usr/bin/ringer store-get {}",
@@ -577,10 +577,10 @@ fn check_settings_applied(emu: &Emu) {
         "Protect's settings applied over the bus",
         Duration::from_secs(60),
         |l| {
-            // One line per Get/Set pair, its changes in Protect's order.
-            l.contains("Isp rotation 1 (was 0)")
-                && l.contains("Isp mirroring 1 (was 0)")
-                && l.contains("reolink: set Mask 1 areas [[100, 200, 300, 400]]")
+            // One line per config struct, its changes in Protect's order.
+            l.contains("rotation true (was false)")
+                && l.contains("mirroring true (was false)")
+                && l.contains("reolink: set PRIVATE_MASK areas [[100, 200, 300, 400]]")
         },
     );
     assert!(
