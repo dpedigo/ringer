@@ -31,7 +31,7 @@ use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const MOUNT_WAIT: Duration = Duration::from_secs(20);
 const MOUNT_POLL: Duration = Duration::from_millis(500);
@@ -50,7 +50,7 @@ pub struct PendingUpgrade {
     pub path: PathBuf,
     pub failed_dir: PathBuf,
     pub upgrade_pipe: PathBuf,
-    pub log_path: PathBuf,
+    pub log: RecoverLog,
 }
 
 /// Recovery's log: every line goes to the bridge log at info and, timestamped,
@@ -86,10 +86,7 @@ impl RecoverLog {
 
 #[allow(deprecated)] // libc deprecates time_t on musl, but localtime_r takes it
 fn local_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as libc::time_t)
-        .unwrap_or(0);
+    let secs = (crate::clock::now_ms() / 1000) as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ok = unsafe { !libc::localtime_r(&secs, &mut tm).is_null() };
     if ok {
@@ -170,22 +167,20 @@ fn try_mount_card(paths: &Paths) -> bool {
 }
 
 async fn wait_for_mount(paths: &Paths, limit: Duration) -> Option<PathBuf> {
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(mount) = mounted_card(paths) {
-            return Some(mount);
-        }
-        if try_mount_card(paths) {
+    let mounted = async {
+        loop {
             if let Some(mount) = mounted_card(paths) {
-                return Some(mount);
+                return mount;
             }
+            if try_mount_card(paths) {
+                if let Some(mount) = mounted_card(paths) {
+                    return mount;
+                }
+            }
+            tokio::time::sleep(MOUNT_POLL).await;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        tokio::time::sleep(MOUNT_POLL.min(deadline - now)).await;
-    }
+    };
+    tokio::time::timeout(limit, mounted).await.ok()
 }
 
 /// Rename over an existing file (one older `done/` or `failed/` copy kept).
@@ -209,13 +204,10 @@ fn sync_fs() {
 
 /// Copy `ringer.toml` and `cert.pem` from `<mount>/ringer/recover/`
 /// to para, then move the sources to `done/`.
-pub fn restore_files(paths: &Paths, mount: &Path, log: &RecoverLog) {
+fn restore_files(paths: &Paths, mount: &Path, log: &RecoverLog) {
     let root = mount.join("ringer");
     let recover = root.join("recover");
     let done = root.join("done");
-    let _ = fs::create_dir_all(&done);
-    let _ = fs::create_dir_all(root.join("failed"));
-    let _ = fs::create_dir_all(&paths.para_dir);
     for name in RESTORE_NAMES {
         let src = recover.join(name);
         if !src.is_file() {
@@ -235,13 +227,10 @@ pub fn restore_files(paths: &Paths, mount: &Path, log: &RecoverLog) {
 
 /// Move the first `*.pak` / `*.paks` (sorted by name) from `recover/` to
 /// `done/`, overwriting an older copy there, and return it for flashing.
-pub fn take_pak(paths: &Paths, mount: &Path, log: &RecoverLog) -> Option<PendingUpgrade> {
+fn take_pak(paths: &Paths, mount: &Path, log: &RecoverLog) -> Option<PendingUpgrade> {
     let root = mount.join("ringer");
     let recover = root.join("recover");
     let done = root.join("done");
-    let failed = root.join("failed");
-    let _ = fs::create_dir_all(&done);
-    let _ = fs::create_dir_all(&failed);
     let entries = fs::read_dir(&recover).ok()?;
     let mut names: Vec<String> = entries
         .flatten()
@@ -264,9 +253,9 @@ pub fn take_pak(paths: &Paths, mount: &Path, log: &RecoverLog) -> Option<Pending
     Some(PendingUpgrade {
         name,
         path: used,
-        failed_dir: failed,
+        failed_dir: root.join("failed"),
         upgrade_pipe: paths.upgrade_pipe.clone(),
-        log_path: log.path.clone(),
+        log: log.clone(),
     })
 }
 
@@ -276,6 +265,9 @@ pub fn recover_card_files(paths: &Paths, mount: &Path, log: &RecoverLog) -> Opti
     let root = mount.join("ringer");
     if !root.join("recover").is_dir() {
         return None;
+    }
+    for dir in ["done", "failed"] {
+        let _ = fs::create_dir_all(root.join(dir));
     }
     restore_files(paths, mount, log);
     take_pak(paths, mount, log)
@@ -298,37 +290,28 @@ pub async fn recover_before_config(paths: &Paths) -> Option<PendingUpgrade> {
 }
 
 async fn wait_for_pipe(path: &Path, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        if path.exists() {
-            return true;
+    let exists = async {
+        while !path.exists() {
+            tokio::time::sleep(MOUNT_POLL).await;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        tokio::time::sleep(MOUNT_POLL.min(deadline - now)).await;
-    }
+    };
+    tokio::time::timeout(limit, exists).await.is_ok()
 }
 
-fn fail_pending(pending: &PendingUpgrade, log: &RecoverLog) {
+fn fail_pending(pending: &PendingUpgrade) {
     let dest = pending.failed_dir.join(&pending.name);
     let _ = move_overwrite(&pending.path, &dest);
-    log.log(&format!(
+    pending.log.log(&format!(
         "upgrade failed for {}; moved it to failed/",
         pending.name
     ));
     sync_fs();
 }
 
-/// Background firmware recovery over the Device's own bus: wait for the bus,
-/// wait up to 20 s for `/dev/UPGRADE_PIP`, then stage the PAK up to 3 times
-/// (2 s apart). An accepted upgrade logs that the camera will reboot; a
-/// failed one moves the PAK to `failed/`.
+/// Stage the recovery PAK in the background, once the bus and `upgrade`'s
+/// socket are up (see the module doc).
 pub async fn flash_pending(bus: Bus, pending: PendingUpgrade) {
-    let log = RecoverLog {
-        path: pending.log_path.clone(),
-    };
+    let log = &pending.log;
     // The bridge starts before device; the bus client reconnects on its own,
     // so wait as long as that takes rather than failing a good image.
     while let Err(e) = config::wait_connected_for(&bus, BUS_WAIT).await {
@@ -336,30 +319,30 @@ pub async fn flash_pending(bus: Bus, pending: PendingUpgrade) {
     }
     if !wait_for_pipe(&pending.upgrade_pipe, PIPE_WAIT).await {
         log.log(&format!("{} not ready", pending.upgrade_pipe.display()));
-        fail_pending(&pending, &log);
+        fail_pending(&pending);
         return;
     }
-    let mut accepted = false;
     for attempt in 1..=STAGE_TRIES {
-        let log_cb = log.clone();
-        let name = pending.name.clone();
-        let res = upgrade::stage_progress(&bus, &pending.path, move |sent, total, percent| {
+        let name = &pending.name;
+        let res = upgrade::stage_progress(&bus, &pending.path, |sent, total, percent| {
             if sent == 0 {
-                log_cb.log(&format!("uploading {name} ({total} bytes)"));
-            } else if percent > 0 {
-                log_cb.log(&format!("uploading {name}: {sent}/{total} ({percent}%)"));
+                log.log(&format!("uploading {name} ({total} bytes)"));
+            } else {
+                log.log(&format!("uploading {name}: {sent}/{total} ({percent}%)"));
             }
         })
         .await;
         match res {
             Ok(()) => {
-                accepted = true;
-                break;
+                log.log(&format!(
+                    "upgrade accepted for {name}; the camera will reboot"
+                ));
+                sync_fs();
+                return;
             }
             Err(e) => {
                 log.log(&format!(
-                    "upgrade attempt {attempt} failed for {}: {e:#}",
-                    pending.name
+                    "upgrade attempt {attempt} failed for {name}: {e:#}"
                 ));
                 if attempt < STAGE_TRIES {
                     tokio::time::sleep(STAGE_RETRY).await;
@@ -367,15 +350,7 @@ pub async fn flash_pending(bus: Bus, pending: PendingUpgrade) {
             }
         }
     }
-    if accepted {
-        log.log(&format!(
-            "upgrade accepted for {}; the camera will reboot",
-            pending.name
-        ));
-        sync_fs();
-    } else {
-        fail_pending(&pending, &log);
-    }
+    fail_pending(&pending);
 }
 
 #[cfg(test)]
@@ -461,7 +436,7 @@ mod tests {
             );
         }
 
-        fail_pending(&pending, &log);
+        fail_pending(&pending);
         assert!(!done.join("a.paks").exists());
         assert_eq!(fs::read_to_string(failed.join("a.paks")).unwrap(), "PAK-A");
     }

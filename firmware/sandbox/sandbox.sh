@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # sandbox.sh <command...>: run a command in a sandbox laid out like the camera:
-# its own /dev (bus sockets live there), /run, /mnt, network and SysV IPC, with the extracted app
-# partition (executable copy) read-only at /mnt/app and scratch /mnt/para and /mnt/tmp. Inside,
-# `arm.sh <binary>` runs a firmware binary under qemu-arm with its own libraries.
+# its own /dev (bus sockets live there), /run, /mnt, network and SysV IPC, with
+# the extracted app partition read-only at /mnt/app and scratch /mnt/para and
+# /mnt/tmp. Inside, `arm.sh <binary>` runs a firmware binary under qemu-arm with
+# its own libraries.
 #
 #   sandbox.sh --prepare    only unpack the firmware and make work/app-x
 #

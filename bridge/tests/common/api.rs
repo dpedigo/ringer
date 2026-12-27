@@ -1,6 +1,6 @@
 //! Minimal Reolink HTTP API client for the sandbox tests that compare the
-//! bridge's bus decoding with cgiserver's own readings. The bridge itself no
-//! longer talks to the camera's HTTP API.
+//! bridge's bus decoding with cgiserver's own readings. The bridge doesn't use
+//! this API.
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};

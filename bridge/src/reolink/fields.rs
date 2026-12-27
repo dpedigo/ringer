@@ -395,9 +395,6 @@ impl Stored for Grid {
 /// GetMask and SetMask. (The motion and AI areas are as shown.) `layer` is not
 /// used by `device`, and `color` indexes the 9-entry palette used by
 /// `Na_video_mask_active` (0..8, 0 = black).
-///
-/// Open: masks on a mirrored or rotated picture are checked against
-/// `cgiserver` and `device`'s code, not seen on the camera.
 pub mod private_mask {
     use super::*;
 

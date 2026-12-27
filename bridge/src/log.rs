@@ -10,10 +10,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
-/// Lowercase hex, for payloads in the log.
 pub fn hex(data: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(data.len() * 2);
@@ -27,19 +26,22 @@ pub fn hex(data: &[u8]) -> String {
 /// Largest single formatted log line kept (a 32 KiB bus frame in hex plus
 /// fields fits comfortably).
 const MAX_LINE: usize = 256 * 1024;
-pub const DEFAULT_QUEUE_BYTES: usize = 1024 * 1024;
+/// The most waiting for the writer thread.
+const QUEUE_BYTES: usize = 1024 * 1024;
 /// Size at which the camera's RAM log rotates to `previous`.
 pub const LOG_FILE_BYTES: u64 = 1024 * 1024;
 
 struct State {
     lines: VecDeque<Vec<u8>>,
     bytes: usize,
+    dropped: usize,
+    /// The writer thread is writing a line.
+    writing: bool,
 }
 
 struct Inner {
     queue: Mutex<State>,
     ready: Condvar,
-    dropped: AtomicUsize,
 }
 
 enum Target {
@@ -58,9 +60,7 @@ struct FileTarget {
 impl FileTarget {
     fn open(current: &Path, previous: &Path, limit: u64) -> io::Result<FileTarget> {
         if let Some(dir) = current.parent() {
-            if !dir.as_os_str().is_empty() {
-                fs::create_dir_all(dir)?;
-            }
+            fs::create_dir_all(dir)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(current)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -78,7 +78,7 @@ impl FileTarget {
             return;
         }
         self.size += line.len() as u64;
-        if self.limit > 0 && self.size >= self.limit {
+        if self.size >= self.limit {
             self.rotate();
         }
     }
@@ -110,56 +110,51 @@ impl Target {
     }
 }
 
-/// A `tracing_subscriber` `MakeWriter` that formats each event into one line
-/// buffer and queues it for a writer thread, never blocking the caller.
+/// A `tracing_subscriber` `MakeWriter` that queues each event's line for a
+/// writer thread, never blocking the caller. `fmt`'s layer formats an event
+/// first and writes it in one call.
 #[derive(Clone)]
-pub struct BoundedLog {
-    inner: Arc<Inner>,
-    max_bytes: usize,
-}
+pub struct BoundedLog(Arc<Inner>);
 
 impl BoundedLog {
-    fn spawn(target: Target, max_bytes: usize) -> BoundedLog {
+    fn spawn(mut target: Target) -> BoundedLog {
         let inner = Arc::new(Inner {
             queue: Mutex::new(State {
                 lines: VecDeque::new(),
                 bytes: 0,
+                dropped: 0,
+                writing: false,
             }),
             ready: Condvar::new(),
-            dropped: AtomicUsize::new(0),
         });
-        let log = BoundedLog {
-            inner: inner.clone(),
-            max_bytes,
-        };
+        let log = BoundedLog(inner.clone());
         std::thread::Builder::new()
             .name("log-writer".into())
-            .spawn(move || {
-                let mut target = target;
-                loop {
-                    let line = {
-                        let mut st = inner.queue.lock().unwrap();
-                        while st.lines.is_empty() {
-                            st = inner.ready.wait(st).unwrap();
-                        }
-                        let line = st.lines.pop_front().unwrap();
-                        st.bytes -= line.len();
-                        line
-                    };
-                    target.write_all(&line);
-                    let n = inner.dropped.swap(0, Ordering::Relaxed);
-                    if n > 0 {
-                        let msg = format!("ringer: log queue full; dropped {n} lines\n");
-                        target.write_all(msg.as_bytes());
+            .spawn(move || loop {
+                let line = {
+                    let mut st = inner.queue.lock().unwrap();
+                    st.writing = false;
+                    while st.lines.is_empty() {
+                        st = inner.ready.wait(st).unwrap();
                     }
+                    let line = st.lines.pop_front().unwrap();
+                    st.bytes -= line.len();
+                    st.writing = true;
+                    line
+                };
+                target.write_all(&line);
+                let n = std::mem::take(&mut inner.queue.lock().unwrap().dropped);
+                if n > 0 {
+                    let msg = format!("ringer: log queue full; dropped {n} lines\n");
+                    target.write_all(msg.as_bytes());
                 }
             })
             .expect("spawn log writer thread");
         log
     }
 
-    pub fn stdout(max_bytes: usize) -> BoundedLog {
-        BoundedLog::spawn(Target::Stdout, max_bytes)
+    pub fn stdout() -> BoundedLog {
+        BoundedLog::spawn(Target::Stdout)
     }
 
     /// Write to `current`, rotating it to `previous` (one older file kept)
@@ -168,49 +163,48 @@ impl BoundedLog {
         current: impl AsRef<Path>,
         previous: impl AsRef<Path>,
         file_limit: u64,
-        max_bytes: usize,
     ) -> io::Result<BoundedLog> {
         let target = FileTarget::open(current.as_ref(), previous.as_ref(), file_limit)?;
-        Ok(BoundedLog::spawn(Target::File(target), max_bytes))
+        Ok(BoundedLog::spawn(Target::File(target)))
+    }
+
+    /// Wait until everything queued is written, before the process ends; not
+    /// for longer than `limit`.
+    pub fn drain(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            let st = self.0.queue.lock().unwrap();
+            if st.lines.is_empty() && !st.writing {
+                return;
+            }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn push(&self, line: Vec<u8>) {
-        let mut st = self.inner.queue.lock().unwrap();
-        if st.bytes + line.len() > self.max_bytes {
-            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+        let mut st = self.0.queue.lock().unwrap();
+        if line.len() > MAX_LINE || st.bytes + line.len() > QUEUE_BYTES {
+            st.dropped += 1;
             return;
         }
         st.bytes += line.len();
         st.lines.push_back(line);
-        self.inner.ready.notify_one();
+        self.0.ready.notify_one();
     }
 }
 
 impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BoundedLog {
-    type Writer = LineWriter;
+    type Writer = &'a BoundedLog;
 
     fn make_writer(&'a self) -> Self::Writer {
-        LineWriter {
-            log: self.clone(),
-            buf: Vec::new(),
-            oversize: false,
-        }
+        self
     }
 }
 
-pub struct LineWriter {
-    log: BoundedLog,
-    buf: Vec<u8>,
-    oversize: bool,
-}
-
-impl Write for LineWriter {
+impl Write for &BoundedLog {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if self.buf.len() + b.len() > MAX_LINE {
-            self.oversize = true;
-        } else if !self.oversize {
-            self.buf.extend_from_slice(b);
-        }
+        self.push(b.to_vec());
         Ok(b.len())
     }
 
@@ -219,20 +213,9 @@ impl Write for LineWriter {
     }
 }
 
-impl Drop for LineWriter {
-    fn drop(&mut self) {
-        if self.oversize {
-            self.log.inner.dropped.fetch_add(1, Ordering::Relaxed);
-        } else if !self.buf.is_empty() {
-            self.log.push(std::mem::take(&mut self.buf));
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -251,14 +234,11 @@ mod tests {
         let current = dir.join("ringer/current");
         let previous = dir.join("ringer/previous");
         // Creates the missing directory.
-        let log = BoundedLog::file(&current, &previous, 1000, 1 << 20).unwrap();
+        let log = BoundedLog::file(&current, &previous, 1000).unwrap();
 
         log.push(vec![b'a'; 600]);
-        wait_for("first write", || {
-            fs::metadata(&current)
-                .map(|m| m.len() == 600)
-                .unwrap_or(false)
-        });
+        log.drain(Duration::from_secs(3));
+        assert_eq!(fs::metadata(&current).unwrap().len(), 600);
 
         // Passing the limit rotates the full current file to previous.
         log.push(vec![b'b'; 600]);

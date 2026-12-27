@@ -9,10 +9,9 @@
 //! through these endpoints. Runs only until the camera is adopted; dropping
 //! the [`Listener`] stops both servers.
 //!
-//! Protect sends the Adopt request to HTTPS 443 whatever port discovery
-//! advertises, and accepts any certificate there; the bridge uses the camera's
-//! own. The console address from `hosts` is saved in the state file, so
-//! `--host` is needed only to adopt with a token.
+//! Protect accepts any certificate on the adoption endpoint ([`ADOPT_PORT`]);
+//! the bridge uses the camera's own. The console address from `hosts` is saved
+//! in the state file, so `--host` is needed only to adopt with a token.
 
 use super::hello::{console_addr, Device, CONSOLE_PORT};
 use anyhow::{Context, Result};
@@ -90,7 +89,7 @@ impl Listener {
     }
 
     async fn bind(dev: Device, pem: &[u8]) -> Result<Listener> {
-        mac_bytes(&dev)?;
+        let mac = mac_bytes(&dev)?;
         let discovery_port = dev.discovery_port;
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port))
             .await
@@ -111,7 +110,7 @@ impl Listener {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls(pem)?));
         let (tx, rx) = mpsc::channel(4);
         let started = Instant::now();
-        let disc = tokio::spawn(discovery(udp, dev.clone(), started));
+        let disc = tokio::spawn(discovery(udp, dev.clone(), mac, started));
         let http = tokio::spawn(serve(tcp, acceptor, dev, tx));
         Ok(Listener {
             rx,
@@ -144,7 +143,7 @@ fn server_tls(pem: &[u8]) -> Result<rustls::ServerConfig> {
         .context("adoption endpoint certificate")
 }
 
-async fn discovery(sock: UdpSocket, id: Device, started: Instant) {
+async fn discovery(sock: UdpSocket, id: Device, mac: [u8; 6], started: Instant) {
     tracing::info!(
         port = id.discovery_port,
         "discovery: answering Protect's scans"
@@ -166,14 +165,10 @@ async fn discovery(sock: UdpSocket, id: Device, started: Instant) {
             .ip
             .or_else(|| crate::sysinfo::local_ip_toward(from.ip()))
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
-        match discovery_reply(&id, ip, uptime) {
-            Ok(reply) => {
-                tracing::debug!(%from, "discovery: scan answered");
-                if let Err(e) = sock.send_to(&reply, from).await {
-                    tracing::warn!(%from, "discovery send: {e}");
-                }
-            }
-            Err(e) => tracing::warn!("discovery reply: {e:#}"),
+        tracing::debug!(%from, "discovery: scan answered");
+        let reply = discovery_reply(&id, mac, ip, uptime);
+        if let Err(e) = sock.send_to(&reply, from).await {
+            tracing::warn!(%from, "discovery send: {e}");
         }
     }
 }
@@ -191,8 +186,7 @@ fn tlv(out: &mut Vec<u8>, id: u8, data: &[u8]) {
 
 /// The answer to a scan: header (version 1, command 0, payload length) then
 /// TLVs (1-byte id, 2-byte big-endian length, value).
-fn discovery_reply(id: &Device, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>> {
-    let mac = mac_bytes(id)?;
+fn discovery_reply(id: &Device, mac: [u8; 6], ip: Ipv4Addr, uptime_s: u32) -> Vec<u8> {
     let mut p = Vec::with_capacity(160);
     let mut mac_ip = mac.to_vec();
     mac_ip.extend_from_slice(&ip.octets());
@@ -213,7 +207,7 @@ fn discovery_reply(id: &Device, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>> 
     let mut out = vec![1, 0];
     out.extend_from_slice(&(p.len() as u16).to_be_bytes());
     out.extend_from_slice(&p);
-    Ok(out)
+    out
 }
 
 async fn serve(
@@ -226,7 +220,6 @@ async fn serve(
         port = id.adopt_port,
         "adoption endpoint: waiting for Adopt in Protect"
     );
-    let id = Arc::new(id);
     loop {
         let (sock, peer) = match tcp.accept().await {
             Ok(c) => c,
@@ -240,10 +233,10 @@ async fn serve(
             Ok(std::net::IpAddr::V4(v4)) => Some(v4),
             _ => None,
         };
-        let id = Arc::new(Device {
+        let id = Device {
             ip: id.ip.or(local),
-            ..(*id).clone()
-        });
+            ..id.clone()
+        };
         let (acceptor, tx) = (acceptor.clone(), tx.clone());
         tokio::spawn(async move {
             let r = async {
@@ -423,7 +416,12 @@ mod tests {
     fn discovery_reply_layout() {
         assert!(is_scan(&[1, 0, 0, 0]));
         assert!(!is_scan(&[2, 0, 0, 0]));
-        let r = discovery_reply(&id(), Ipv4Addr::new(192, 168, 1, 20), 3600).unwrap();
+        let r = discovery_reply(
+            &id(),
+            mac_bytes(&id()).unwrap(),
+            Ipv4Addr::new(192, 168, 1, 20),
+            3600,
+        );
         assert_eq!(&r[..2], &[1, 0]);
         assert_eq!(u16::from_be_bytes([r[2], r[3]]) as usize, r.len() - 4);
         let f = tlvs(&r[4..]);

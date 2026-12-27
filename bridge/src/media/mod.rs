@@ -1,5 +1,5 @@
 //! Video and audio toward Protect's media server: the extended-FLV muxer,
-//! the Opus transcode, the test pattern and snapshots.
+//! the Opus transcode and the test pattern.
 
 pub mod audio;
 pub mod hevc;

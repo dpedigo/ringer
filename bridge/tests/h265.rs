@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::flv_tags;
+use common::{flv_tags, split_length_prefixed};
 use ringer::camera::{Capabilities, VideoCodec};
 use ringer::media::hevc::{self, ParameterSets};
 use ringer::media::xflv::Muxer;
@@ -18,11 +18,15 @@ const TAG_SCRIPT: u8 = 0x12;
 
 fn sample_sets() -> ParameterSets {
     // NAL header bytes: VPS type 32, SPS type 33, PPS type 34.
-    let vps = vec![0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00];
+    let vps = [0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60, 0x00];
     let mut sps = vec![0x42, 0x01, 0x01, 0x01, 0x60];
     sps.extend_from_slice(&[0u8; 16]);
-    let pps = vec![0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40];
-    ParameterSets::new(&vps, &sps, &pps)
+    let pps = [0x44, 0x01, 0xc1, 0x72, 0xb4, 0x62, 0x40];
+    ParameterSets {
+        vps: Some(vps.to_vec()),
+        sps: Some(sps),
+        pps: Some(pps.to_vec()),
+    }
 }
 
 #[test]
@@ -67,7 +71,7 @@ fn nal_types_irap_and_length_prefixed_framing() {
     au.extend_from_slice(&vps);
     au.extend_from_slice(&(idr.len() as u32).to_be_bytes());
     au.extend_from_slice(&idr);
-    let units = hevc::split_length_prefixed(&au, 4);
+    let units = split_length_prefixed(&au, 4);
     assert_eq!(units, vec![&vps[..], &idr[..]]);
     let mut sets = ParameterSets::default();
     assert!(sets.set(&vps));
@@ -108,7 +112,7 @@ fn muxer_emits_unifi_hevc_config_and_frames() {
     );
     let body = &ts.last().unwrap().1;
     assert_eq!(&body[..5], &[0x18, 1, 0, 0, 0], "key frame, codec 8");
-    assert_eq!(hevc::split_length_prefixed(&body[5..], 4), vec![&idr[..]]);
+    assert_eq!(split_length_prefixed(&body[5..], 4), vec![&idr[..]]);
     assert_eq!(keyframes, 1);
 
     // An inter frame (Trail N, type 1) is frame type 2, no sync tags.
@@ -118,7 +122,7 @@ fn muxer_emits_unifi_hevc_config_and_frames() {
     assert!(!ts.iter().any(|(k, _)| *k == TAG_SCRIPT));
     let body = &ts.last().unwrap().1;
     assert_eq!(&body[..5], &[0x28, 1, 0, 0, 0], "inter frame, codec 8");
-    assert_eq!(hevc::split_length_prefixed(&body[5..], 4), vec![&trail[..]]);
+    assert_eq!(split_length_prefixed(&body[5..], 4), vec![&trail[..]]);
     assert_eq!(keyframes, 1);
 }
 

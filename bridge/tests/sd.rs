@@ -1,4 +1,4 @@
-//! SD-card download against the fake Protect: the direct camera's card files
+//! SD-card download against the fake Protect: the on-camera backend's card files
 //! are selected by time range and uploaded to Protect's `camera-multiple`
 //! endpoint in the multipart shape `service.js` parses, while the session
 //! answers `ListSDRequest` and `ChangeNvrSettings` and advertises the edge
@@ -10,15 +10,13 @@ use ringer::protect::tls;
 use ringer::reolink::bus::fake_router;
 use ringer::reolink::le;
 use ringer::reolink::timezone::TimeZone;
-use ringer::Args;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::sync::watch;
 
 mod common;
 
@@ -76,62 +74,9 @@ fn local_ms(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> u64 {
     test_tz().local_to_utc_ms(y, mo, d, h, m, s, false).unwrap()
 }
 
-struct Upload {
-    path: String,
-    headers: String,
-    body: Vec<u8>,
-}
-
-async fn read_http_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Upload {
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        let n = stream.read(&mut tmp).await.unwrap();
-        assert!(n > 0, "upload connection closed before headers");
-        buf.extend_from_slice(&tmp[..n]);
-    };
-    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let path = headers
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .to_string();
-    let len = headers
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < len {
-        let n = stream.read(&mut tmp).await.unwrap();
-        assert!(n > 0, "upload connection closed before body");
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(len);
-    Upload {
-        path,
-        headers,
-        body,
-    }
-}
-
 #[tokio::test]
 async fn sd_card_storage_and_download() {
-    let _ = tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-e2e");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let state = dir.join("state.json");
+    let dir = common::test_dir("sd-e2e");
     let card = dir.join("card");
     let day = card.join("Mp4Record/2026-12-15");
     std::fs::create_dir_all(&day).unwrap();
@@ -153,15 +98,7 @@ async fn sd_card_storage_and_download() {
 
     // A TLS upload server standing in for Protect's internal camera HTTPS
     // endpoint (self-signed cert, any client cert, like the fake Protect WS).
-    let pem = std::fs::read(common::fixture("test-protect.pem")).unwrap();
-    let (certs, key) = tls::load_identity(&pem).unwrap();
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(tls::ring_provider()))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_client_cert_verifier(Arc::new(common::AnyClient))
-        .with_single_cert(certs, key)
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = common::tls_acceptor();
     let upload_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upload_port = upload_listener.local_addr().unwrap().port();
     let upload_task = tokio::spawn(async move {
@@ -169,7 +106,7 @@ async fn sd_card_storage_and_download() {
         for _ in 0..2 {
             let (tcp, _) = upload_listener.accept().await.unwrap();
             let mut stream = acceptor.accept(tcp).await.unwrap();
-            let req = read_http_request(&mut stream).await;
+            let req = common::read_http_request(&mut stream).await;
             got.push(req);
             let body = b"{\"success\":true}";
             let resp = format!(
@@ -184,27 +121,10 @@ async fn sd_card_storage_and_download() {
     });
 
     let protect = common::FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
+    let console = protect.console();
     let cam = FakeCam { card: card.clone() };
-    let cert = common::fixture("test-camera.pem");
-    let args = <Args as clap::Parser>::try_parse_from([
-        "ringer",
-        "--host",
-        &console,
-        "--token",
-        common::TOKEN,
-        "--mac",
-        common::MAC,
-        "--cert",
-        cert.to_str().unwrap(),
-        "--state",
-        state.to_str().unwrap(),
-        "--preset",
-        "g4doorbell",
-    ])
-    .unwrap();
-    let bridge =
-        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
+    let extra = ["--host", &console, "--token", common::TOKEN];
+    let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
     let protect_side = async {
         let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -332,9 +252,7 @@ async fn sd_card_storage_and_download() {
 #[tokio::test]
 async fn upload_skips_deleted_recordings() {
     let _ = tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-deleted");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::test_dir("sd-deleted");
     let files: Vec<Recording> = ["gone1", "first", "gone2", "second", "gone3"]
         .map(|name| Recording {
             name: name.into(),
@@ -352,7 +270,7 @@ async fn upload_skips_deleted_recordings() {
         let mut paths = Vec::new();
         for _ in 0..2 {
             let (mut s, _) = listener.accept().await.unwrap();
-            paths.push(read_http_request(&mut s).await.path);
+            paths.push(common::read_http_request(&mut s).await.path);
             s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await
                 .unwrap();
@@ -385,110 +303,6 @@ async fn upload_skips_deleted_recordings() {
     assert!(r.is_err(), "{r:?}");
 }
 
-struct ToggleCam {
-    sd: watch::Sender<Option<SdCard>>,
-}
-
-impl Camera for ToggleCam {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            sd_card: self.sd.borrow().is_some(),
-            ..Capabilities::default()
-        }
-    }
-    fn start(&self, _events: UnboundedSender<Event>) {}
-    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera has no video")
-    }
-    async fn snapshot(&self) -> Option<Vec<u8>> {
-        None
-    }
-    async fn reboot(&self) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera doesn't reboot")
-    }
-    fn talk(&self) -> Option<Box<dyn TalkSink>> {
-        None
-    }
-    fn sd_card(&self) -> Option<SdCard> {
-        self.sd.borrow().clone()
-    }
-    fn sd_card_watch(&self) -> Option<watch::Receiver<Option<SdCard>>> {
-        Some(self.sd.subscribe())
-    }
-}
-
-#[tokio::test]
-async fn sd_hotplug_sends_feature_flags_update() {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-hotplug");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let state = dir.join("state.json");
-    let protect = common::FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
-    let cert = common::fixture("test-camera.pem");
-    let args = <Args as clap::Parser>::try_parse_from([
-        "ringer",
-        "--host",
-        &console,
-        "--token",
-        common::TOKEN,
-        "--mac",
-        common::MAC,
-        "--cert",
-        cert.to_str().unwrap(),
-        "--state",
-        state.to_str().unwrap(),
-        "--preset",
-        "g5pro",
-    ])
-    .unwrap();
-    let bridge =
-        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    let sd = watch::Sender::new(None);
-    let cam = ToggleCam { sd: sd.clone() };
-    let protect_side = async {
-        let mut c = common::step("the camera's connection", protect.accept()).await;
-        let hello = c.recv("ubnt_avclient_hello").await;
-        assert_eq!(hello["payload"]["features"]["edgeRecording"], false);
-        assert_eq!(
-            hello["payload"]["features"]["hotplug"]["sdCardAttached"],
-            false
-        );
-
-        sd.send_replace(Some(SdCard {
-            mount_point: "/mnt/sda".into(),
-            serial: "TOGGLE".into(),
-            size: 1,
-            used: 0,
-        }));
-        let added = c
-            .recv_where("EventFeatureFlagsUpdated", |m| {
-                m["functionName"] == "EventFeatureFlagsUpdated"
-            })
-            .await;
-        assert_eq!(added["payload"]["edgeRecording"], true);
-        assert_eq!(added["payload"]["hasEdgeRecording"], true);
-        assert_eq!(added["payload"]["sdmmc"], true);
-        assert_eq!(added["payload"]["hotplug"]["sdCardAttached"], true);
-        assert_eq!(added["payload"]["hotplug"]["sd"]["attached"], true);
-        assert_eq!(added["payload"]["storage"]["sdSlotCount"], 1);
-
-        sd.send_replace(None);
-        let removed = c
-            .recv_where("EventFeatureFlagsUpdated", |m| {
-                m["functionName"] == "EventFeatureFlagsUpdated"
-            })
-            .await;
-        assert_eq!(removed["payload"]["edgeRecording"], false);
-        assert_eq!(removed["payload"]["hotplug"]["sdCardAttached"], false);
-    };
-
-    tokio::select! {
-        r = ringer::run(bridge, cam) => panic!("the bridge stopped: {r:?}"),
-        _ = protect_side => {}
-    }
-}
-
 /// `recorder`'s STG_ module, and its broadcast that the card changed.
 const STG: u32 = 125;
 const MSG_STG_INFO_GET: u32 = 21101;
@@ -512,11 +326,7 @@ fn stg_reply(mounted: bool) -> Vec<u8> {
 
 #[tokio::test]
 async fn sd_mount_notify_queries_once_and_updates_flags() {
-    let _ = tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("sd-notify");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let state_file = dir.join("state.json");
+    let dir = common::test_dir("sd-notify");
     let sock = dir.join("ROUT");
     let queries = Arc::new(AtomicU64::new(0));
     let mounted = Arc::new(AtomicBool::new(false));
@@ -532,28 +342,10 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
     });
 
     let protect = common::FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
-    let cert = common::fixture("test-camera.pem");
-    let args = <Args as clap::Parser>::try_parse_from([
-        "ringer",
-        "--host",
-        &console,
-        "--token",
-        common::TOKEN,
-        "--mac",
-        common::MAC,
-        "--cert",
-        cert.to_str().unwrap(),
-        "--state",
-        state_file.to_str().unwrap(),
-        "--preset",
-        "g5pro",
-        "--reolink-bus",
-        sock.to_str().unwrap(),
-    ])
-    .unwrap();
-    let bridge =
-        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
+    let console = protect.console();
+    let mut extra = vec!["--host", &console, "--token", common::TOKEN];
+    extra.extend(["--reolink-bus", sock.to_str().unwrap()]);
+    let bridge = common::bridge(&dir, "g5pro", &extra).await;
     let task = tokio::spawn(async move { ringer::start(bridge).await });
 
     let protect_side = async {
@@ -579,11 +371,7 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
                 change,
             ))
             .unwrap();
-        let updated = c
-            .recv_where("EventFeatureFlagsUpdated", |m| {
-                m["functionName"] == "EventFeatureFlagsUpdated"
-            })
-            .await;
+        let updated = c.recv("EventFeatureFlagsUpdated").await;
         assert_eq!(updated["payload"]["edgeRecording"], true);
         assert_eq!(updated["payload"]["hasEdgeRecording"], true);
         assert_eq!(updated["payload"]["hotplug"]["sdCardAttached"], true);
@@ -596,6 +384,18 @@ async fn sd_mount_notify_queries_once_and_updates_flags() {
             2,
             "MSG_STG_INFO_GET must not be polled"
         );
+
+        mounted.store(false, Ordering::SeqCst);
+        broadcasts
+            .send(fake_router::broadcast(
+                STG,
+                MSG_STG_MOUNT_INFO_NOTIFY,
+                le::words(&[0, 0], 8),
+            ))
+            .unwrap();
+        let removed = c.recv("EventFeatureFlagsUpdated").await;
+        assert_eq!(removed["payload"]["edgeRecording"], false);
+        assert_eq!(removed["payload"]["hotplug"]["sdCardAttached"], false);
     };
 
     tokio::select! {

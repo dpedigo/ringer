@@ -6,10 +6,6 @@
 //! [`xflv::Muxer`] and [`sink::Sink`]. If the buffer cannot be opened or no
 //! keyframe arrives within a few seconds it returns an error and the stream
 //! task retries.
-//!
-//! The camera's `device` interleaves audio frames into each video stream
-//! buffer with format index 4 (`'5'`), codec char `'0'`: a 16 kHz mono AAC-LC
-//! ADTS frame (verified in the emulated camera).
 
 use super::aiboxes::tracked;
 use super::streambuf::{Frame, FrameKind, Reader};
@@ -54,9 +50,10 @@ struct VideoFeed {
     codec: VideoCodec,
     /// H.264 has no VPS.
     sets: hevc::ParameterSets,
-    avcc: Option<Vec<u8>>,
-    /// The config in the last sequence header.
-    sent: Option<Vec<u8>>,
+    /// The sequence header's body, once all its sets are here.
+    config: Option<Vec<u8>>,
+    /// `config` changed since the last sequence header.
+    unsent: bool,
 }
 
 impl VideoFeed {
@@ -64,8 +61,8 @@ impl VideoFeed {
         let mut feed = VideoFeed {
             codec,
             sets: hevc::ParameterSets::default(),
-            avcc: None,
-            sent: None,
+            config: None,
+            unsent: false,
         };
         feed.update_params(&annex_b_nals(info));
         feed
@@ -81,29 +78,29 @@ impl VideoFeed {
                 (VideoCodec::H265, _) => self.sets.set(nal),
             };
         }
-        if changed && self.codec == VideoCodec::H264 {
-            self.avcc = match (&self.sets.sps, &self.sets.pps) {
-                (Some(sps), Some(pps)) => make_avcc(sps, pps),
+        if changed {
+            self.config = match (self.codec, &self.sets.sps, &self.sets.pps) {
+                (VideoCodec::H265, ..) => self.sets.unifi_config(),
+                (VideoCodec::H264, Some(sps), Some(pps)) => make_avcc(sps, pps),
                 _ => None,
             };
+            self.unsent = true;
         }
     }
 
     /// Append the sequence header, if there is one that wasn't sent yet. False
     /// if there is none at all.
     fn new_header(&mut self, mux: &mut xflv::Muxer, out: &mut Vec<u8>) -> bool {
-        let cfg = match self.codec {
-            VideoCodec::H264 => self.avcc.clone(),
-            VideoCodec::H265 => self.sets.unifi_config(),
+        let Some(config) = &self.config else {
+            return false;
         };
-        if let Some(cfg) = cfg.filter(|cfg| self.sent.as_ref() != Some(cfg)) {
+        if std::mem::take(&mut self.unsent) {
             match self.codec {
-                VideoCodec::H264 => mux.avc_sequence_header(&cfg, out),
-                VideoCodec::H265 => mux.hevc_sequence_header(&cfg, out),
+                VideoCodec::H264 => mux.avc_sequence_header(config, out),
+                VideoCodec::H265 => mux.hevc_sequence_header(config, out),
             }
-            self.sent = Some(cfg);
         }
-        self.sent.is_some()
+        true
     }
 
     /// The picture in one stream-buffer frame. None for audio or frames with
@@ -133,16 +130,9 @@ impl VideoFeed {
         if nals.is_empty() {
             return Ok(None);
         }
-        let ready = match self.codec {
-            VideoCodec::H264 => self.avcc.is_some(),
-            VideoCodec::H265 => self.sets.complete(),
-        };
-        if !ready {
+        if self.config.is_none() {
             if key {
-                match self.codec {
-                    VideoCodec::H264 => bail!("stream buffer keyframe without SPS/PPS"),
-                    VideoCodec::H265 => bail!("stream buffer keyframe without VPS/SPS/PPS"),
-                }
+                bail!("stream buffer keyframe without its parameter sets");
             }
             return Ok(None);
         }
@@ -178,9 +168,13 @@ fn parse_adts(mut data: &[u8]) -> Option<Vec<(Au, u32, u32)>> {
 /// Audio state for one stream: the ADTS header from the first frame gives the
 /// AudioSpecificConfig, and frame durations advance the audio clock (the
 /// stream-buffer audio header carries no PTS).
+#[derive(Default)]
 struct AudioFeed {
     cfg: Option<AacConfig>,
-    next_ts_ms: Option<u32>,
+    next_ts_ms: u32,
+    /// At the last picture: its stream time, `next_ts_ms`, and the reader's
+    /// skips.
+    picture: (u64, u32, u64),
     warned_format: bool,
 }
 
@@ -192,12 +186,16 @@ type AacConfig = ([u8; 2], u32, u8);
 type AacUnit = (Vec<u8>, u32, Option<AacConfig>);
 
 impl AudioFeed {
-    fn new() -> Self {
-        AudioFeed {
-            cfg: None,
-            next_ts_ms: None,
-            warned_format: false,
+    /// A picture went out at stream time `ms`. When the reader has skipped
+    /// (`skips`, its count) since the last one, so must the audio clock.
+    fn picture(&mut self, ms: u64, skips: u64) {
+        let (last_ms, last_ts, last_skips) = self.picture;
+        if skips != last_skips && self.cfg.is_some() {
+            let heard = self.next_ts_ms.wrapping_sub(last_ts);
+            let missed = (ms.saturating_sub(last_ms) as u32).saturating_sub(heard);
+            self.next_ts_ms = self.next_ts_ms.wrapping_add(missed);
         }
+        self.picture = (ms, self.next_ts_ms, skips);
     }
 
     /// Convert one stream-buffer audio frame to raw AAC access units with
@@ -222,9 +220,9 @@ impl AudioFeed {
         for (au, rate, samples) in frames {
             let cfg = (au.asc(), rate, au.channels);
             let new_cfg = (self.cfg.replace(cfg) != Some(cfg)).then_some(cfg);
-            let ts = *self.next_ts_ms.get_or_insert(0);
+            let ts = self.next_ts_ms;
             let dur = ((samples as u64 * 1000 + rate as u64 / 2) / rate as u64) as u32;
-            self.next_ts_ms = Some(ts.wrapping_add(dur.max(1)));
+            self.next_ts_ms = ts.wrapping_add(dur.max(1));
             out.push((au.data, ts, new_cfg));
         }
         out
@@ -275,12 +273,13 @@ pub async fn stream_once(
     if !feed.new_header(&mut mux, &mut out) {
         bail!("stream buffer has no parameter sets");
     }
-    mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
+    let mut audio = AudioFeed::default();
+    let ms = mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
+    audio.picture(ms, reader.overruns());
     reader.recycle(first);
     sink.send(&mut out).await?;
     tracing::info!(key, channel, stream, codec = ?codec, "stream buffer media connected");
 
-    let mut audio = AudioFeed::new();
     let mut audio_waiting = 0;
     loop {
         tokio::select! {
@@ -306,7 +305,8 @@ pub async fn stream_once(
                             if pic.keyframe {
                                 feed.new_header(&mut mux, &mut out);
                             }
-                            mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
+                            let ms = mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
+                            audio.picture(ms, reader.overruns());
                         }
                         pic.is_some()
                     }
@@ -332,19 +332,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn annex_b_and_avcc() {
+    fn avcc_layout() {
         let sps = [0x67u8, 0x42, 0xc0, 0x1e, 0x11];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
-        let idr = [0x65u8, 0x88, 0x84, 0x01, 0x02];
-        let mut data = Vec::new();
-        data.extend_from_slice(&[0, 0, 0, 1]);
-        data.extend_from_slice(&sps);
-        data.extend_from_slice(&[0, 0, 0, 1]);
-        data.extend_from_slice(&pps);
-        data.extend_from_slice(&[0, 0, 0, 1]);
-        data.extend_from_slice(&idr);
-        let nals = annex_b_nals(&data);
-        assert_eq!(nals, vec![&sps[..], &pps[..], &idr[..]]);
         let avcc = make_avcc(&sps, &pps).unwrap();
         assert_eq!(&avcc[..6], &[1, 0x42, 0xc0, 0x1e, 0xff, 0xe1]);
         assert_eq!(&avcc[6..8], &(sps.len() as u16).to_be_bytes());
@@ -366,7 +356,6 @@ mod tests {
                 keyframe: true,
             },
             pts: 2_000_000,
-            time: 0,
             ai: None,
             data: payload,
         };
@@ -374,7 +363,7 @@ mod tests {
         let pic = feed.prepare(&frame).unwrap().unwrap();
         assert_eq!((pic.ts_ms, pic.keyframe), (2000, true));
         assert_eq!(pic.nals, [&idr[..]], "SPS and PPS go in the header");
-        assert!(feed.avcc.is_some());
+        assert!(feed.config.is_some());
     }
 
     /// H.265 parameter sets and AUD in a frame go in the header, and an IRAP
@@ -387,7 +376,6 @@ mod tests {
                 keyframe: false,
             },
             pts: 0,
-            time: 0,
             ai: None,
             data: nals
                 .iter()
@@ -430,7 +418,7 @@ mod tests {
         assert_eq!(&au.data[..5], &[0x11, 0x22, 0x33, 0x44, 0x55]);
         assert_eq!(au.asc(), [0x14, 0x08]);
 
-        let mut audio = AudioFeed::new();
+        let mut audio = AudioFeed::default();
         let items = audio.prepare(4, &frame);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].0.len(), 249);
@@ -441,5 +429,23 @@ mod tests {
         assert_eq!(next[0].2, None);
         // Other format indices are ignored, not mistaken for ADTS.
         assert!(audio.prepare(0, &frame).is_empty());
+    }
+
+    #[test]
+    fn audio_clock_follows_the_reader_over_a_skip() {
+        let mut frame = vec![0u8; 256];
+        frame[..7].copy_from_slice(&[0xff, 0xf9, 0x60, 0x40, 0x20, 0x02, 0x00]);
+        let mut audio = AudioFeed::default();
+        let next = |audio: &mut AudioFeed| audio.prepare(4, &frame)[0].1;
+        audio.picture(0, 0);
+        assert_eq!(next(&mut audio), 0);
+        // Pictures alone don't move it.
+        audio.picture(100, 0);
+        assert_eq!(next(&mut audio), 64);
+        // 5 s to the next picture, 64 ms of them heard before the skip.
+        audio.picture(5100, 1);
+        assert_eq!(next(&mut audio), 64 + 5000);
+        audio.picture(5200, 1);
+        assert_eq!(next(&mut audio), 64 + 5064);
     }
 }

@@ -4,7 +4,7 @@
 //! RAM remembers when the bridge last started.
 
 use super::paths::Paths;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 pub const RESTART_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -29,10 +29,7 @@ pub async fn wait_restart_interval(paths: &Paths, interval: Duration) {
     if let Some(dir) = paths.started.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let stamp = crate::clock::now_ms() / 1000;
     if let Err(e) = std::fs::write(&paths.started, format!("{stamp}\n")) {
         tracing::warn!(
             path = %paths.started.display(),

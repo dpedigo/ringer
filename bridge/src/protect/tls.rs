@@ -11,9 +11,8 @@ pub fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-/// Accepts any server certificate. Protect's is self-signed and we pin nothing
-/// on it — the camera's OWN client cert is the identity Protect checks (it pins
-/// that fingerprint). So this is not an auth downgrade for us.
+/// Accepts any server certificate: Protect's is self-signed. The identity that
+/// is checked is the camera's own certificate, which Protect pins.
 #[derive(Debug)]
 struct AcceptAnyServer;
 
@@ -92,8 +91,8 @@ pub fn load_identity(
     Ok((certs, key))
 }
 
-/// rustls client config carrying our client identity (key+cert PEM) and
-/// accepting any server cert. Ring provider, so it builds static for musl ARM.
+/// A client config with our identity (key and certificate PEM) that accepts any
+/// server certificate.
 pub fn build_tls(pem: &[u8]) -> Result<rustls::ClientConfig> {
     let (certs, key) = load_identity(pem)?;
     let provider = std::sync::Arc::new(ring_provider());

@@ -1,12 +1,13 @@
-//! The snapshots Protect asks for (GetRequest `what`), cut from the newest
-//! frame the camera has. Pure Rust (the camera has no ffmpeg): the JPEG is
+//! The snapshots Protect asks for (GetRequest `what`), cut from one
+//! the camera takes then, or from the picture kept of a detection
+//! ([`super::pictures`]). Pure Rust (the camera has no ffmpeg): the JPEG is
 //! decoded at a reduced scale (1/2 to 1/8, in the IDCT, so a 2560x1920 frame
 //! costs ~1 MB), cropped, resampled and encoded again.
 //!
 //! With live view open in the Protect app, Protect asks for a full `snapshot`
 //! every 4-7 s. Around a person event it asks for `smartDetectZoneSnapshot` and
-//! `smartDetectZoneSnapshotFullFoV` together; both are cut from one camera
-//! snapshot. On the bench camera the cuts from the 640x480 sub stream take
+//! `smartDetectZoneSnapshotFullFoV` together; both are cut from one
+//! picture. On the bench camera the cuts from the 640x480 sub stream take
 //! 0.9-1.4 s with live view and AI running (from the full frame: 1.7-2.8 s).
 
 use super::events::Events;
@@ -85,7 +86,6 @@ fn box_square(b: [u32; 4], (fw, fh): (u32, u32)) -> Rect {
     (x0, y0, side, side)
 }
 
-/// How long a snapshot upload to Protect may take.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Upload the picture a GetRequest (payload `p`) asks for, in a task of its
@@ -116,7 +116,11 @@ pub fn serve<C: Camera>(
     let (cam, http, fields) = (cam.clone(), http.clone(), p["formFields"].clone());
     tokio::spawn(async move {
         let _permit = permit;
-        let frame = match (kept, source_size(&what, last_box)) {
+        let cut = Cut::for_what(&what, last_box);
+        // The cut's output size, so the camera can pick its smallest stream that
+        // covers it (a 640x480 sub stream for both current cut sizes on the bench
+        // camera).
+        let frame = match (kept, cut.as_ref().map(Cut::out_size)) {
             (Some(jpeg), _) => Some(jpeg),
             (None, Some((w, h))) => cam.snapshot_sized(w, h).await.map(Arc::new),
             (None, None) => cam.snapshot().await.map(Arc::new),
@@ -125,7 +129,7 @@ pub fn serve<C: Camera>(
             tracing::info!(%what, "no frame for the snapshot; not sent");
             return;
         };
-        let jpeg = snapshot_for(&what, frame, last_box).await;
+        let jpeg = snapshot_for(&what, frame, cut).await;
         match upload(&http, &uri, jpeg, &fields).await {
             Ok(()) => tracing::info!(%what, "uploaded snapshot"),
             Err(e) => tracing::warn!(%what, err = %e, "snapshot upload failed"),
@@ -159,14 +163,6 @@ async fn upload(
         .await?
         .error_for_status()?;
     Ok(())
-}
-
-/// The source JPEG size to ask the camera for a GetRequest `what`, or None for
-/// the full frame (`snapshot` and anything else that isn't cut): the cut's
-/// output size, so the camera can pick its smallest stream that covers it (a
-/// 640x480 sub stream for both current cut sizes on the bench camera).
-fn source_size(what: &str, last_box: Option<[u32; 4]>) -> Option<(u32, u32)> {
-    Cut::for_what(what, last_box).map(|cut| cut.out_size())
 }
 
 /// Whether `what` is a detection's thumbnail, which the picture kept from
@@ -233,15 +229,10 @@ fn shrink(jpeg: Vec<u8>) -> anyhow::Result<Vec<u8>> {
     cut_jpeg(&jpeg, &Cut::Whole(ow, oh))
 }
 
-/// JPEG for a GetRequest `what`, cut from `frame`. `last_box` is the last
-/// detection's best box. A frame that can't be cut is sent whole.
-async fn snapshot_for(
-    what: &str,
-    frame: impl Into<Arc<Vec<u8>>>,
-    last_box: Option<[u32; 4]>,
-) -> Vec<u8> {
-    let src = frame.into();
-    let Some(cut) = Cut::for_what(what, last_box) else {
+/// JPEG for a GetRequest `what`: `cut` from `src`, or all of it. A frame that
+/// can't be cut is sent whole.
+async fn snapshot_for(what: &str, src: Arc<Vec<u8>>, cut: Option<Cut>) -> Vec<u8> {
+    let Some(cut) = cut else {
         return Arc::unwrap_or_clone(src);
     };
     let input = src.clone();
@@ -397,17 +388,6 @@ mod tests {
         assert_eq!(Cut::for_what("snapshot", b), None);
     }
 
-    #[test]
-    fn source_size_is_the_cut_output_size() {
-        assert_eq!(source_size("smartDetectFullFoV", None), Some((640, 360)));
-        assert_eq!(source_size("motionSnapshot", None), Some((360, 360)));
-        assert_eq!(
-            source_size("smartDetectZoneSnapshot", Some([1, 2, 3, 4])),
-            Some((360, 360))
-        );
-        assert_eq!(source_size("snapshot", None), None);
-    }
-
     /// A `w` x `h` JPEG, red on the left half and blue on the right.
     fn halves(w: u16, h: u16) -> Vec<u8> {
         let mut px = Vec::new();
@@ -444,24 +424,33 @@ mod tests {
 
     #[tokio::test]
     async fn cuts_a_camera_frame_without_ffmpeg() {
-        let frame = halves(2560, 1920);
-        let get = |what: &'static str, b| {
-            let frame = frame.clone();
-            async move { look(&snapshot_for(what, frame, b).await) }
-        };
-        assert_eq!(get("smartDetectFullFoV", None).await.0, (640, 360));
-        assert_eq!(get("motionSnapshot", None).await.0, (360, 360));
-        // A box on the right half gives a blue square, on the left a red one.
-        let (size, [r, _, b]) = get("smartDetectZoneSnapshot", Some([800, 400, 100, 200])).await;
-        assert_eq!(size, (360, 360));
-        assert!(b > 180 && r < 60, "right box: r {r} b {b}");
-        let (_, [r, _, b]) = get("smartDetectZoneSnapshot", Some([50, 400, 100, 200])).await;
-        assert!(r > 180 && b < 60, "left box: r {r} b {b}");
-        // The full snapshot is the frame itself.
-        let full = snapshot_for("snapshot", frame.clone(), None).await;
-        assert_eq!(full, frame);
+        // The main stream's size and the sub stream's, which cuts are made of.
+        for (w, h) in [(2560, 1920), (640, 480)] {
+            let frame = Arc::new(halves(w, h));
+            let get = |what: &'static str, b| {
+                let cut = Cut::for_what(what, b);
+                let frame = frame.clone();
+                async move { look(&snapshot_for(what, frame, cut).await) }
+            };
+            assert_eq!(get("smartDetectFullFoV", None).await.0, (640, 360));
+            assert_eq!(get("motionSnapshot", None).await.0, (360, 360));
+            // A box on the right half gives a blue square, on the left a red one.
+            let (size, [r, _, b]) =
+                get("smartDetectZoneSnapshot", Some([800, 400, 100, 200])).await;
+            assert_eq!(size, (360, 360));
+            assert!(b > 180 && r < 60, "{w}x{h}, right box: r {r} b {b}");
+            let (_, [r, _, b]) = get("smartDetectZoneSnapshot", Some([50, 400, 100, 200])).await;
+            assert!(r > 180 && b < 60, "{w}x{h}, left box: r {r} b {b}");
+            // The full snapshot is the frame itself.
+            assert_eq!(snapshot_for("snapshot", frame.clone(), None).await, *frame);
+        }
         // Not a JPEG: sent as it is.
-        let junk = snapshot_for("motionSnapshot", vec![1, 2, 3], None).await;
+        let junk = snapshot_for(
+            "motionSnapshot",
+            Arc::new(vec![1, 2, 3]),
+            Some(Cut::Square(None)),
+        )
+        .await;
         assert_eq!(junk, vec![1, 2, 3]);
     }
 
@@ -474,22 +463,5 @@ mod tests {
         let small = halves(640, 480);
         assert_eq!(shrink(small.clone()).unwrap(), small);
         assert!(shrink(vec![1, 2, 3]).is_err());
-    }
-
-    #[tokio::test]
-    async fn cuts_a_small_sized_camera_frame() {
-        // The 640x480 JPEG the camera gives for a cut; the fast path.
-        let frame = halves(640, 480);
-        let get = |what: &'static str, b| {
-            let frame = frame.clone();
-            async move { look(&snapshot_for(what, frame, b).await) }
-        };
-        assert_eq!(get("smartDetectFullFoV", None).await.0, (640, 360));
-        assert_eq!(get("motionSnapshot", None).await.0, (360, 360));
-        let (size, [r, _, b]) = get("smartDetectZoneSnapshot", Some([800, 400, 100, 200])).await;
-        assert_eq!(size, (360, 360));
-        assert!(b > 180 && r < 60, "right box: r {r} b {b}");
-        let (_, [r, _, b]) = get("smartDetectZoneSnapshot", Some([50, 400, 100, 200])).await;
-        assert!(r > 180 && b < 60, "left box: r {r} b {b}");
     }
 }

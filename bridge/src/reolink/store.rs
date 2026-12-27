@@ -34,50 +34,54 @@ pub struct Family {
     pub len: usize,
 }
 
-macro_rules! fam {
-    ($id:ident, $name:literal, $notify:literal, $set:literal, $get:expr, $len:literal) => {
-        pub const $id: Family = Family {
-            name: $name,
+/// Declare the families, and [`FAMILIES`] with all of them:
+/// `NAME(notify, set, get, len)`.
+macro_rules! families {
+    ($($id:ident($notify:literal, $set:literal, $get:expr, $len:literal);)*) => {
+        $(pub const $id: Family = Family {
+            name: stringify!($id),
             notify: $notify,
             set: $set,
             get: $get,
             len: $len,
-        };
+        };)*
+
+        const FAMILIES: &[&Family] = &[$(&$id,)* &WIFI];
     };
 }
 
-fam!(UPDATE, "UPDATE", 2012, 2011, None, 12);
-fam!(REC, "REC", 2066, 2064, None, 40);
-fam!(REC_TASK, "REC_TASK", 2065, 2063, None, 688);
-fam!(PRIVATE_MASK, "PRIVATE_MASK", 2082, 2081, Some(2084), 108);
-fam!(OSD, "OSD", 2102, 2101, Some(2104), 88);
-fam!(MD, "MD", 2122, 2121, Some(2125), 15740);
-// `router`'s 2126 handler writes `/mnt/para/ai.cfg` and pushes 2128 to
-// modules registered for it (`device`'s AI module copies all 24 bytes into its
-// channel context).
-fam!(AI_CFG, "AI_CFG", 2128, 2126, None, 24);
-// Written to CONF directly, which pushes them to `device`: `cgiserver`'s
-// SetIsp also sends a 9002 threshold message that fails (-13) without
-// `device`.
-fam!(ISP_ADVANCE, "ISP_ADVANCE", 2182, 2181, Some(2187), 420);
-fam!(ISP_BASE, "ISP_BASE", 2184, 2183, Some(2188), 32);
-fam!(ENC, "ENC", 2223, 2221, Some(2222), 268);
-fam!(AUDIO_CUSTOM, "AUDIO_CUSTOM", 2275, 2274, None, 32);
-fam!(DEV_NAME, "DEV_NAME", 2325, 2324, None, 32);
-// Read-only device identity families (no SET message).
-fam!(DEV_INFO, "DEV_INFO", 2326, 0, Some(2327), 32);
-fam!(SYS_VERSION, "SYS_VERSION", 2328, 0, Some(2329), 384);
-fam!(POWER_LED, "POWER_LED", 2331, 2330, Some(2332), 8);
-fam!(AI_PEOPLE, "AI_PEOPLE", 2431, 2432, Some(2433), 15536);
-fam!(AI_FACE, "AI_FACE", 2436, 2437, Some(2438), 15536);
-fam!(AI_VEHICLE, "AI_VEHICLE", 2441, 2442, Some(2443), 15536);
-fam!(AI_DOG_CAT, "AI_DOG_CAT", 2446, 2447, Some(2448), 15536);
-fam!(AI_PACKAGE, "AI_PACKAGE", 2456, 2457, Some(2458), 15536);
+families! {
+    UPDATE(2012, 2011, None, 12);
+    REC(2066, 2064, None, 40);
+    REC_TASK(2065, 2063, None, 688);
+    PRIVATE_MASK(2082, 2081, Some(2084), 108);
+    OSD(2102, 2101, Some(2104), 88);
+    MD(2122, 2121, Some(2125), 15740);
+    // `router`'s 2126 handler writes `/mnt/para/ai.cfg` and pushes 2128 to
+    // modules registered for it (`device`'s AI module copies all 24 bytes into its
+    // channel context).
+    AI_CFG(2128, 2126, None, 24);
+    // Written to CONF directly, which pushes them to `device`: `cgiserver`'s
+    // SetIsp also sends a 9002 threshold message that fails (-13) without
+    // `device`.
+    ISP_ADVANCE(2182, 2181, Some(2187), 420);
+    ISP_BASE(2184, 2183, Some(2188), 32);
+    ENC(2223, 2221, Some(2222), 268);
+    AUDIO_CUSTOM(2275, 2274, None, 32);
+    DEV_NAME(2325, 2324, None, 32);
+    // Read-only device identity families (no SET message).
+    DEV_INFO(2326, 0, Some(2327), 32);
+    SYS_VERSION(2328, 0, Some(2329), 384);
+    POWER_LED(2331, 2330, Some(2332), 8);
+    AI_PEOPLE(2431, 2432, Some(2433), 15536);
+    AI_FACE(2436, 2437, Some(2438), 15536);
+    AI_VEHICLE(2441, 2442, Some(2443), 15536);
+    AI_DOG_CAT(2446, 2447, Some(2448), 15536);
+    AI_PACKAGE(2456, 2457, Some(2458), 15536);
+}
 
-/// The camera's Wi-Fi config (`link.cfg`): 804 bytes, pushed as NOTIFY at
-/// registration and after each SET. `MSG_CFG_WIFI_DEF_GET` returns the
-/// default, not the current struct, so there is no GET here; `wifi.rs` has
-/// the layout and only changes the station SSID/key.
+/// The camera's Wi-Fi config (`link.cfg`). It has no GET: `wifi.rs`, which has
+/// the layout, says why.
 pub const WIFI: Family = Family {
     name: "WIFI",
     notify: super::wifi::MSG_CFG_WIFI_NOTIFY,
@@ -85,30 +89,6 @@ pub const WIFI: Family = Family {
     get: None,
     len: super::wifi::CONFIG_LEN,
 };
-
-pub const FAMILIES: [&Family; 21] = [
-    &UPDATE,
-    &REC,
-    &REC_TASK,
-    &PRIVATE_MASK,
-    &OSD,
-    &MD,
-    &AI_CFG,
-    &ISP_ADVANCE,
-    &ISP_BASE,
-    &ENC,
-    &AUDIO_CUSTOM,
-    &DEV_NAME,
-    &DEV_INFO,
-    &SYS_VERSION,
-    &POWER_LED,
-    &AI_PEOPLE,
-    &AI_FACE,
-    &AI_VEHICLE,
-    &AI_DOG_CAT,
-    &AI_PACKAGE,
-    &WIFI,
-];
 
 /// The NOTIFY ids to register for (the bus registration's message list).
 pub fn notifies() -> impl Iterator<Item = u32> {
@@ -172,7 +152,6 @@ pub async fn edit(
     Ok(changed)
 }
 
-/// Reboot the camera (`MSG_POWER_RESET` to the router, as `cgiserver` does).
 pub fn reboot(bus: &Bus) -> Result<()> {
     bus.post(ROTE, MSG_POWER_RESET, le::words(&[1, 1], 140))
 }

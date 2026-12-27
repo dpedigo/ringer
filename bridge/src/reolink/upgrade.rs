@@ -35,11 +35,8 @@
 //! `upgrade`'s output. After START, `upgrade` kills the other app processes,
 //! the bridge included, writes flash and reboots.
 //!
-//! On the camera the running bridge already holds the router's one plain-client
-//! module slot (144), so `ringer upgrade` normally sends the request over
-//! the bridge's local control socket (`super::ctl`), and the bridge does the
-//! upgrade on its own bus connection. Only when no bridge answers there does
-//! the subcommand open its own bus connection.
+//! `ringer upgrade` has the running bridge do this over its bus connection
+//! (`super::ctl`), and opens its own only when no bridge answers.
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -123,7 +120,7 @@ pub(super) async fn wait_connected(bus: &Bus) -> Result<()> {
 
 /// Refuse anything that isn't a PAK before connecting to the bus or touching
 /// the camera.
-pub fn check_pak_magic(path: &Path) -> Result<u32> {
+fn check_pak_magic(path: &Path) -> Result<()> {
     let mut f = std::fs::File::open(path)
         .with_context(|| format!("opening firmware {}", path.display()))?;
     let mut b = [0u8; 4];
@@ -136,7 +133,7 @@ pub fn check_pak_magic(path: &Path) -> Result<u32> {
             path.display()
         );
     }
-    Ok(magic)
+    Ok(())
 }
 
 /// Refuse an image for another model: its file name must start with this
@@ -161,16 +158,14 @@ fn staged_name(board: &str) -> String {
 /// `upgrade` has accepted `MSG_UPDATE_START`; the camera then reboots to run
 /// `/mnt/tmp/update`.
 pub async fn stage(bus: &Bus, path: &Path) -> Result<()> {
-    let mut logged = false;
     stage_progress(bus, path, |sent, total, percent| {
-        if sent == 0 && !logged {
-            logged = true;
+        if sent == 0 {
             tracing::info!(
                 file = %path.display(),
                 size = total,
                 "uploading firmware to upgrade"
             );
-        } else if percent > 0 {
+        } else {
             tracing::info!(sent, total, percent, "firmware upload");
         }
     })
@@ -192,7 +187,6 @@ where
     let staged = staged_name(&board);
     let file_name = staged.as_str();
     tracing::info!(file = %path.display(), staged = file_name, "staging firmware");
-    // 1. MSG_UPDATE_CHECK_VER: 132 bytes, u32 channel + 128-byte version/name.
     let mut check = vec![0u8; 132];
     let name_bytes = file_name.as_bytes();
     let n = name_bytes.len().min(127);
@@ -209,18 +203,15 @@ where
         other => bail!("upgrade: version check failed (code {other})"),
     }
 
-    // 2. MSG_UPDATE_PREPARE: no payload.
     let ack = bus
         .request(AUTO, MSG_UPDATE_PREPARE, Vec::new(), TIMEOUT)
         .await
         .context("MSG_UPDATE_PREPARE")?;
     ensure_ack(&ack, "MSG_UPDATE_PREPARE")?;
 
-    // 3. The file goes over upgrade's Unix socket, not the bus.
     progress(0, total, 0);
     upload(path, file_name, total, &mut progress).await?;
 
-    // 4. MSG_UPDATE_START: 3716 bytes as cgiserver builds it.
     let start = le::words(&[0, 0, 0, 2, 1], UPDATE_START_LEN);
     let ack = bus
         .request(AUTO, MSG_UPDATE_START, start, TIMEOUT)

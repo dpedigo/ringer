@@ -21,7 +21,7 @@ enum Input {
     Opus(Vec<u8>),
 }
 
-/// A talk session playing on the speaker. Dropping it (at [`TalkSink::end`])
+/// A talk session playing on the speaker. Dropping it
 /// ends the session's task, which drains and closes the speaker.
 pub struct Speaker(mpsc::UnboundedSender<Input>);
 
@@ -34,18 +34,12 @@ impl Speaker {
 }
 
 impl TalkSink for Speaker {
-    fn aac(&mut self, units: Vec<Au>) -> std::io::Result<()> {
+    fn aac(&mut self, units: Vec<Au>) {
         let _ = self.0.send(Input::Units(units));
-        Ok(())
     }
 
-    fn opus(&mut self, packet: &[u8]) -> std::io::Result<()> {
+    fn opus(&mut self, packet: &[u8]) {
         let _ = self.0.send(Input::Opus(packet.to_vec()));
-        Ok(())
-    }
-
-    fn end(self: Box<Self>) -> std::io::Result<String> {
-        Ok("(speaker)".into())
     }
 }
 
@@ -276,6 +270,9 @@ struct Link {
     presses: u64,
     next_open: Instant,
     open_failing: bool, // logged the current failure already
+    /// What the device holds of this handle's frames.
+    pacer: Pacer,
+    stats: Stats,
 }
 
 impl Link {
@@ -286,10 +283,12 @@ impl Link {
             presses: 0,
             next_open,
             open_failing: false,
+            pacer: Pacer::default(),
+            stats: Stats::default(),
         }
     }
 
-    async fn open(&mut self, stats: &mut Stats) {
+    async fn open(&mut self) {
         self.next_open = Instant::now() + REOPEN_AFTER_FAIL;
         // Before the request: a press while OPEN is in flight must count.
         let presses = self.bus.doorbell_presses();
@@ -303,11 +302,11 @@ impl Link {
                 tracing::info!(handle = h, ret = a.ret, "TALKBACK: speaker opened");
                 self.handle = Some(h);
                 self.presses = presses;
-                stats.opens += 1;
+                self.stats.opens += 1;
                 self.open_failing = false;
             }
             other => {
-                stats.open_fails += 1;
+                self.stats.open_fails += 1;
                 let why = match &other {
                     Ok(a) => format!("ret {} data {:02x?}", a.ret, a.data),
                     Err(e) => format!("{e:#}"),
@@ -324,19 +323,25 @@ impl Link {
 
     /// Has the doorbell been pressed since we opened? Then `device` closed our
     /// handle without a word (its feeds still ack 0): drop it and open again
-    /// after the press's mute. True if that just happened.
-    fn check_press(&mut self) -> bool {
+    /// after the press's mute.
+    fn check_press(&mut self) {
         if self.handle.is_none() || self.bus.doorbell_presses() == self.presses {
-            return false;
+            return;
         }
         tracing::info!("TALKBACK: doorbell pressed; the camera closed talk, reopening");
-        self.handle = None;
-        self.next_open = Instant::now() + REOPEN_AFTER_PRESS;
-        true
+        self.lost(REOPEN_AFTER_PRESS);
     }
 
-    /// FEED one frame; false if the handle is no longer good.
-    async fn feed(&mut self, h: u32, f: &Frame, stats: &mut Stats) -> bool {
+    /// The handle is no longer good, and the device's queue gone with it.
+    fn lost(&mut self, reopen_after: Duration) {
+        self.handle = None;
+        self.pacer.reset();
+        self.next_open = Instant::now() + reopen_after;
+    }
+
+    /// FEED one frame; false if there is no good handle (any more).
+    async fn feed(&mut self, f: &Frame) -> bool {
+        let Some(h) = self.handle else { return false };
         let feed = adpcm::feed_payload(h, f);
         let r = self
             .bus
@@ -344,12 +349,13 @@ impl Link {
             .await;
         match r {
             Ok(a) if a.ret == 0 => {
-                stats.fed += 1;
+                self.stats.fed += 1;
+                self.pacer.sent();
                 tracing::debug!(handle = h, "TALKBACK: frame accepted");
                 true
             }
             other => {
-                stats.feed_fails += 1;
+                self.stats.feed_fails += 1;
                 let why = match &other {
                     Ok(a) => format!("ret {}", a.ret),
                     Err(e) => format!("{e:#}"),
@@ -360,46 +366,26 @@ impl Link {
                 let _ = self
                     .bus
                     .post(AUDO, MSG_TALK_CLOSE, h.to_le_bytes().to_vec());
-                self.handle = None;
-                self.next_open = Instant::now() + REOPEN_AFTER_DROP;
+                self.lost(REOPEN_AFTER_DROP);
                 false
             }
         }
     }
-}
 
-/// Feed `f` and tell the pacer; false (pacer reset) if the handle was lost.
-async fn feed_frame(
-    link: &mut Link,
-    pacer: &mut Pacer,
-    stats: &mut Stats,
-    h: u32,
-    f: &Frame,
-) -> bool {
-    if link.feed(h, f, stats).await {
-        pacer.sent();
-        true
-    } else {
-        pacer.reset();
-        false
-    }
-}
-
-/// Send `n` silence frames (see [`Pacer::padding`]).
-async fn pad(n: usize, talker: &mut Talker, link: &mut Link, pacer: &mut Pacer, stats: &mut Stats) {
-    let Some(h) = link.handle else { return };
-    if n > 0 {
+    async fn pad(&mut self, n: usize, talker: &mut Talker) {
+        if self.handle.is_none() || n == 0 {
+            return;
+        }
         tracing::info!(
             frames = n,
             "TALKBACK: padding a short utterance with silence"
         );
-    }
-    for _ in 0..n {
-        let f = talker.silence();
-        if !feed_frame(link, pacer, stats, h, &f).await {
-            return;
+        for _ in 0..n {
+            if !self.feed(&talker.silence()).await {
+                return;
+            }
+            self.stats.padded += 1;
         }
-        stats.padded += 1;
     }
 }
 
@@ -409,9 +395,7 @@ async fn pad(n: usize, talker: &mut Talker, link: &mut Link, pacer: &mut Pacer, 
 async fn bus_session(bus: Bus, mut rx: mpsc::UnboundedReceiver<Input>) {
     let started = Instant::now();
     let mut talker = Talker::new();
-    let mut pacer = Pacer::default();
     let mut link = Link::new(bus, started);
-    let mut stats = Stats::default();
     // Ticks since the last new frame.
     let mut quiet = 0u32;
     // Anchored at the session start; Delay so a stalled tick (an OPEN waiting
@@ -422,16 +406,16 @@ async fn bus_session(bus: Bus, mut rx: mpsc::UnboundedReceiver<Input>) {
         tokio::select! {
             input = rx.recv() => match input {
                 Some(input) => {
-                    let made = stats.frames;
+                    let made = link.stats.frames;
                     match input {
                         Input::Units(units) => {
                             for au in &units {
-                                talker.push_au(au, &mut stats);
+                                talker.push_au(au, &mut link.stats);
                             }
                         }
-                        Input::Opus(packet) => talker.push_opus(&packet, &mut stats),
+                        Input::Opus(packet) => talker.push_opus(&packet, &mut link.stats),
                     }
-                    if stats.frames != made {
+                    if link.stats.frames != made {
                         quiet = 0;
                     }
                 }
@@ -439,38 +423,35 @@ async fn bus_session(bus: Bus, mut rx: mpsc::UnboundedReceiver<Input>) {
             },
             _ = tick.tick() => {
                 quiet = quiet.saturating_add(1);
-                pacer.tick();
-                if link.check_press() {
-                    pacer.reset();
-                }
+                link.pacer.tick();
+                link.check_press();
                 if link.handle.is_none()
                     && !talker.queue.is_empty()
                     && Instant::now() >= link.next_open
                 {
-                    pacer.reset();
-                    link.open(&mut stats).await;
+                    link.open().await;
                 }
-                if let Some(h) = link.handle {
-                    for _ in 0..pacer.budget(talker.queue.len()) {
+                if link.handle.is_some() {
+                    for _ in 0..link.pacer.budget(talker.queue.len()) {
                         let Some(f) = talker.queue.pop_front() else { break };
-                        if !feed_frame(&mut link, &mut pacer, &mut stats, h, &f).await {
+                        if !link.feed(&f).await {
                             break;
                         }
                     }
                 }
                 // The utterance (or what followed an underrun) is too short
                 // for the device to start: top it up with silence.
-                let n = pacer.padding(talker.queue.is_empty(), quiet);
-                pad(n, &mut talker, &mut link, &mut pacer, &mut stats).await;
+                let n = link.pacer.padding(talker.queue.is_empty(), quiet);
+                link.pad(n, &mut talker).await;
             }
         }
     }
+    // Normally the idle wait already drained the device; if not, make the tail
+    // play (pad it to the start threshold) and let it finish.
+    let real = link.pacer.queued as u64;
+    let n = link.pacer.padding(true, PAD_GRACE_TICKS);
+    link.pad(n, &mut talker).await;
     if let Some(h) = link.handle {
-        // Normally the idle wait already drained the device; if not, make the
-        // tail play (pad it to the start threshold) and let it finish.
-        let real = pacer.queued as u64;
-        let n = pacer.padding(true, PAD_GRACE_TICKS);
-        pad(n, &mut talker, &mut link, &mut pacer, &mut stats).await;
         if real > 0 {
             tokio::time::sleep(Duration::from_millis(adpcm::FRAME_MS * (real + 1))).await;
         }
@@ -485,7 +466,7 @@ async fn bus_session(bus: Bus, mut rx: mpsc::UnboundedReceiver<Input>) {
     tracing::info!(
         secs = format!("{:.1}", started.elapsed().as_secs_f32()),
         left = talker.queue.len(),
-        ?stats,
+        stats = ?link.stats,
         "TALKBACK: speaker session ended"
     );
 }

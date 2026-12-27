@@ -50,12 +50,11 @@ struct State {
     /// The tracks that left, the last one last, until the next motion starts;
     /// with the file names in their leave messages.
     left: VecDeque<([Value; 2], Thumbnail)>,
-    /// Best box (0-1000 scale) of the last detection, for cropping its thumbnail.
+    /// The last box of a detection (0-1000 scale), for cropping its thumbnail.
     last_box: Option<[u32; 4]>,
 }
 
 impl Pictures {
-    /// Best box of the last detection (0-1000 scale).
     pub fn last_box(&self) -> Option<[u32; 4]> {
         self.state.lock().unwrap().last_box
     }

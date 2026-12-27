@@ -1,5 +1,5 @@
 //! End-to-end scene tests in the emulated camera (`firmware/qemu/boot.sh`):
-//! boot the direct image with `--scene` (the two-frame CC0 person, vehicle,
+//! boot the image with `--scene` (the two-frame CC0 person, vehicle,
 //! dog, people and package sequences), adopt from a fake Protect, and check
 //! what `device`'s 8011 records and Protect `EventSmartDetect` messages carry
 //! (and that the vehicle's leave event follows when the detector drops it).
@@ -15,11 +15,11 @@ mod common;
 
 use common::emulator::{
     adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator,
-    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu,
+    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu, RunGuard,
+    SLOW,
 };
-use common::{repo_dir, FakeProtect};
+use common::{repo_dir, Conn, FakeProtect};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const BASE_CFG: &str = r#"name = "Emulated Scene Doorbell"
@@ -48,19 +48,14 @@ fn detect_leave_matches(m: &Value, obj: &str, tracker: u64) -> bool {
 /// Wait for an object's EventSmartDetect `enter`: the bridge only sends it on
 /// a fresh detection, and under qemu the scene detector drops and re-detects
 /// the object irregularly (gaps of up to ~30 s).
-async fn recv_detect_enter(c: &mut common::Conn, obj: &str, timeout: Duration) -> Value {
+async fn recv_detect_enter(c: &mut Conn, obj: &str, timeout: Duration) -> Value {
     c.recv_where_timeout(&format!("a {obj} EventSmartDetect enter"), timeout, |m| {
         detect_enter_matches(m, obj)
     })
     .await
 }
 
-async fn recv_detect_leave(
-    c: &mut common::Conn,
-    obj: &str,
-    tracker: u64,
-    timeout: Duration,
-) -> Value {
+async fn recv_detect_leave(c: &mut Conn, obj: &str, tracker: u64, timeout: Duration) -> Value {
     c.recv_where_timeout(&format!("a {obj} EventSmartDetect leave"), timeout, |m| {
         detect_leave_matches(m, obj, tracker)
     })
@@ -117,8 +112,6 @@ struct AiRecord {
     y1: u16,
     x2: u16,
     y2: u16,
-    score: u16,
-    class: u16,
     state: u8,
 }
 
@@ -171,8 +164,6 @@ fn ai_buffer(line: &str, offset: usize) -> Option<AiBuffer> {
             y1: g(2),
             x2: g(4),
             y2: g(6),
-            score: g(8),
-            class: g(10),
             state: r[12],
         });
     }
@@ -183,11 +174,39 @@ fn ai_buffer(line: &str, offset: usize) -> Option<AiBuffer> {
     })
 }
 
+/// Per 8011 log line with state bit `bit`: the active records in its buffer
+/// at `offset`, each with its box on Protect's scale.
+fn active_records(log: &str, bit: u32, offset: usize) -> Vec<Vec<([u32; 4], AiRecord)>> {
+    ai_lines(log)
+        .into_iter()
+        .filter(|l| ai_line_has_state_bit(l, bit))
+        .filter_map(|l| ai_buffer(l, offset))
+        .map(|b| {
+            let active = b.active().into_iter();
+            active.map(|r| (b.protect_box(r), *r)).collect()
+        })
+        .collect()
+}
+
+/// Whether the camera's hello offers `obj` detection.
+fn advertises(hello: &Value, obj: &str) -> bool {
+    let smart = hello["payload"]["features"]["smartDetect"].as_array();
+    let smart = smart.expect("hello smartDetect");
+    println!("advertised: {smart:?}");
+    smart.iter().any(|v| v == obj)
+}
+
 fn ai_lines(log: &str) -> Vec<&str> {
     log.lines().filter(|l| l.contains("msg=8011")).collect()
 }
 
-async fn start_scene(dir: &Path, pak: &Path, scene: &Path) -> (Emu, common::Conn, Value) {
+/// Boot the camera looking at `scene` and adopt it. The guard must outlive
+/// the emulator: bind it first.
+async fn start_scene(scene: &str) -> (RunGuard, Emu, Conn, Value) {
+    require_emulator();
+    let (dir, cleanup) = test_dir();
+    let (dir, scene) = (&*dir, repo_dir().join("firmware/qemu/scenes").join(scene));
+    let pak = &build_bridge_image(dir, BASE_CFG);
     prepare_flash(dir, pak);
     let ports = pick_ports();
     let emu = Emu::boot(
@@ -196,7 +215,7 @@ async fn start_scene(dir: &Path, pak: &Path, scene: &Path) -> (Emu, common::Conn
         ports,
         Boot {
             net: true,
-            scene: Some(scene),
+            scene: Some(&scene),
             ..Boot::default()
         },
     );
@@ -207,7 +226,7 @@ async fn start_scene(dir: &Path, pak: &Path, scene: &Path) -> (Emu, common::Conn
     // leaves and re-enters.
     let protect = FakeProtect::bind().await;
     let (_mac, c, hello, _agreement) = adopt_and_hello(ports, &protect).await;
-    (emu, c, hello)
+    (cleanup, emu, c, hello)
 }
 
 /// `x1, y1, x2, y2` in the 544x416 AI frame of the person in the two pictures
@@ -227,20 +246,10 @@ fn frame_boxes(log: &str, obj: &str) -> Vec<Vec<u32>> {
         .collect()
 }
 
-fn scene_dir(repo: &Path, name: &str) -> PathBuf {
-    repo.join("firmware/qemu/scenes").join(name)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_person_reaches_protect() {
-    require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let repo = repo_dir();
-    let (dir, _cleanup) = test_dir();
-    let pak_direct = build_bridge_image(&dir, BASE_CFG);
-    let scene = scene_dir(&repo, "person");
-    let (emu, mut c, _hello) = start_scene(&dir, &pak_direct, &scene).await;
+    let (_cleanup, emu, mut c, _hello) = start_scene("person").await;
 
     let event = recv_detect_enter(&mut c, "person", Duration::from_secs(180)).await;
     let coord = object_coord(&event, "person");
@@ -321,19 +330,10 @@ async fn emulated_scene_person_reaches_protect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_vehicle_reaches_protect_and_leaves() {
-    require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let repo = repo_dir();
-    let (dir, _cleanup) = test_dir();
-    let pak_direct = build_bridge_image(&dir, BASE_CFG);
-    let scene = scene_dir(&repo, "vehicle");
-    let (emu, mut c, hello) = start_scene(&dir, &pak_direct, &scene).await;
-    let smart = hello["payload"]["features"]["smartDetect"]
-        .as_array()
-        .expect("hello smartDetect");
+    let (_cleanup, emu, mut c, hello) = start_scene("vehicle").await;
     assert!(
-        smart.iter().any(|v| v == "vehicle"),
-        "doorbell did not advertise vehicle: {smart:?}"
+        advertises(&hello, "vehicle"),
+        "doorbell did not advertise vehicle"
     );
 
     let event = recv_detect_enter(&mut c, "vehicle", Duration::from_secs(180)).await;
@@ -378,19 +378,10 @@ async fn emulated_scene_vehicle_reaches_protect_and_leaves() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
-    require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let repo = repo_dir();
-    let (dir, _cleanup) = test_dir();
-    let pak_direct = build_bridge_image(&dir, BASE_CFG);
-    let scene = scene_dir(&repo, "dog");
-    let (emu, mut c, hello) = start_scene(&dir, &pak_direct, &scene).await;
-    let smart = hello["payload"]["features"]["smartDetect"]
-        .as_array()
-        .expect("hello smartDetect");
+    let (_cleanup, emu, mut c, hello) = start_scene("dog").await;
     assert!(
-        smart.iter().any(|v| v == "animal"),
-        "doorbell did not advertise animal: {smart:?}"
+        advertises(&hello, "animal"),
+        "doorbell did not advertise animal"
     );
 
     // Enable animal detection as Protect does: a ChangeSmartDetectSettings
@@ -435,37 +426,17 @@ async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
     println!("emulated scene dog box on Protect: {coord:?}");
 
     // Also check the 8011 dog/cat state bit (22) and its @528 record.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut records: Vec<([u32; 4], u16, u16)> = Vec::new();
-    loop {
-        let log = emu.bridge_log();
-        records.clear();
-        for line in ai_lines(&log) {
-            if !ai_line_has_state_bit(line, 22) {
-                continue;
-            }
-            if let Some(buf) = ai_buffer(line, 528) {
-                for r in buf.active() {
-                    records.push((buf.protect_box(r), r.score, r.class));
-                }
-            }
-        }
-        let near_dog = records
-            .iter()
-            .any(|(b, _, _)| expected.iter().any(|&e| box_close(b, e, 80)));
-        if near_dog || Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(
-        records
-            .iter()
-            .any(|(b, _, _)| expected.iter().any(|&e| box_close(b, e, 80))),
-        "no 8011 state bit 22 with an active @528 record near the dog: {records:?}"
+    let near_dog = |b: &[u32; 4]| expected.iter().any(|&e| box_close(b, e, 80));
+    let records = |log: &str| active_records(log, 22, 528).concat();
+    let log = wait_log(
+        &emu,
+        "8011 state bit 22 with an active @528 record near the dog",
+        SLOW,
+        |l| records(l).iter().any(|(b, _)| near_dog(b)),
     );
+    let records = records(&log);
     assert!(
-        records.iter().any(|(b, _, _)| box_close(&coord, *b, 10)),
+        records.iter().any(|(b, _)| box_close(&coord, *b, 10)),
         "Protect animal box {coord:?} is not one of the 8011 @528 active records {records:?}"
     );
     println!("emulated scene dog 8011 records: {records:?}");
@@ -476,19 +447,10 @@ async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_people_reaches_protect_with_multiple_records() {
-    require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let repo = repo_dir();
-    let (dir, _cleanup) = test_dir();
-    let pak_direct = build_bridge_image(&dir, BASE_CFG);
-    let scene = scene_dir(&repo, "people");
-    let (emu, mut c, hello) = start_scene(&dir, &pak_direct, &scene).await;
-    let smart = hello["payload"]["features"]["smartDetect"]
-        .as_array()
-        .expect("hello smartDetect");
+    let (_cleanup, emu, mut c, hello) = start_scene("people").await;
     assert!(
-        smart.iter().any(|v| v == "person"),
-        "doorbell did not advertise person: {smart:?}"
+        advertises(&hello, "person"),
+        "doorbell did not advertise person"
     );
 
     let event = recv_detect_enter(&mut c, "person", Duration::from_secs(180)).await;
@@ -497,34 +459,15 @@ async fn emulated_scene_people_reaches_protect_with_multiple_records() {
     // The people scene has multiple people in frame; 8011 @16 carries more
     // than one active record. Protect gets one person descriptor (the largest
     // active box).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut max_active = 0;
-    let mut boxes = Vec::new();
-    loop {
-        let log = emu.bridge_log();
-        boxes.clear();
-        for line in ai_lines(&log) {
-            if !ai_line_has_state_bit(line, 18) {
-                continue;
-            }
-            if let Some(buf) = ai_buffer(line, 16) {
-                let active = buf.active();
-                max_active = max_active.max(active.len());
-                for r in active {
-                    boxes.push(buf.protect_box(r));
-                }
-            }
-        }
-        if max_active >= 2 || Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    assert!(
-        max_active >= 2,
-        "people scene never had two active @16 person records (max {max_active}); 8011 lines: {:?}",
-        ai_lines(&emu.bridge_log())
+    let log = wait_log(
+        &emu,
+        "two active @16 person records in one 8011",
+        SLOW,
+        |l| active_records(l, 18, 16).iter().any(|r| r.len() >= 2),
     );
+    let records = active_records(&log, 18, 16);
+    let max_active = records.iter().map(Vec::len).max().unwrap_or(0);
+    let boxes: Vec<[u32; 4]> = records.concat().iter().map(|r| r.0).collect();
     assert!(
         boxes.iter().any(|&b| box_close(&coord, b, 10)),
         "Protect person box {coord:?} is not one of the 8011 @16 active records {boxes:?}"
@@ -537,19 +480,10 @@ async fn emulated_scene_people_reaches_protect_with_multiple_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
 async fn emulated_scene_package_not_advertised_or_detected() {
-    require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let repo = repo_dir();
-    let (dir, _cleanup) = test_dir();
-    let pak_direct = build_bridge_image(&dir, BASE_CFG);
-    let scene = scene_dir(&repo, "package");
-    let (emu, mut c, hello) = start_scene(&dir, &pak_direct, &scene).await;
-    let smart = hello["payload"]["features"]["smartDetect"]
-        .as_array()
-        .expect("hello smartDetect");
+    let (_cleanup, emu, mut c, hello) = start_scene("package").await;
     assert!(
-        !smart.iter().any(|v| v == "package"),
-        "doorbell advertised package even though dvr.xml ai_type=23 lacks bit 64: {smart:?}"
+        !advertises(&hello, "package"),
+        "doorbell advertised package even though dvr.xml ai_type=23 lacks bit 64"
     );
 
     // The model detects the package as class 6, but dvr.xml ai_type="23"

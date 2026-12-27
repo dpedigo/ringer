@@ -14,14 +14,14 @@ use common::api::{self, Client};
 use common::sandbox::{next_event, start_bus, wait_for, Opts};
 use common::{FakeProtect, MAC, STEP, TOKEN};
 use ringer::camera::{Camera, Event, ObjectType};
-use ringer::protect::{settings as ps, tls as protect_tls};
+use ringer::protect::settings as ps;
 use ringer::reolink::bus::Bus;
 use ringer::reolink::fields::private_mask::{self, Orientation};
 use ringer::reolink::fields::update;
 use ringer::reolink::settings::{apply, Applied};
 use ringer::reolink::{config, info, le, store, view, Device};
-use ringer::Args;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -172,8 +172,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
 }
 
 /// The state of every object type: only `on` detected.
-fn only(on: Option<ObjectType>) -> Vec<(ObjectType, bool)> {
-    ObjectType::ALL.map(|o| (o, Some(o) == on)).to_vec()
+fn only(on: Option<ObjectType>) -> BTreeSet<ObjectType> {
+    on.into_iter().collect()
 }
 
 /// Protect's settings written to the stock router's config store, and read
@@ -576,15 +576,16 @@ fn alarm_state(v: &Value, key: &str) -> i64 {
 
 /// The four types the bridge maps from the bus, as `cgiserver`'s
 /// `GetAiState` reports them (ignoring face and the `support` flags).
-fn cgi_objects(v: &Value) -> Vec<(ObjectType, bool)> {
+fn cgi_objects(v: &Value) -> BTreeSet<ObjectType> {
     [
         ("people", ObjectType::Person),
         ("vehicle", ObjectType::Vehicle),
         ("dog_cat", ObjectType::Animal),
         ("package", ObjectType::Package),
     ]
-    .iter()
-    .map(|(k, obj)| (*obj, alarm_state(v, k) != 0))
+    .into_iter()
+    .filter(|(k, _)| alarm_state(v, k) != 0)
+    .map(|(_, obj)| obj)
     .collect()
 }
 
@@ -821,45 +822,19 @@ async fn firmware_upgrade_through_bridge_socket() {
             ..Default::default()
         },
         |ctx| async move {
-            let _ = protect_tls::ring_provider().install_default();
-            let dir = PathBuf::from("/mnt/tmp/upgrade-e2e");
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = common::fresh_dir("/mnt/tmp/upgrade-e2e".into());
             let ctl = dir.join("ctl.sock");
             let link = dir.join("DB_566128M5MP_W.7106_2609241883.pak");
             std::os::unix::fs::symlink(&pak, &link).unwrap();
-            let state = dir.join("state.json");
             let protect = FakeProtect::bind().await;
-            let console = format!("127.0.0.1:{}", protect.port());
-            let cert = common::fixture("test-camera.pem");
+            let console = protect.console();
             let bus_path = ctx.bus.clone();
             let cam = Device::new(bus_path.clone());
             let bus = cam.bus().clone();
-            let args = <Args as clap::Parser>::try_parse_from([
-                "ringer",
-                "--mac",
-                MAC,
-                "--cert",
-                cert.to_str().unwrap(),
-                "--state",
-                state.to_str().unwrap(),
-                "--preset",
-                "g4doorbell",
-                "--host",
-                &console,
-                "--token",
-                TOKEN,
-                "--reolink-bus",
-                &bus_path,
-                "--ctl-socket",
-                ctl.to_str().unwrap(),
-            ])
-            .unwrap();
-            let mut bridge =
-                ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
-                    .unwrap();
-            bridge.dev.adopt_port = common::free_tcp_port().await;
-            bridge.dev.discovery_port = common::free_udp_port().await;
+            let mut extra = vec!["--host", &console, "--token", TOKEN];
+            extra.extend(["--reolink-bus", &bus_path]);
+            extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
+            let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -902,9 +877,7 @@ async fn firmware_upgrade_through_bridge_socket() {
     .await;
 }
 
-/// The running bridge owns the router's one plain-client slot (module 144),
-/// so `ringer store-get` reads the config store through the bridge's
-/// local control socket and its own bus connection. The bridge must stay
+/// `ringer store-get` also goes through the running bridge, which must stay
 /// registered throughout and after the call.
 #[tokio::test]
 async fn store_get_through_bridge_socket() {
@@ -912,43 +885,17 @@ async fn store_get_through_bridge_socket() {
         "store_get_through_bridge_socket",
         Opts::default(),
         |ctx| async move {
-            let _ = protect_tls::ring_provider().install_default();
-            let dir = PathBuf::from("/mnt/tmp/store-get-e2e");
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = common::fresh_dir("/mnt/tmp/store-get-e2e".into());
             let ctl = dir.join("ctl.sock");
-            let state = dir.join("state.json");
             let protect = FakeProtect::bind().await;
-            let console = format!("127.0.0.1:{}", protect.port());
-            let cert = common::fixture("test-camera.pem");
+            let console = protect.console();
             let bus_path = ctx.bus.clone();
             let cam = Device::new(bus_path.clone());
             let bus = cam.bus().clone();
-            let args = <Args as clap::Parser>::try_parse_from([
-                "ringer",
-                "--mac",
-                MAC,
-                "--cert",
-                cert.to_str().unwrap(),
-                "--state",
-                state.to_str().unwrap(),
-                "--preset",
-                "g4doorbell",
-                "--host",
-                &console,
-                "--token",
-                TOKEN,
-                "--reolink-bus",
-                &bus_path,
-                "--ctl-socket",
-                ctl.to_str().unwrap(),
-            ])
-            .unwrap();
-            let mut bridge =
-                ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
-                    .unwrap();
-            bridge.dev.adopt_port = common::free_tcp_port().await;
-            bridge.dev.discovery_port = common::free_udp_port().await;
+            let mut extra = vec!["--host", &console, "--token", TOKEN];
+            extra.extend(["--reolink-bus", &bus_path]);
+            extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
+            let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -1022,37 +969,13 @@ async fn reolink_camera_events_reach_fake_protect() {
         "reolink_camera_events_reach_fake_protect",
         Opts::default(),
         |ctx| async move {
-            let _ = protect_tls::ring_provider().install_default();
-            let dir = PathBuf::from("/mnt/tmp/e2e");
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let state = dir.join("state.json");
+            let dir = common::fresh_dir("/mnt/tmp/e2e".into());
             let protect = FakeProtect::bind().await;
-            let console = format!("127.0.0.1:{}", protect.port());
-            let cert = common::fixture("test-camera.pem");
+            let console = protect.console();
             let cam = Device::new(ctx.bus.clone());
             let bus = cam.bus().clone();
-            let args = <Args as clap::Parser>::try_parse_from([
-                "ringer",
-                "--mac",
-                MAC,
-                "--cert",
-                cert.to_str().unwrap(),
-                "--state",
-                state.to_str().unwrap(),
-                "--preset",
-                "g4doorbell",
-                "--host",
-                &console,
-                "--token",
-                TOKEN,
-            ])
-            .unwrap();
-            let mut bridge =
-                ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
-                    .unwrap();
-            bridge.dev.adopt_port = common::free_tcp_port().await;
-            bridge.dev.discovery_port = common::free_udp_port().await;
+            let extra = ["--host", &console, "--token", TOKEN];
+            let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;

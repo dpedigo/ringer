@@ -188,12 +188,8 @@ fn parse_stg_info(data: &[u8]) -> Result<Option<(u64, u64)>> {
     if !formatted || !mounted {
         return Ok(None);
     }
-    let size_lo = le::get(data, 0x20)? as u64;
-    let size_hi = le::get(data, 0x24)? as u64;
-    let free_lo = le::get(data, 0x28)? as u64;
-    let free_hi = le::get(data, 0x2c)? as u64;
-    let size = (size_hi << 32) | size_lo;
-    let free = (free_hi << 32) | free_lo;
+    let size = le::u64_at(data, 0x20);
+    let free = le::u64_at(data, 0x28);
     let size = if size != 0 {
         size
     } else {
@@ -244,8 +240,23 @@ struct ParsedName {
     begin_ms: u64,
     end_ms: u64,
     /// The end time token is `000000`: recorder writes this while the file is
-    /// still open, then renames it with the real end time.
-    in_progress: bool,
+    /// still open, then renames it with the real end time, which can also be
+    /// midnight ([`ended_at_midnight`]).
+    no_end: bool,
+}
+
+/// Whether a file named without an end was last written at the midnight
+/// `end_ms`, and is done: it ended then. Any other is still open, or was when
+/// the camera lost power.
+fn ended_at_midnight(modified_ms: u64, end_ms: u64, now_ms: u64) -> bool {
+    const SLACK_MS: u64 = 30_000;
+    modified_ms.abs_diff(end_ms) <= SLACK_MS && now_ms > modified_ms + 2 * SLACK_MS
+}
+
+fn modified_ms(entry: &std::fs::DirEntry) -> Option<u64> {
+    let t = entry.metadata().ok()?.modified().ok()?;
+    let since = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since.as_millis() as u64)
 }
 
 fn parse_date(s: &str) -> Option<(i32, u32, u32)> {
@@ -294,10 +305,14 @@ fn parse_file_name(name: &str, tz: &TimeZone) -> Option<ParsedName> {
     let (y, mo, d) = parse_date(date)?;
     let (h1, m1, s1) = parse_time(parts.next()?)?;
     let end_token = parts.next()?;
-    let in_progress = end_token == "000000";
+    let no_end = end_token == "000000";
     let (h2, m2, s2) = parse_time(end_token)?;
     let begin_ms = tz.local_to_utc_ms(y, mo, d, h1, m1, s1, dst_flag)?;
     let mut end_ms = tz.local_to_utc_ms(y, mo, d, h2, m2, s2, dst_flag)?;
+    if end_ms <= begin_ms {
+        // The clocks went back during it: the prefix is right for its start.
+        end_ms = tz.local_to_utc_ms(y, mo, d, h2, m2, s2, !dst_flag)?;
+    }
     if end_ms <= begin_ms {
         // A recording crossing midnight ends on the next day (or a zero end
         // time means the same).
@@ -308,11 +323,18 @@ fn parse_file_name(name: &str, tz: &TimeZone) -> Option<ParsedName> {
         stream,
         begin_ms,
         end_ms,
-        in_progress,
+        no_end,
     })
 }
 
-fn walk(dir: &Path, depth: usize, tz: &TimeZone, stream: char, out: &mut Vec<Recording>) {
+/// Add the files under `dir` that `wanted` takes to `out`.
+fn walk(
+    dir: &Path,
+    depth: usize,
+    tz: &TimeZone,
+    wanted: &impl Fn(&ParsedName) -> bool,
+    out: &mut Vec<Recording>,
+) {
     if depth > 6 {
         return;
     }
@@ -324,25 +346,27 @@ fn walk(dir: &Path, depth: usize, tz: &TimeZone, stream: char, out: &mut Vec<Rec
         }
     };
     for entry in entries.flatten() {
-        let path = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
         if ft.is_dir() {
-            walk(&path, depth + 1, tz, stream, out);
+            walk(&entry.path(), depth + 1, tz, wanted, out);
         } else if ft.is_file() {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let Some(parsed) = parse_file_name(name, tz) else {
+            let Some(parsed) = parse_file_name(&name, tz).filter(wanted) else {
                 continue;
             };
-            if parsed.stream != stream || parsed.in_progress {
+            if parsed.no_end
+                && !modified_ms(&entry)
+                    .is_some_and(|t| ended_at_midnight(t, parsed.end_ms, crate::clock::now_ms()))
+            {
                 continue;
             }
             out.push(Recording {
-                name: name.to_string(),
-                path,
+                name,
+                path: entry.path(),
                 begin_ms: parsed.begin_ms,
                 end_ms: parsed.end_ms,
             });
@@ -363,12 +387,9 @@ pub fn recordings_in(
         RecordStream::Main => 'M',
         RecordStream::Sub => 'S',
     };
-    let mut all = Vec::new();
-    walk(root, 0, tz, stream, &mut all);
-    let mut out: Vec<Recording> = all
-        .into_iter()
-        .filter(|r| r.end_ms > begin_ms && r.begin_ms < end_ms)
-        .collect();
+    let wanted = |f: &ParsedName| f.stream == stream && f.end_ms > begin_ms && f.begin_ms < end_ms;
+    let mut out = Vec::new();
+    walk(root, 0, tz, &wanted, &mut out);
     out.sort_by(|a, b| {
         a.begin_ms
             .cmp(&b.begin_ms)
@@ -443,6 +464,42 @@ mod tests {
             );
             assert_eq!(p.end_ms - p.begin_ms, 30_000, "{date}");
         }
+    }
+
+    #[test]
+    fn recording_over_the_end_of_dst_is_short() {
+        // US Pacific: 2:00 DST becomes 1:00 on 2026-11-01.
+        let words = [28800, 1, 1, 3, 2, 0, 2, 0, 0, 11, 1, 0, 2, 0, 0];
+        let tz = TimeZone::from_bus_payload(&le::words(&words, 60)).unwrap();
+        let p = parse_file_name("RecM00_DST20261101_015950_010020_x.mp4", &tz).unwrap();
+        assert_eq!(p.end_ms - p.begin_ms, 30_000);
+        // Over midnight the same day: still the next day's end.
+        let p = parse_file_name("RecM00_DST20261031_235950_000020_x.mp4", &tz).unwrap();
+        assert_eq!(p.end_ms - p.begin_ms, 30_000);
+    }
+
+    #[test]
+    fn a_recording_can_end_at_midnight() {
+        let (root, tz) = (crate::fsutil::TestDir::new("sd-midnight"), TimeZone::utc());
+        std::fs::create_dir_all(&*root).unwrap();
+        let name = "RecM00_20261215_235930_000000_0_0_0_0_0.mp4";
+        let midnight = tz.local_to_utc_ms(2026, 12, 16, 0, 0, 0, false).unwrap();
+        let file = std::fs::File::create(root.join(name)).unwrap();
+        for (written, found) in [
+            (midnight, 1),
+            (midnight + 2000, 1),
+            // Cut off by a power loss, long before.
+            (midnight - 3_600_000, 0),
+        ] {
+            let at = std::time::UNIX_EPOCH + Duration::from_millis(written);
+            file.set_modified(at).unwrap();
+            let got = recordings_in(&root, 0, u64::MAX, &tz, RecordStream::Main);
+            assert_eq!(got.len(), found, "{written}");
+        }
+        assert!(
+            !ended_at_midnight(midnight, midnight, midnight + 5000),
+            "may still be written to"
+        );
     }
 
     #[test]

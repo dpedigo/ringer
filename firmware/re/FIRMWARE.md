@@ -130,6 +130,18 @@ with `snap wait_sdc timeout`. With a card the JPEG goes to
 bridge to answer as module 125, which `router` may not allow a second
 client.
 
+## Stream buffer keyframe index
+
+The stock writer keeps two indexes in a stream buffer that the bridge doesn't
+use (all fields u32 unless noted):
+
+- In the header, a ring of 256 keyframes at `0xb68`: first entry, count, then
+  0x20-byte entries `{position, cycle, time(), 0, u64 pts, serial, 0}`. An entry
+  goes once the writer overwrites its position.
+- After the data ring, a 0xcc-byte record per block: the cycle it was written
+  in, first entry, count, then 24 entries `{offset in the block, time()}` of the
+  keyframes that start in it.
+
 ## Wi-Fi
 
 The config is an 804-byte (`0x324`) `cfg_wifi_t` in `router`'s store, saved

@@ -20,8 +20,6 @@
 
 /// UniFi's FLV codec id for HEVC (the legacy AVC codec-id slot reused).
 pub const CODEC_ID_HEVC: u8 = 8;
-pub const FRAME_KEY: u8 = 1;
-pub const FRAME_INTER: u8 = 2;
 pub const FRAME_SEQUENCE_HEADER: u8 = 6;
 
 pub const NAL_VPS: u8 = 32;
@@ -29,7 +27,6 @@ pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
 pub const NAL_AUD: u8 = 35;
 
-/// HEVC NAL unit type (six bits of the first header byte).
 pub fn nal_type(nal: &[u8]) -> Option<u8> {
     nal.first().map(|b| (b >> 1) & 0x3f)
 }
@@ -58,14 +55,6 @@ pub struct ParameterSets {
 }
 
 impl ParameterSets {
-    pub fn new(vps: &[u8], sps: &[u8], pps: &[u8]) -> ParameterSets {
-        ParameterSets {
-            vps: Some(vps.to_vec()),
-            sps: Some(sps.to_vec()),
-            pps: Some(pps.to_vec()),
-        }
-    }
-
     pub fn complete(&self) -> bool {
         self.vps.is_some() && self.sps.is_some() && self.pps.is_some()
     }
@@ -89,11 +78,24 @@ impl ParameterSets {
         }
     }
 
-    /// The UniFi Protect sequence-header tag body (`0x68 0x01` followed by
-    /// 2-byte length-prefixed VPS/SPS/PPS).
+    /// The sequence-header tag body a real UniFi camera sends for HEVC:
+    /// `[0x68, 0x01]` then bare 2-byte length-prefixed VPS, SPS and PPS. None
+    /// until all three are there.
     pub fn unifi_config(&self) -> Option<Vec<u8>> {
-        let [vps, sps, pps] = self.ordered()?;
-        build_unifi_config(vps, sps, pps)
+        let units = self.ordered()?;
+        if units
+            .iter()
+            .any(|u| u.is_empty() || u.len() > u16::MAX as usize)
+        {
+            return None;
+        }
+        // AVCPacketType byte on a real camera's config tag is 1.
+        let mut out = vec![(FRAME_SEQUENCE_HEADER << 4) | CODEC_ID_HEVC, 1];
+        for unit in units {
+            out.extend_from_slice(&(unit.len() as u16).to_be_bytes());
+            out.extend_from_slice(unit);
+        }
+        Some(out)
     }
 }
 
@@ -138,44 +140,4 @@ fn push_nal<'a>(out: &mut Vec<&'a [u8]>, mut nal: &'a [u8]) {
     if !nal.is_empty() {
         out.push(nal);
     }
-}
-
-/// Split length-prefixed NAL units, stopping cleanly on a truncated tail.
-pub fn split_length_prefixed(payload: &[u8], length_size: usize) -> Vec<&[u8]> {
-    let mut out = Vec::new();
-    if length_size == 0 || length_size > 4 {
-        return out;
-    }
-    let mut pos = 0;
-    while pos + length_size <= payload.len() {
-        let len = payload[pos..pos + length_size]
-            .iter()
-            .fold(0usize, |a, b| (a << 8) | *b as usize);
-        pos += length_size;
-        if len == 0 || pos + len > payload.len() {
-            break;
-        }
-        out.push(&payload[pos..pos + len]);
-        pos += len;
-    }
-    out
-}
-
-/// The sequence-header tag body a real UniFi camera sends for HEVC:
-/// `[0x68, 0x01]` then bare 2-byte length-prefixed VPS, SPS and PPS.
-pub fn build_unifi_config(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
-    if [vps, sps, pps]
-        .iter()
-        .any(|u| u.is_empty() || u.len() > u16::MAX as usize)
-    {
-        return None;
-    }
-    let mut out = Vec::with_capacity(2 + 6 + vps.len() + sps.len() + pps.len());
-    out.push((FRAME_SEQUENCE_HEADER << 4) | CODEC_ID_HEVC); // 0x68
-    out.push(1); // AVCPacketType byte on a real camera's config tag is 1
-    for unit in [vps, sps, pps] {
-        out.extend_from_slice(&(unit.len() as u16).to_be_bytes());
-        out.extend_from_slice(unit);
-    }
-    Some(out)
 }

@@ -77,7 +77,9 @@ pub fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-pub fn reply_path(data: &[u8]) -> Result<String> {
+/// The path in a SNAPPIC answer, and the u32 after it: `device` sends the
+/// JPEG's byte size there (non-zero on success; the failure reply has 0).
+fn reply(data: &[u8]) -> Result<(String, u32)> {
     ensure!(
         data.len() == REPLY_LEN,
         "bus: SNAPPIC answer is {} bytes, expected {REPLY_LEN}",
@@ -87,18 +89,7 @@ pub fn reply_path(data: &[u8]) -> Result<String> {
     let end = p.iter().position(|&b| b == 0).unwrap_or(PATH_LEN);
     let path = std::str::from_utf8(&p[..end]).context("bus: SNAPPIC path isn't UTF-8")?;
     ensure!(!path.is_empty(), "bus: SNAPPIC answer has no path");
-    Ok(path.to_string())
-}
-
-/// The u32 at offset 128 of a SNAPPIC answer: `device` sends the JPEG's byte
-/// size there (non-zero on success; the failure reply has 0).
-pub fn reply_size(data: &[u8]) -> Result<u32> {
-    ensure!(
-        data.len() == REPLY_LEN,
-        "bus: SNAPPIC answer is {} bytes, expected {REPLY_LEN}",
-        data.len()
-    );
-    Ok(le::u32_at(data, PATH_LEN))
+    Ok((path.to_string(), le::u32_at(data, PATH_LEN)))
 }
 
 /// `MSG_SNAP_DEL`'s payload: the path in 128 NUL-padded bytes.
@@ -110,23 +101,19 @@ fn del(path: &str) -> Vec<u8> {
 }
 
 pub async fn snap(bus: &Bus) -> Result<Vec<u8>> {
-    snap_request(bus, request()).await
+    snap_sized(bus, 0, 0).await
 }
 
 /// The JPEG may be a different size; the caller crops/scales it.
 pub async fn snap_sized(bus: &Bus, width: u32, height: u32) -> Result<Vec<u8>> {
-    snap_request(bus, request_sized(width, height)).await
-}
-
-async fn snap_request(bus: &Bus, request: Vec<u8>) -> Result<Vec<u8>> {
     let started = Instant::now();
+    let request = request_sized(width, height);
     let a = bus
         .request(AUTO, MSG_SNAP_SNAPPIC, request, TIMEOUT)
         .await?;
     let reply_ms = started.elapsed().as_millis() as u64;
     ensure!(a.ret >= 0, "bus: SNAPPIC failed ({})", a.ret);
-    let path = reply_path(&a.data)?;
-    let declared = reply_size(&a.data)?;
+    let (path, declared) = reply(&a.data)?;
     let jpeg = tokio::fs::read(&path).await;
     // Release it whether or not it read: `device` deletes it once released.
     if let Err(e) = bus.post(AUTO, MSG_SNAP_DEL, del(&path)) {
@@ -155,23 +142,16 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn request_matches_cgiserver() {
-        let r = request();
-        assert_eq!(r.len(), 52);
-        assert_eq!(&r[16..20], &100u32.to_le_bytes());
-        assert!(r[..16].iter().chain(&r[20..]).all(|&b| b == 0));
-    }
-
-    #[test]
-    fn sized_request_encodes_width_height_and_quality() {
-        let r = request_sized(640, 360);
-        assert_eq!(r.len(), 52);
-        assert_eq!(&r[0..4], &0u32.to_le_bytes());
-        assert_eq!(&r[4..8], &0u32.to_le_bytes());
-        assert_eq!(&r[8..12], &640u32.to_le_bytes());
-        assert_eq!(&r[12..16], &360u32.to_le_bytes());
-        assert_eq!(&r[16..20], &100u32.to_le_bytes());
-        assert!(r[20..].iter().all(|&b| b == 0));
+    fn requests_match_cgiserver() {
+        let sized = |w: u32, h: u32| {
+            let mut r = vec![0u8; 52];
+            r[8..12].copy_from_slice(&w.to_le_bytes());
+            r[12..16].copy_from_slice(&h.to_le_bytes());
+            r[16] = 100;
+            r
+        };
+        assert_eq!(request(), sized(0, 0));
+        assert_eq!(request_sized(640, 360), sized(640, 360));
     }
 
     #[test]
@@ -192,11 +172,9 @@ mod tests {
         d[..14].copy_from_slice(b"/mnt/tmp/a.jpg");
         d[128..132].copy_from_slice(&1234u32.to_le_bytes());
         d[140] = 7; // the trailing bytes don't matter
-        assert_eq!(reply_path(&d).unwrap(), "/mnt/tmp/a.jpg");
-        assert_eq!(reply_size(&d).unwrap(), 1234);
-        assert!(reply_path(&d[..100]).is_err());
-        assert!(reply_size(&d[..100]).is_err());
-        assert!(reply_path(&[0u8; 144]).is_err());
+        assert_eq!(reply(&d).unwrap(), ("/mnt/tmp/a.jpg".into(), 1234));
+        assert!(reply(&d[..100]).is_err());
+        assert!(reply(&[0u8; 144]).is_err());
         assert_eq!(del("/x").len(), 128);
     }
 

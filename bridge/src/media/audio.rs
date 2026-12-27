@@ -35,11 +35,10 @@ pub const AAC_RATES: [u32; 13] = [
 ];
 /// Opus frame length in ms (matches the muxer's OPUS_FRAME_MS slot).
 const FRAME_MS: u32 = 20;
-/// We encode at 48 kHz fullband. Protect's live relay only plays the
-/// CELT-fullband mode (TOC config 31) its own silent keep-alive frames use;
-/// SILK/wideband packets (what Voip@16k produces) are received but not played.
-/// RestrictedLowDelay forces CELT-only, and 48 kHz input makes it fullband, so
-/// our frames match that config — the source audio is just band-limited within.
+/// Protect's live relay only plays the CELT-fullband mode (TOC config 31) its
+/// own silent keep-alive frames use; SILK/wideband packets (what Voip@16k
+/// produces) are received but not played. RestrictedLowDelay forces CELT-only,
+/// and 48 kHz input makes it fullband.
 const OPUS_RATE: u32 = 48_000;
 
 /// AAC access units -> mono i16 PCM at the stream's own rate. Shared by the
@@ -100,21 +99,18 @@ impl AacMono {
 
 pub struct AudioTranscoder {
     dec: AacMono,
-    mono: Vec<i16>, // reused decode output
     enc: OpusEncoder,
-    pcm: VecDeque<i16>, // decoded mono samples (at source rate) awaiting framing
-    frame: usize,       // source samples per 20 ms (rate / 50)
-    up: usize,          // integer upsample factor to 48 kHz (48000 / rate)
-    out_frame: usize,   // 48 kHz samples per 20 ms (960)
-    last: i16,          // last source sample, for continuous interpolation
-    up_buf: Vec<i16>,   // reused 48 kHz frame
+    pcm: Vec<i16>,    // decoded mono samples (at source rate) awaiting framing
+    frame: usize,     // source samples per 20 ms (rate / 50)
+    up: usize,        // integer upsample factor to 48 kHz (48000 / rate)
+    last: i16,        // last source sample, for continuous interpolation
+    up_buf: Vec<i16>, // reused 48 kHz frame
     scratch: Vec<u8>,
 }
 
 impl AudioTranscoder {
-    /// Build from the AAC AudioSpecificConfig and its declared rate/channels.
-    /// Returns None (caller falls back to silence) if the rate isn't one Opus
-    /// encodes natively, or decoder/encoder setup fails.
+    /// None if Opus doesn't encode `rate` natively or the decoder or encoder
+    /// can't be set up: the caller then sends silence.
     pub fn new(asc: &[u8], rate: u32, channels: u8) -> Option<Self> {
         if !OPUS_RATES.contains(&rate) {
             tracing::warn!(
@@ -124,8 +120,7 @@ impl AudioTranscoder {
             return None;
         }
         let dec = AacMono::new(asc, rate, channels)?;
-        // CELT-only (RestrictedLowDelay) at 48 kHz -> fullband, matching the
-        // mode Protect plays. 32 kbps CBR is plenty for a band-limited source.
+        // 32 kbps CBR is plenty for a band-limited source.
         let mut enc = OpusEncoder::new(OPUS_RATE as i32, 1, Application::RestrictedLowDelay)
             .map_err(|e| tracing::warn!("Opus encoder init failed: {e}"))
             .ok()?;
@@ -135,12 +130,10 @@ impl AudioTranscoder {
         let frame = (rate / (1000 / FRAME_MS)) as usize;
         Some(Self {
             dec,
-            mono: Vec::with_capacity(2048),
             enc,
-            pcm: VecDeque::new(),
+            pcm: Vec::with_capacity(2048),
             frame,
             up: (OPUS_RATE / rate) as usize,
-            out_frame: (OPUS_RATE / (1000 / FRAME_MS)) as usize,
             last: 0,
             up_buf: Vec::with_capacity((OPUS_RATE / (1000 / FRAME_MS)) as usize),
             scratch: vec![0u8; 1024],
@@ -149,15 +142,11 @@ impl AudioTranscoder {
 
     /// Decode one raw AAC access unit, downmix to mono, and buffer the PCM.
     pub fn push_aac(&mut self, au: &[u8]) {
-        self.mono.clear();
-        if !self.dec.decode_mono(au, &mut self.mono) {
-            return; // a bad frame shouldn't kill the stream
-        }
-        self.pcm.extend(self.mono.drain(..));
+        // A bad frame adds nothing: it shouldn't kill the stream.
+        self.dec.decode_mono(au, &mut self.pcm);
         // Bound latency/memory: keep at most ~1 s of audio buffered (50 frames).
-        while self.pcm.len() > self.frame * 50 {
-            self.pcm.pop_front();
-        }
+        let excess = self.pcm.len().saturating_sub(self.frame * 50);
+        self.pcm.drain(..excess);
     }
 
     /// One 20 ms Opus packet if enough PCM is buffered, else None (the muxer
@@ -178,7 +167,7 @@ impl AudioTranscoder {
             4 => upsample::<4>(source, last, out),
             _ => upsample::<6>(source, last, out),
         }
-        let n_in = self.out_frame;
+        let n_in = self.up_buf.len();
         match self.enc.encode_i16(&self.up_buf, n_in, &mut self.scratch) {
             Ok(n) if n > 0 => Some(self.scratch[..n].into()),
             _ => None,
@@ -212,16 +201,14 @@ const LEADER_TIMEOUT: Duration = Duration::from_millis(300);
 const RING: usize = 64;
 /// A reader further behind the newest frame than this skips ahead, so a stalled
 /// stream can't build up audio latency. Must absorb bursts: the source's AAC
-/// arrives in clumps (5 frames dropped ~93% of the audio), so allow ~1 s, the
-/// same bound the pre-hub PCM buffer had (clap test: in sync).
+/// arrives in clumps (5 frames dropped ~93% of the audio), so allow ~1 s
+/// (sound and picture stay in sync in a clap test).
 const MAX_LAG: u64 = 50;
 
 #[derive(Default)]
 struct Hub {
     cfg: Option<(Vec<u8>, u32, u8)>,
     tx: Option<AudioTranscoder>,
-    /// `tx` is out with the leader, transcoding outside the lock.
-    tx_busy: bool,
     frames: VecDeque<Arc<[u8]>>,
     head: u64, // sequence number of the next frame to be published
     leader: Option<(String, Instant)>,
@@ -274,7 +261,7 @@ fn hub() -> &'static Mutex<Hub> {
 pub fn configure(asc: &[u8], rate: u32, channels: u8) {
     let mut h = hub().lock().unwrap();
     let cfg = (asc.to_vec(), rate, channels);
-    if h.cfg.as_ref() != Some(&cfg) || (h.tx.is_none() && !h.tx_busy) {
+    if h.cfg.as_ref() != Some(&cfg) || h.tx.is_none() {
         h.tx = AudioTranscoder::new(asc, rate, channels);
         h.cfg = Some(cfg);
     }
@@ -283,26 +270,17 @@ pub fn configure(asc: &[u8], rate: u32, channels: u8) {
 /// Feed one AAC access unit from stream `key`. Only the leader's audio is
 /// transcoded (the streams carry the same audio); the rest return at once.
 pub fn push(key: &str, au: &[u8]) {
-    let mut tx = {
-        let mut h = hub().lock().unwrap();
-        if !h.lead(key, Instant::now()) {
-            return;
-        }
-        let Some(tx) = h.tx.take() else { return };
-        h.tx_busy = true;
-        tx
-    };
-    // Decode + encode without the lock, so readers aren't held up by it.
-    tx.push_aac(au);
-    let pkts: Vec<_> = std::iter::from_fn(|| tx.next_opus()).collect();
+    // Decoding under the lock holds nobody up: every stream is on one thread.
     let mut h = hub().lock().unwrap();
-    h.tx_busy = false;
-    for pkt in pkts {
+    if !h.lead(key, Instant::now()) {
+        return;
+    }
+    let Some(mut tx) = h.tx.take() else { return };
+    tx.push_aac(au);
+    while let Some(pkt) = tx.next_opus() {
         h.publish(pkt);
     }
-    if h.tx.is_none() {
-        h.tx = Some(tx); // else configure() replaced it for a new source config
-    }
+    h.tx = Some(tx);
 }
 
 /// One stream's position in the shared Opus frames.
@@ -391,9 +369,8 @@ mod tests {
             .unwrap()
     }
 
-    /// The opus_rs encoder must round-trip a 16 kHz tone: encode -> decode gives
-    /// back the same frequency at a sane level. A subtly-broken encoder would
-    /// produce garbage, so this gates building the live path on it.
+    /// The opus_rs encoder gives back a 16 kHz tone at the same frequency and a
+    /// sane level.
     #[test]
     fn opus_roundtrip_preserves_tone() {
         let sr = 16_000u32;

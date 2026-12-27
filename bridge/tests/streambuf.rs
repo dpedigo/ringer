@@ -5,12 +5,8 @@ mod common;
 
 use ringer::reolink::streambuf;
 
-use common::{
-    adopt, flv_bodies, free_tcp_port, free_udp_port, scan, step, FakeProtect, FeedGuard, MAC,
-};
-use ringer::Args;
+use common::{adopt, discover, flv_bodies, step, FakeProtect, FeedGuard, MAC};
 use serde_json::json;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,17 +38,14 @@ fn adts_frame(marker: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (frame, marker.to_vec())
 }
 
-/// The direct `Device` backend against the fake Protect: the Rust writer fills
+/// The on-camera `Device` backend against the fake Protect: the Rust writer fills
 /// streams 0 and 1 with H.264 and ADTS AAC (format index 4, as `device`
 /// writes), the bridge opens the stream buffer and pushes extended FLV video
-/// + audio to the fake media server. No stock rtsp is involved; the bus socket
-/// is a dummy that never connects.
+/// + audio to the fake media server. The bus socket is a dummy that never
+/// connects.
 #[tokio::test]
-async fn direct_streams_reach_fake_protect_media_server() {
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("streambuf-e2e");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+async fn streams_reach_fake_protect_media_server() {
+    let dir = common::test_dir("streambuf-e2e");
     let nals = clip();
 
     let (audio_frame, audio_marker) = adts_frame(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
@@ -86,8 +79,6 @@ async fn direct_streams_reach_fake_protect_media_server() {
                 let _ = sub_writer.write_nal(nal, pts, ringer::camera::VideoCodec::H264);
                 pts += 100_000;
                 if n.is_multiple_of(2) {
-                    // Device writes audio into each video stream buffer with
-                    // format index 4 ('5'), codec '0', as ADTS AAC.
                     let _ = writer.write_audio(&feed_audio, 4, 0);
                     let _ = sub_writer.write_audio(&feed_audio, 4, 0);
                 }
@@ -102,43 +93,21 @@ async fn direct_streams_reach_fake_protect_media_server() {
     };
 
     let protect = FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
-    let state = dir.join("state.json");
-    let cert = common::fixture("test-camera.pem");
+    let console = protect.console();
     let bus_sock = dir.join("no-bus.sock");
-    let args = <Args as clap::Parser>::try_parse_from([
-        "ringer",
-        "--mac",
-        MAC,
-        "--cert",
-        cert.to_str().unwrap(),
-        "--state",
-        state.to_str().unwrap(),
-        "--preset",
-        "g4doorbell",
+    let extra = [
         "--name",
         "ringer",
         "--reolink-bus",
         bus_sock.to_str().unwrap(),
-    ])
-    .unwrap();
-    let mut bridge =
-        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    bridge.dev.adopt_port = free_tcp_port().await;
-    bridge.dev.discovery_port = free_udp_port().await;
+    ];
+    let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
     let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);
     let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let media_port = media.local_addr().unwrap().port();
 
     let protect_side = async {
-        let tlv = step("a discovery reply", async {
-            loop {
-                if let Some(t) = scan(discovery_port, Duration::from_millis(200)).await {
-                    return t;
-                }
-            }
-        })
-        .await;
+        let tlv = discover(discovery_port).await;
         assert_eq!(tlv[&1], [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x7e], "HWADDR");
         let reply = adopt(adopt_port, &console).await;
         assert_eq!(reply["mac"], MAC);
@@ -147,26 +116,7 @@ async fn direct_streams_reach_fake_protect_media_server() {
         let _ = c.request("ubnt_avclient_paramAgreement", json!({})).await;
 
         let dest = format!("tcp://127.0.0.1:{media_port}");
-        let reply = c
-            .request(
-                "ChangeVideoSettings",
-                json!({
-                    "video": {
-                        "video1": {
-                            "fps": 10,
-                            "avSerializer": {
-                                "destinations": [dest],
-                                "parameters": {"streamName": "stream-buffer-test"},
-                                "type": "extendedFlv"
-                            }
-                        }
-                    }
-                }),
-            )
-            .await;
-        assert!(reply["video"]["video1"]["enabled"]
-            .as_bool()
-            .unwrap_or(false));
+        c.start_video(&dest, "stream-buffer-test", 10).await;
 
         let (mut media_sock, _) = step("the media connection", media.accept())
             .await
@@ -192,9 +142,7 @@ async fn direct_streams_reach_fake_protect_media_server() {
             got.len()
         );
         assert!(
-            bodies
-                .iter()
-                .any(|b| b.len() >= 2 && b[0] >> 4 == 1 && b[1] == 1),
+            bodies.iter().any(|b| common::is_keyframe(b)),
             "no H.264 keyframe tag ({} video tags)",
             bodies.len()
         );

@@ -31,12 +31,7 @@ const POLL: Duration = Duration::from_millis(500);
 /// all zeros.
 pub fn interface_mac(sys: &Path, iface: &str) -> Option<String> {
     let s = std::fs::read_to_string(sys.join("class/net").join(iface).join("address")).ok()?;
-    let mac: String = s
-        .trim()
-        .chars()
-        .filter(|&c| c != ':')
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let mac = s.trim().replace(':', "").to_ascii_uppercase();
     (!mac.is_empty() && mac.bytes().any(|b| b != b'0')).then_some(mac)
 }
 

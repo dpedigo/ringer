@@ -15,7 +15,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -32,14 +32,11 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_PING_INTERVAL: Duration = Duration::from_secs(5);
 /// No message or pong from Protect for this long: the session is dead.
 const WS_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Bounded outbound queues: control messages (replies, pongs, close) are kept
-/// unless the queue overflows; camera events are dropped when their queue is
-/// full so a controller that stops reading can't grow memory.
+/// Outbound queue lengths ([`SessionTx`]).
 pub const CONTROL_QUEUE: usize = 256;
 pub const EVENT_QUEUE: usize = 64;
 
-/// Outbound control messages (the ones that must not be dropped while there
-/// is room): replies, pongs and Close.
+/// Replies and Close: kept while there is room.
 #[derive(Clone)]
 pub struct Ctrl(pub(super) mpsc::Sender<Message>);
 
@@ -56,7 +53,7 @@ impl Ctrl {
     }
 }
 
-/// The live session's outbound queue. Control messages (replies, pongs,
+/// The live session's outbound queue. Control messages (replies,
 /// close) are kept; camera events have their own bounded queue and are
 /// dropped (with a counter) when it fills, so a controller that stops reading
 /// can't grow the bridge's memory.
@@ -185,29 +182,44 @@ pub async fn connect(dev: &Device, adopted: bool, pem: &[u8]) -> Result<(Ws, Ipv
         model = dev.model.sysid_hex(),
         fw = dev.fw_version,
     );
-    stream.write_all(req.as_bytes()).await?;
+    let status = upgrade(&mut stream, &req).await?;
+    tracing::info!(%status, %ip, "connected (secure_transfer)");
+    let ws = WebSocketStream::from_raw_socket(stream, Role::Client, Some(ws_config())).await;
+    Ok((ws, ip))
+}
 
-    // Read the response head one byte at a time so no frame bytes are consumed.
-    let mut head = Vec::new();
-    let mut b = [0u8; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut b).await? == 0 {
-            anyhow::bail!("connection closed during websocket handshake");
+/// How long Protect may take to answer the upgrade. One that is starting can
+/// accept TLS and then say nothing.
+const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Send the upgrade request and read the answer; its status line if Protect
+/// took it.
+async fn upgrade(stream: &mut (impl AsyncRead + AsyncWrite + Unpin), req: &str) -> Result<String> {
+    let head = tokio::time::timeout(UPGRADE_TIMEOUT, async {
+        stream.write_all(req.as_bytes()).await?;
+        // Read the response head one byte at a time so no frame bytes are consumed.
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut b = [0u8; 1];
+            if stream.read(&mut b).await? == 0 {
+                anyhow::bail!("connection closed during websocket handshake");
+            }
+            head.push(b[0]);
+            anyhow::ensure!(
+                head.len() < 16 * 1024,
+                "websocket handshake response too large"
+            );
         }
-        head.push(b[0]);
-        anyhow::ensure!(
-            head.len() < 16 * 1024,
-            "websocket handshake response too large"
-        );
-    }
+        Ok(head)
+    })
+    .await
+    .context("websocket upgrade timed out")??;
     let head = String::from_utf8_lossy(&head);
     let status = head.lines().next().unwrap_or("").to_string();
     if !status.contains(" 101 ") {
         anyhow::bail!("websocket upgrade refused: {status} (403 = bad/expired token)");
     }
-    tracing::info!(%status, %ip, "connected (secure_transfer)");
-    let ws = WebSocketStream::from_raw_socket(stream, Role::Client, Some(ws_config())).await;
-    Ok((ws, ip))
+    Ok(status)
 }
 
 /// Largest message taken from Protect. Its longest seen (7.4.114) is ~3 KB;
@@ -253,10 +265,8 @@ pub async fn write_loop(
         };
         match &m {
             Message::Binary(b) => tracing::info!("-> {}", loggable(b)),
-            Message::Text(t) => tracing::info!("-> {}", loggable(t.as_bytes())),
             Message::Close(_) => tracing::info!("-> close"),
             Message::Ping(_) => tracing::debug!("-> ping"),
-            Message::Pong(_) => tracing::debug!("-> pong"),
             _ => {}
         }
         match tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(m)).await {
@@ -275,14 +285,29 @@ pub async fn write_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn upgrade_answers() {
+        for (answer, taken) in [
+            ("HTTP/1.1 101 Switching Protocols\r\n\r\n", true),
+            ("HTTP/1.1 403 Forbidden\r\n\r\n", false),
+            ("HTTP/1.1 101 Switch", false),
+        ] {
+            let (mut protect, mut camera) = tokio::io::duplex(1024);
+            protect.write_all(answer.as_bytes()).await.unwrap();
+            protect.shutdown().await.unwrap();
+            let r = upgrade(&mut camera, "GET / HTTP/1.1\r\n\r\n").await;
+            assert_eq!(r.is_ok(), taken, "{answer:?}: {r:?}");
+        }
+        let (_silent, mut camera) = tokio::io::duplex(1024);
+        let r = upgrade(&mut camera, "GET / HTTP/1.1\r\n\r\n").await;
+        assert!(r.unwrap_err().to_string().contains("timed out"));
+    }
+
     #[tokio::test]
     async fn oversized_messages_are_refused() {
-        use super::{ws_config, MAX_WS_MESSAGE};
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::{
-            tungstenite::{protocol::Role, Message},
-            WebSocketStream,
-        };
+        use futures_util::StreamExt;
         for (len, fits) in [(MAX_WS_MESSAGE, true), (MAX_WS_MESSAGE + 1, false)] {
             let (a, b) = tokio::io::duplex(64 * 1024);
             let mut protect = WebSocketStream::from_raw_socket(a, Role::Server, None).await;

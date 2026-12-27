@@ -1,12 +1,12 @@
 //! End-to-end tests in the emulated camera (`firmware/qemu/boot.sh`): build
-//! the direct firmware image with the ARMv7 bridge, boot it on qemu-bench,
+//! the firmware image with the ARMv7 bridge, boot it on qemu-bench,
 //! check the processes/listeners and backend, adopt from a fake Protect on the
 //! host, receive video and audio, and check snapshots.
 //!
 //! The image runs no nginx/cgiserver/rtsp and only the bridge listens on 443;
 //! the bridge registers on the camera's message bus, takes snapshots from the
 //! real `device`, receives video and AAC audio from the shared-memory stream
-//! buffer (no RTSP), applies Protect's settings over the bus and reads them
+//! buffer, applies Protect's settings over the bus and reads them
 //! back from the bus store (`ringer store-get`).
 //!
 //! Each test fails without what `require_emulator` checks, and takes about
@@ -20,7 +20,9 @@ use common::emulator::{
     spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu, MediaCounts,
     Ports, SLOW,
 };
-use common::{fixture, flv_bodies, tail, FakeProtect};
+use common::{
+    fixture, flv_bodies, is_keyframe, read_http_request, tail, tls_acceptor, Conn, FakeProtect,
+};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -61,9 +63,7 @@ async fn collect_media(
 }
 
 fn has_video_keyframe(data: &[u8]) -> bool {
-    flv_bodies(data, 0x09)
-        .iter()
-        .any(|b| b.len() >= 2 && b[0] >> 4 == 1 && b[1] == 1)
+    flv_bodies(data, 0x09).iter().any(|b| is_keyframe(b))
 }
 
 fn has_aac_audio(data: &[u8]) -> bool {
@@ -85,51 +85,13 @@ fn jpeg_size(b: &[u8]) -> Option<(u32, u32)> {
 }
 
 async fn snapshot_server() -> (u16, tokio::task::JoinHandle<Vec<u8>>) {
-    let pem = std::fs::read(fixture("test-protect.pem")).unwrap();
-    let (certs, key) = ringer::protect::tls::load_identity(&pem).unwrap();
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-        ringer::protect::tls::ring_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+    let acceptor = tls_acceptor();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = tokio::spawn(async move {
         let (tcp, _) = listener.accept().await.unwrap();
         let mut tls = acceptor.accept(tcp).await.unwrap();
-        let mut head = Vec::new();
-        let mut buf = [0u8; 1024];
-        let end = loop {
-            let n = tls.read(&mut buf).await.unwrap();
-            assert!(n > 0, "snapshot request ended before headers");
-            head.extend_from_slice(&buf[..n]);
-            if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i + 4;
-            }
-            assert!(head.len() < 64 * 1024, "snapshot request head too large");
-        };
-        let text = String::from_utf8_lossy(&head[..end]).to_ascii_lowercase();
-        let len = text
-            .lines()
-            .find_map(|l| l.strip_prefix("content-length:"))
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0);
-        if text.contains("expect: 100-continue") {
-            tls.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                .await
-                .unwrap();
-        }
-        let mut body = head[end..].to_vec();
-        while body.len() < len {
-            let n = tls.read(&mut buf).await.unwrap();
-            assert!(n > 0, "snapshot request body ended early");
-            body.extend_from_slice(&buf[..n]);
-        }
-        body.truncate(len);
+        let body = read_http_request(&mut tls).await.body;
         tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             .await
             .unwrap();
@@ -359,12 +321,12 @@ fn check_router_modules(emu: &Emu) {
 
 /// No nginx, cgiserver, stock rtsp, netserver or factory; only the bridge
 /// listens on 443, and the web, RTSP and Reolink app ports are closed.
-fn check_direct_image(emu: &Emu, log: &str) {
+fn check_image(emu: &Emu) {
     let names = process_names(emu);
     for bad in ["nginx", "cgiserver.cgi", "rtsp", "netserver", "factory"] {
         assert!(
             !names.iter().any(|n| n == bad),
-            "{bad} is running in the direct image: {names:?}"
+            "{bad} is running in the image: {names:?}"
         );
     }
     let listeners = tcp_listeners(emu);
@@ -376,17 +338,12 @@ fn check_direct_image(emu: &Emu, log: &str) {
     for port in [80u16, 554, 8443, 9000] {
         assert!(
             !listeners.contains(&port),
-            "port {port} should not be listening in the direct image: {listeners:?}"
+            "port {port} should not be listening in the image: {listeners:?}"
         );
     }
-    assert!(
-        !log.contains("moved the camera's HTTPS web UI"),
-        "direct image tried to move the HTTPS port:\n{log}"
-    );
 }
 
-/// Video and AAC audio arrive as extended FLV from the stream buffer (no
-/// RTSP anywhere in the direct backend).
+/// Video and AAC audio arrive as extended FLV from the stream buffer.
 async fn check_stream_media(media: tokio::net::TcpListener, emu: &Emu) {
     let got = collect_media(media, Duration::from_secs(60), |b| {
         has_video_keyframe(b) && has_aac_audio(b)
@@ -418,23 +375,11 @@ async fn check_stream_media(media: tokio::net::TcpListener, emu: &Emu) {
         "no stream-buffer AAC audio (seq header + raw frames) in {} bytes",
         got.len()
     );
-    let log = wait_log(
+    wait_log(
         emu,
         "the stream-buffer media path",
         Duration::from_secs(60),
         |l| l.contains("stream buffer media connected"),
-    );
-    assert!(
-        !log.contains("rtsp media connected"),
-        "direct backend used RTSP:\n{log}"
-    );
-    assert!(
-        !log.contains("falling back to RTSP"),
-        "stream buffer fell back to RTSP:\n{log}"
-    );
-    assert!(
-        !log.contains("stream buffer RTSP audio"),
-        "stream-buffer audio still used RTSP:\n{log}"
     );
     println!(
         "stream-buffer FLV: {} bytes, {} video tags, {} audio tags",
@@ -572,7 +517,7 @@ async fn check_overlapping_snapshots(c: &mut common::Conn, emu: &Emu) {
 /// Protect's settings were applied over the bus and reached the camera's
 /// config store: check the bridge log first.
 fn check_settings_applied(emu: &Emu) {
-    let log = wait_log(
+    wait_log(
         emu,
         "Protect's settings applied over the bus",
         Duration::from_secs(60),
@@ -582,10 +527,6 @@ fn check_settings_applied(emu: &Emu) {
                 && l.contains("mirroring true (was false)")
                 && l.contains("reolink: set PRIVATE_MASK areas [[100, 200, 300, 400]]")
         },
-    );
-    assert!(
-        log_after(&log, "bus: registered").contains("stream buffer media connected"),
-        "stream-buffer media path was not used"
     );
     let console = emu.console_log();
     assert!(
@@ -680,12 +621,7 @@ async fn check_talkback(
         .rev()
         .find(|l| l.contains("TALKBACK: speaker session ended"))
         .unwrap();
-    let fed: u64 = end
-        .split("fed: ")
-        .nth(1)
-        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let fed = fed_frames(end);
     assert!(
         fed >= 15,
         "device did not get the 15-frame prebuffer: {end}"
@@ -771,15 +707,17 @@ async fn check_talkback(
         end.contains("decode_errors: 0"),
         "Opus decode errors: {end}"
     );
-    let fed: u64 = end
-        .split("fed: ")
-        .nth(1)
-        .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
+    let fed = fed_frames(end);
     assert!(fed >= 15, "device did not get the Opus prebuffer: {end}");
     println!("opus talkback session: {end}");
     (aac_wav_samples, log)
+}
+
+/// How many frames a "speaker session ended" log line says `device` was fed.
+fn fed_frames(line: &str) -> u64 {
+    let digits = line.split("fed: ").nth(1).unwrap_or_default();
+    let digits = digits.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+    digits.parse().unwrap_or(0)
 }
 
 /// After adoption the bridge stops its adoption endpoint: 443 is closed.
@@ -798,8 +736,8 @@ fn check_adoption_closed(emu: &Emu) {
     }
 }
 
-/// Read the settings back through the bus store (no cgiserver/HTTP API in
-/// the direct image), through the running bridge's control socket.
+/// Read the settings back from the bus store, through the running bridge's
+/// control socket.
 fn read_settings_back(emu: &Emu) {
     let vals = store_get(
         emu,
@@ -851,76 +789,50 @@ fn read_settings_back(emu: &Emu) {
 fn check_speaker_tone(wav_path: &Path, aac_wav_samples: usize) {
     let wav = std::fs::read(wav_path).unwrap_or_else(|e| panic!("speaker.wav: {e}"));
     let (rate, channels, samples) = parse_wav_pcm16(&wav);
-    assert!(channels >= 1 && !samples.is_empty(), "empty speaker WAV");
+    assert!(channels >= 1, "no channels in the speaker WAV");
+    check_tone("speaker WAV", &samples, rate);
+    let opus = &samples[aac_wav_samples.min(samples.len())..];
+    check_tone("speaker WAV after the AAC session", opus, rate);
+}
+
+/// `samples` are an audible 440 Hz tone.
+fn check_tone(what: &str, samples: &[i16], rate: u32) {
     let peak = samples.iter().map(|s| s.abs()).max().unwrap_or(0);
-    assert!(peak > 100, "speaker WAV is silent (peak {peak})");
     let active = samples.iter().filter(|s| s.abs() > 50).count();
+    println!(
+        "{what}: {} samples at {rate} Hz, {active} active, peak {peak}",
+        samples.len()
+    );
+    assert!(peak > 100, "{what} is silent (peak {peak})");
     assert!(
         active > rate as usize / 10,
-        "speaker WAV has only {active} active samples"
+        "{what} has only {active} active samples"
     );
-    let hz = dominant_hz(&samples, rate);
-    println!(
-        "speaker WAV: {} bytes, {} Hz, {} ch, {} samples, {active} active, peak {peak}, tone {:.1} Hz",
-        wav.len(),
-        rate,
-        channels,
-        samples.len(),
-        hz
-    );
-    assert!(
-        (hz - 440.0).abs() < 20.0,
-        "speaker PCM tone is {hz:.1} Hz, expected the 440 Hz fixture"
-    );
-    // Guards against the Opus/RTP session not reaching the speaker: the post-AAC WAV is the 440 Hz tone.
-    let opus = &samples[aac_wav_samples.min(samples.len())..];
-    assert!(
-        !opus.is_empty(),
-        "speaker WAV has no samples after the AAC session"
-    );
-    let opus_peak = opus.iter().map(|s| s.abs()).max().unwrap_or(0);
-    assert!(
-        opus_peak > 100,
-        "Opus speaker WAV is silent (peak {opus_peak})"
-    );
-    let opus_active = opus.iter().filter(|s| s.abs() > 50).count();
-    assert!(
-        opus_active > rate as usize / 10,
-        "Opus speaker WAV has only {opus_active} active samples"
-    );
-    let opus_hz = dominant_hz(opus, rate);
-    println!(
-        "opus speaker WAV: {} samples, {opus_active} active, peak {opus_peak}, tone {opus_hz:.1} Hz",
-        opus.len()
-    );
-    assert!(
-        (opus_hz - 440.0).abs() < 20.0,
-        "Opus speaker PCM tone is {opus_hz:.1} Hz, expected the 440 Hz tone"
-    );
+    let hz = dominant_hz(samples, rate);
+    assert!((hz - 440.0).abs() < 20.0, "{what}: the tone is {hz:.1} Hz");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn bridge_in_the_emulated_camera() {
     require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
     let ports = pick_ports();
     let cfg = format!(
-        // `snapshot` isn't a setting: the bridge logs it and starts anyway.
+        // `no_such_setting` isn't one: the bridge logs it and starts anyway.
         r#"name = "Emulated Doorbell"
-snapshot = "snapshot.jpg"
+no_such_setting = "x"
 talkback_port = {}
 "#,
         ports.talkback
     );
-    let pak_direct = build_bridge_image(&dir, &cfg);
-    prepare_flash(&dir, &pak_direct);
+    let pak = build_bridge_image(&dir, &cfg);
+    prepare_flash(&dir, &pak);
 
     let wav_path = dir.join("speaker.wav");
     let emu = Emu::boot(
         &dir,
-        &pak_direct,
+        &pak,
         ports,
         Boot {
             net: true,
@@ -934,13 +846,12 @@ talkback_port = {}
         log.contains(r#"preset chosen preset="g4doorbell""#),
         "the doorbell preset wasn't chosen from dvr.xml:\n{log}"
     );
-    // Guards against a leftover config key stopping the bridge instead of warning and being ignored.
     assert!(
-        log.contains("`snapshot` is not a setting; ignored"),
-        "no warning for the leftover snapshot config key:\n{log}"
+        log.contains("`no_such_setting` is not a setting; ignored"),
+        "no warning for the unknown config key:\n{log}"
     );
     check_router_modules(&emu);
-    check_direct_image(&emu, &log);
+    check_image(&emu);
 
     // The camera broadcasts 9103 day/night when a module comes online; the
     // bridge sees NIGHT (mode 1) after registering.
@@ -963,7 +874,7 @@ talkback_port = {}
 
     // Ask for video from the stream buffer and send Protect's settings in the
     // same burst.
-    start_video(&mut c, media_port, "emulated-direct").await;
+    start_video(&mut c, media_port, "emulated").await;
 
     let left = json!([0, 0, 500, 0, 500, 1000, 0, 1000]);
     let _ = c
@@ -1013,7 +924,7 @@ talkback_port = {}
 
     check_adoption_closed(&emu);
 
-    // Log what the bridge saw for the snapshot timing and HTTP fallback.
+    // Log what the bridge saw for the snapshot timing.
     println!(
         "emulated bridge log (snapshot/settings lines):\n{}",
         log.lines()
@@ -1030,9 +941,9 @@ talkback_port = {}
     check_speaker_tone(&wav_path, aac_wav_samples);
 }
 
-/// Build and boot the direct image, waiting for the bus registration and the
+/// Build and boot the image, waiting for the bus registration and the
 /// adoption endpoint. The caller owns the temp dir and its cleanup guard.
-async fn boot_direct(dir: &Path, log_filter: Option<&str>) -> (Emu, Ports) {
+async fn boot_image(dir: &Path, log_filter: Option<&str>) -> (Emu, Ports) {
     let ports = pick_ports();
     let cfg = format!(
         r#"name = "Emulated Doorbell"
@@ -1054,6 +965,23 @@ talkback_port = {}
     );
     wait_bridge_ready(&emu);
     (emu, ports)
+}
+
+/// Start video1 to a [`spawn_media_drain`] and wait until video and audio
+/// arrive. Returns its counts and port.
+async fn start_media(c: &mut Conn, name: &str) -> (Arc<MediaCounts>, u16) {
+    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = media.local_addr().unwrap().port();
+    let counts = spawn_media_drain(media);
+    start_video(c, port, name).await;
+    wait_media(
+        &counts,
+        "initial stream-buffer video",
+        Duration::from_secs(60),
+        |c| c.keyframes.load(Ordering::Relaxed) >= 1 && c.audio.load(Ordering::Relaxed) >= 1,
+    )
+    .await;
+    (counts, port)
 }
 
 async fn wait_media(
@@ -1128,24 +1056,13 @@ fn wait_device_log(
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn device_restart_in_the_emulated_camera() {
     require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
-    let (emu, ports) = boot_direct(&dir, Some("ringer=info")).await;
+    let (emu, ports) = boot_image(&dir, Some("ringer=info")).await;
 
     let protect = FakeProtect::bind().await;
     let (_mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
 
-    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let media_port = media.local_addr().unwrap().port();
-    let counts = spawn_media_drain(media);
-    start_video(&mut c, media_port, "emulated-restart").await;
-    wait_media(
-        &counts,
-        "initial stream-buffer video",
-        Duration::from_secs(60),
-        |c| c.keyframes.load(Ordering::Relaxed) >= 1 && c.audio.load(Ordering::Relaxed) >= 1,
-    )
-    .await;
+    let (counts, _) = start_media(&mut c, "emulated-restart").await;
 
     let old_pid = emu
         .ssh("pidof device")
@@ -1259,25 +1176,14 @@ async fn device_restart_in_the_emulated_camera() {
 #[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
 async fn protect_reconnect_in_the_emulated_camera() {
     require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
-    let (emu, ports) = boot_direct(&dir, Some("ringer=info")).await;
+    let (emu, ports) = boot_image(&dir, Some("ringer=info")).await;
 
     let port = common::free_tcp_port().await;
     let protect = FakeProtect::bind_on(port).await;
     let (mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
 
-    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let media_port = media.local_addr().unwrap().port();
-    let counts = spawn_media_drain(media);
-    start_video(&mut c, media_port, "emulated-reconnect").await;
-    wait_media(
-        &counts,
-        "initial stream-buffer video",
-        Duration::from_secs(60),
-        |c| c.keyframes.load(Ordering::Relaxed) >= 1 && c.audio.load(Ordering::Relaxed) >= 1,
-    )
-    .await;
+    let (counts, media_port) = start_media(&mut c, "emulated-reconnect").await;
 
     // Protect closes the websocket and goes away (listener closed too).
     let mark = emu.bridge_log().len();
@@ -1381,23 +1287,12 @@ async fn soak_in_the_emulated_camera() {
         }
     };
     require_emulator();
-    let _ = ringer::protect::tls::ring_provider().install_default();
     let (dir, _cleanup) = test_dir();
-    let (emu, ports) = boot_direct(&dir, None).await;
+    let (emu, ports) = boot_image(&dir, None).await;
 
     let protect = FakeProtect::bind().await;
     let (_mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
-    let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let media_port = media.local_addr().unwrap().port();
-    let counts = spawn_media_drain(media);
-    start_video(&mut c, media_port, "emulated-soak").await;
-    wait_media(
-        &counts,
-        "initial stream-buffer video",
-        Duration::from_secs(60),
-        |c| c.keyframes.load(Ordering::Relaxed) >= 1 && c.audio.load(Ordering::Relaxed) >= 1,
-    )
-    .await;
+    let (counts, _) = start_media(&mut c, "emulated-soak").await;
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let started = Instant::now();

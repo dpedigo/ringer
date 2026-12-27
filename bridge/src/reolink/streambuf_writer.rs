@@ -6,26 +6,16 @@
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-// Header and block-info fields only the writer sets.
+// Header fields only the writer sets. The stock writer also indexes keyframes
+// (firmware/re/FIRMWARE.md), which neither this one nor the reader does.
 pub(super) const SHM_WRITER_FLAGS: c_int = 0x380; // IPC_CREAT | 0600
 pub(super) const OFF_CHANNEL: usize = 0x00;
 pub(super) const OFF_STREAM: usize = 0x04;
-pub(super) const OFF_VIDEO_INFO: usize = 0xb4c;
 pub(super) const OFF_TOTAL_BYTES: usize = 0xb5c;
 pub(super) const OFF_FRAME_COUNT: usize = 0xb60;
-pub(super) const OFF_KFRAME_LIST: usize = 0xb68;
-pub(super) const KFRAME_ENTRY_SIZE: usize = 0x20;
-pub(super) const KFRAME_ENTRIES: usize = 256;
 pub(super) const OFF_CUR_PTS: usize = 0x2bc0;
-pub(super) const OFF_CAMERA_STAT: usize = 0x2bcc;
 pub(super) const OFF_LOCK_INFO: usize = 0x2b7c;
 pub(super) const OFF_VIDEO_SERIAL: usize = 0x2bbc;
-pub(super) const BLOCK_CYCLE: usize = 0x00;
-pub(super) const BLOCK_LIST_HEAD: usize = 0x04;
-pub(super) const BLOCK_LIST_COUNT: usize = 0x08;
-pub(super) const BLOCK_ENTRY_BASE: usize = 0x0c;
-pub(super) const BLOCK_ENTRIES: usize = 24;
-pub(super) const BLOCK_ENTRY_SIZE: usize = 8;
 
 impl Shm {
     fn create(key: u32, size: usize) -> Result<Shm> {
@@ -70,34 +60,16 @@ impl VideoCodec {
     }
 }
 
-unsafe fn wr_u64(ptr: *mut u8, off: usize, v: u64) {
-    ptr::write_volatile(ptr.add(off) as *mut u64, v)
-}
-
 fn now_secs() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)
 }
 
-fn copy_into_ring(ptr: *mut u8, size: usize, pos: usize, src: &[u8]) {
-    let first = (size - pos).min(src.len());
-    unsafe {
-        ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(pos), first);
-        if src.len() > first {
-            ptr::copy_nonoverlapping(src.as_ptr().add(first), ptr, src.len() - first);
-        }
-    }
-}
-
 /// Creates and writes a stream buffer in the same format as the stock writer.
 pub struct Writer {
     pub(super) header: Shm,
     pub(super) data: Shm,
-    pub(super) channel: u32,
-    pub(super) stream: u32,
-    pub(super) block_size: usize,
-    pub(super) block_count: usize,
     pub(super) data_size: usize,
 }
 
@@ -132,10 +104,6 @@ impl Writer {
         let w = Writer {
             header,
             data,
-            channel,
-            stream,
-            block_size,
-            block_count,
             data_size,
         };
         unsafe {
@@ -143,62 +111,18 @@ impl Writer {
             wr_u32(w.header.ptr, OFF_STREAM, stream);
             wr_u32(w.header.ptr, OFF_BLOCK_SIZE, block_size as u32);
             wr_u32(w.header.ptr, OFF_BLOCK_COUNT, block_count as u32);
-            wr_u32(w.header.ptr, OFF_READER_COUNT, 0);
             wr_u32(w.header.ptr, OFF_DATA_SIZE, data_size as u32);
-            wr_u32(w.header.ptr, OFF_WRITE_POS, 0);
-            wr_u32(w.header.ptr, OFF_WRITE_CYCLE, 0);
-            wr_u32(w.header.ptr, OFF_PARSE_POS, 0);
-            wr_u32(w.header.ptr, OFF_PARSE_CYCLE, 0);
             wr_u32(w.header.ptr, OFF_INFO_CAP, INFO_CAPACITY as u32);
-            wr_u32(w.header.ptr, OFF_INFO_LEN, 0);
-            wr_u32(w.header.ptr, OFF_VIDEO_INFO, 0);
-            wr_u32(w.header.ptr, OFF_TOTAL_BYTES, 0);
-            wr_u32(w.header.ptr, OFF_FRAME_COUNT, 0);
-            wr_u32(w.header.ptr, OFF_KFRAME_LIST, 0);
-            wr_u32(w.header.ptr, OFF_KFRAME_LIST + 4, 0);
-            wr_u32(w.header.ptr, OFF_CUR_PTS, 0);
-            wr_u32(w.header.ptr, OFF_CUR_PTS + 4, 0);
-            wr_u32(w.header.ptr, OFF_VIDEO_SERIAL, 0);
-            wr_u32(w.header.ptr, OFF_CAMERA_STAT, 0);
             wr_u32(w.header.ptr, OFF_HDR_SIZE, HEADER_SIZE as u32);
             // Nalu_write/write_video change the mode to 1/2 (raw ring); the
             // stock router creates with mode 0.
             wr_u32(w.header.ptr, OFF_MODE, 1);
             wr_u32(w.header.ptr, OFF_MODE + 4, 1);
             for off in [OFF_LOCK_MAIN, OFF_LOCK_INFO, OFF_LOCK_POS] {
-                wr_u32(w.header.ptr, off, 0);
                 wr_u32(w.header.ptr, off + 4, 0x800);
-            }
-            // Block info records: cycle = 0, empty sbkframeinfo lists.
-            for i in 0..block_count {
-                let blk = w.data.ptr.add(data_size + i * BLOCK_INFO_SIZE);
-                wr_u32(blk, BLOCK_CYCLE, 0);
-                wr_u32(blk, BLOCK_LIST_HEAD, 0);
-                wr_u32(blk, BLOCK_LIST_COUNT, 0);
-                ptr::write_bytes(
-                    blk.add(BLOCK_ENTRY_BASE),
-                    0,
-                    BLOCK_ENTRIES * BLOCK_ENTRY_SIZE,
-                );
             }
         }
         Ok(w)
-    }
-
-    pub fn channel(&self) -> u32 {
-        self.channel
-    }
-    pub fn stream(&self) -> u32 {
-        self.stream
-    }
-    pub fn block_size(&self) -> usize {
-        self.block_size
-    }
-    pub fn block_count(&self) -> usize {
-        self.block_count
-    }
-    pub fn data_size(&self) -> usize {
-        self.data_size
     }
 
     /// Write a pre-framed Annex B access unit as one BaiChuan video frame
@@ -234,7 +158,6 @@ impl Writer {
                 self.data_size
             );
         }
-        let time = now_secs();
         let mut bytes = Vec::with_capacity(total);
         bytes.push(codec.byte());
         bytes.push(if keyframe { b'0' } else { b'1' });
@@ -245,28 +168,19 @@ impl Writer {
         bytes.extend_from_slice(&0u16.to_le_bytes());
         bytes.extend_from_slice(&pts.to_le_bytes());
         if keyframe {
-            bytes.extend_from_slice(&time.to_le_bytes());
+            bytes.extend_from_slice(&now_secs().to_le_bytes());
             bytes.extend_from_slice(&0u32.to_le_bytes());
         }
         bytes.extend_from_slice(payload);
         bytes.resize(total, 0);
-        self.write_frame_bytes(
-            &bytes,
-            Some(codec),
-            keyframe.then_some((time, pts)),
-            clear_info,
-        )
+        self.write_frame_bytes(&bytes, Some(codec), keyframe.then_some(pts), clear_info)
     }
 
     /// Write one NAL unit like stock `c_streambuf_imp::Nalu_write`: SPS/PPS/SEI
     /// NALs are buffered and prepended to the next frame; an IDR NAL becomes a
     /// keyframe frame; other NALs become non-keyframe frames.
-    pub fn write_nal(
-        &mut self,
-        nal: &[u8],
-        pts: u64,
-        codec: VideoCodec,
-    ) -> Result<Option<(bool, u64, u32)>> {
+    /// True if it became a frame.
+    pub fn write_nal(&mut self, nal: &[u8], pts: u64, codec: VideoCodec) -> Result<bool> {
         if nal.is_empty() {
             bail!("empty NAL");
         }
@@ -293,7 +207,7 @@ impl Writer {
                 ptr::copy_nonoverlapping(nal.as_ptr(), dst.add(4), nal.len());
                 wr_u32(self.header.ptr, OFF_INFO_LEN, (len + need) as u32);
             }
-            return Ok(None);
+            return Ok(false);
         }
         let info_len = unsafe { rd_u32(self.header.ptr, OFF_INFO_LEN) } as usize;
         let mut payload = Vec::with_capacity(info_len + 4 + nal.len());
@@ -310,9 +224,8 @@ impl Writer {
         }
         payload.extend_from_slice(&[0, 0, 0, 1]);
         payload.extend_from_slice(nal);
-        let time = now_secs();
         self.write_video_bytes(&payload, keyframe, pts, codec, true)?;
-        Ok(Some((keyframe, pts, time)))
+        Ok(true)
     }
 
     /// Write an audio frame: 8-byte `{codec+'0', format+'1', 'w','b', len,
@@ -341,13 +254,10 @@ impl Writer {
         &mut self,
         bytes: &[u8],
         codec: Option<VideoCodec>,
-        keyframe: Option<(u32, u64)>,
+        key_pts: Option<u64>,
         clear_info: bool,
     ) -> Result<()> {
         let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
-        let start_pos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
-        let start_cycle = unsafe { rd_u32(self.header.ptr, OFF_WRITE_CYCLE) };
-        self.clear_overwritten(bytes.len());
         self.put_bytes(bytes);
         unsafe {
             if let Some(codec) = codec {
@@ -363,12 +273,10 @@ impl Writer {
                 OFF_FRAME_COUNT,
                 rd_u32(self.header.ptr, OFF_FRAME_COUNT).wrapping_add(1),
             );
-            if let Some((time, pts)) = keyframe {
+            if let Some(pts) = key_pts {
                 wr_u32(self.header.ptr, OFF_VIDEO_SERIAL, pts as u32);
                 wr_u32(self.header.ptr, OFF_CUR_PTS, pts as u32);
                 wr_u32(self.header.ptr, OFF_CUR_PTS + 4, (pts >> 32) as u32);
-                self.push_keyframe(start_pos, start_cycle, time, pts);
-                self.push_block_info(start_pos, start_cycle, time);
             }
             if clear_info {
                 wr_u32(self.header.ptr, OFF_INFO_LEN, 0);
@@ -381,7 +289,8 @@ impl Writer {
         while !src.is_empty() {
             let pos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
             let chunk = src.len().min(self.data_size - pos);
-            copy_into_ring(self.data.ptr, self.data_size, pos, &src[..chunk]);
+            // SAFETY: the chunk ends at the end of the ring at the latest.
+            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), self.data.ptr.add(pos), chunk) };
             {
                 let _pos = lock_wr(self.header.ptr, OFF_LOCK_POS).unwrap();
                 let mut new_pos = pos + chunk;
@@ -393,140 +302,6 @@ impl Writer {
                 unsafe { wr_u32(self.header.ptr, OFF_WRITE_POS, new_pos as u32) };
             }
             src = &src[chunk..];
-        }
-    }
-
-    fn clear_overwritten(&mut self, len: usize) {
-        let wpos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
-        let wcycle = unsafe { rd_u32(self.header.ptr, OFF_WRITE_CYCLE) };
-        // Purge keyframes whose start lies in the bytes about to be overwritten.
-        let contains = |p: usize| -> bool {
-            if len >= self.data_size {
-                true
-            } else if wpos + len <= self.data_size {
-                p >= wpos && p < wpos + len
-            } else {
-                p >= wpos || p < wpos + len - self.data_size
-            }
-        };
-        let head = unsafe { rd_u32(self.header.ptr, OFF_KFRAME_LIST) };
-        let count = unsafe { rd_u32(self.header.ptr, OFF_KFRAME_LIST + 4) };
-        let mut kept: Vec<[u32; 8]> = Vec::with_capacity(count as usize);
-        for i in 0..count {
-            let idx = ((head + i) & 0xff) as usize;
-            let off = OFF_KFRAME_LIST + 8 + idx * KFRAME_ENTRY_SIZE;
-            let mut entry = [0u32; 8];
-            for (j, w) in entry.iter_mut().enumerate() {
-                *w = unsafe { rd_u32(self.header.ptr, off + j * 4) };
-            }
-            if !contains(entry[0] as usize) {
-                kept.push(entry);
-            }
-        }
-        if kept.len() != count as usize || head != 0 {
-            unsafe {
-                wr_u32(self.header.ptr, OFF_KFRAME_LIST, 0);
-                wr_u32(self.header.ptr, OFF_KFRAME_LIST + 4, kept.len() as u32);
-            }
-            for (i, entry) in kept.iter().enumerate() {
-                let off = OFF_KFRAME_LIST + 8 + i * KFRAME_ENTRY_SIZE;
-                for (j, w) in entry.iter().enumerate() {
-                    unsafe { wr_u32(self.header.ptr, off + j * 4, *w) };
-                }
-            }
-        }
-        // Clear block-info lists for blocks overlapped by the write.
-        let start_blk = wpos / self.block_size;
-        let end_blk = if len == 0 {
-            start_blk
-        } else {
-            (wpos + len - 1) / self.block_size
-        };
-        let mut blk = start_blk;
-        loop {
-            let b = blk % self.block_count;
-            let base = self.data_size + b * BLOCK_INFO_SIZE;
-            unsafe {
-                let blkptr = self.data.ptr.add(base);
-                wr_u32(blkptr, BLOCK_CYCLE, wcycle);
-                wr_u32(blkptr, BLOCK_LIST_HEAD, 0);
-                wr_u32(blkptr, BLOCK_LIST_COUNT, 0);
-                ptr::write_bytes(
-                    blkptr.add(BLOCK_ENTRY_BASE),
-                    0,
-                    BLOCK_ENTRIES * BLOCK_ENTRY_SIZE,
-                );
-            }
-            if blk >= end_blk || len >= self.data_size {
-                if len >= self.data_size && blk + 1 < start_blk + self.block_count {
-                    blk += 1;
-                    continue;
-                }
-                break;
-            }
-            blk += 1;
-        }
-    }
-
-    fn push_keyframe(&mut self, pos: usize, cycle: u32, time: u32, pts: u64) {
-        let head = unsafe { rd_u32(self.header.ptr, OFF_KFRAME_LIST) };
-        let count = unsafe { rd_u32(self.header.ptr, OFF_KFRAME_LIST + 4) };
-        if count as usize >= KFRAME_ENTRIES {
-            return;
-        }
-        let idx = ((head + count) & 0xff) as usize;
-        let off = OFF_KFRAME_LIST + 8 + idx * KFRAME_ENTRY_SIZE;
-        let serial = unsafe { rd_u32(self.header.ptr, OFF_VIDEO_SERIAL) };
-        unsafe {
-            wr_u32(self.header.ptr, off, pos as u32);
-            wr_u32(self.header.ptr, off + 4, cycle);
-            wr_u32(self.header.ptr, off + 8, time);
-            wr_u32(self.header.ptr, off + 12, 0);
-            wr_u64(self.header.ptr, off + 16, pts);
-            wr_u32(self.header.ptr, off + 24, serial);
-            wr_u32(self.header.ptr, off + 28, 0);
-            wr_u32(self.header.ptr, OFF_KFRAME_LIST + 4, count + 1);
-        }
-    }
-
-    fn push_block_info(&mut self, pos: usize, cycle: u32, time: u32) {
-        let blk_idx = (pos / self.block_size) % self.block_count;
-        let base = self.data_size + blk_idx * BLOCK_INFO_SIZE;
-        unsafe {
-            let blk = self.data.ptr.add(base);
-            if rd_u32(blk, BLOCK_CYCLE) != cycle {
-                wr_u32(blk, BLOCK_CYCLE, cycle);
-                wr_u32(blk, BLOCK_LIST_HEAD, 0);
-                wr_u32(blk, BLOCK_LIST_COUNT, 0);
-                ptr::write_bytes(
-                    blk.add(BLOCK_ENTRY_BASE),
-                    0,
-                    BLOCK_ENTRIES * BLOCK_ENTRY_SIZE,
-                );
-            }
-            let head = rd_u32(blk, BLOCK_LIST_HEAD);
-            let count = rd_u32(blk, BLOCK_LIST_COUNT);
-            if count as usize >= BLOCK_ENTRIES {
-                return;
-            }
-            let slot = ((head + count) % BLOCK_ENTRIES as u32) as usize;
-            let entry = blk.add(BLOCK_ENTRY_BASE + slot * BLOCK_ENTRY_SIZE);
-            wr_u32(entry, 0, (pos % self.block_size) as u32);
-            wr_u32(entry, 4, time);
-            wr_u32(blk, BLOCK_LIST_COUNT, count + 1);
-        }
-    }
-
-    /// Update the header's `video_info_t` (width/height/...); kept for callers
-    /// that know the SPS geometry.  Four u32 fields at `hdr+0xb4c`; the first is
-    /// the stock "valid" flag forced to 1 by `set_video_info`.
-    pub fn set_video_info(&mut self, width: u32, height: u32, fps: u32) {
-        let _info = lock_wr(self.header.ptr, OFF_LOCK_INFO).unwrap();
-        unsafe {
-            wr_u32(self.header.ptr, OFF_VIDEO_INFO, 1);
-            wr_u32(self.header.ptr, OFF_VIDEO_INFO + 4, width);
-            wr_u32(self.header.ptr, OFF_VIDEO_INFO + 8, height);
-            wr_u32(self.header.ptr, OFF_VIDEO_INFO + 12, fps);
         }
     }
 }

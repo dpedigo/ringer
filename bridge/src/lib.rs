@@ -8,16 +8,8 @@
 //! wiring; `main.rs` is the process around it (logging, config file,
 //! environment), and tests drive the bridge through [`start`].
 //!
-//! On the camera (`/dev/ROUT` exists) BusyBox init starts the bridge with no
-//! arguments. `main.rs` then uses the camera layout from `reolink::paths` as
-//! defaults: the bus `/dev/ROUT`, the config restored to
-//! `/mnt/para/ringer/ringer.toml` else the image's
-//! `/etc/ringer/ringer.toml`, state and certificate in
-//! `/mnt/para/ringer/`, and the control socket
-//! `/mnt/tmp/ringer/ctl.sock`. It logs to the RAM file
-//! `/mnt/tmp/ringer/current` (rotated to `previous` at 1 MiB), throttles
-//! respawns to one start per 10 s, and recovers config, certificate and a
-//! firmware PAK from the SD card before choosing the config.
+//! On the camera (`/dev/ROUT` exists) the defaults are the camera's layout,
+//! `reolink::paths`.
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -130,8 +122,8 @@ pub struct Args {
     #[arg(short = 'i', long)]
     pub ip: Option<Ipv4Addr>,
     /// Model to present as: g5pro (UVC G5 Pro camera) or g4doorbell (UVC G4
-    /// Doorbell: ring button, speaker for two-way talk, package detection).
-    /// Sets the model, sysid, platform and firmware below. Default:
+    /// Doorbell: ring button, speaker for two-way talk). Sets the model, sysid,
+    /// platform and firmware version Protect is told. Default:
     /// g4doorbell if the camera's /mnt/app/dvr.xml has support_doorbell="1" (with
     /// --reolink-bus), else g5pro.
     #[arg(long)]
@@ -150,18 +142,17 @@ pub struct Args {
     #[arg(long)]
     pub talkback_port: Option<u16>,
     /// The camera's internal message bus socket. With /dev/ROUT (on the
-    /// camera) the default is /dev/ROUT. Selects the direct (on-camera)
-    /// backend: motion, AI, doorbell and day/night events come from the bus,
+    /// camera) the default is /dev/ROUT. Selects the on-camera backend: motion, AI, doorbell and day/night events come from the bus,
     /// talk plays on the speaker, snapshots come from device, video and audio
     /// come from its shared-memory stream buffers, and Protect's settings,
     /// automatic firmware updates and Restart go over the bus. Without it, the
     /// bridge streams a test pattern.
     #[arg(long)]
     pub reolink_bus: Option<String>,
-    /// Local Unix control socket, for `ringer upgrade` to run through
-    /// this bridge's bus connection. Requires --reolink-bus. With /dev/ROUT
-    /// (on the camera): /mnt/tmp/ringer/ctl.sock, also the subcommand's
-    /// default.
+    /// Local Unix control socket, for `ringer upgrade`, `store-get` and
+    /// `chime` to run through this bridge's bus connection. Requires
+    /// --reolink-bus. With /dev/ROUT (on the camera):
+    /// /mnt/tmp/ringer/ctl.sock, also the subcommands' default.
     #[arg(long)]
     pub ctl_socket: Option<String>,
     /// Seconds a vehicle may stay detected without a break before it's taken
@@ -383,7 +374,8 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
     let cam = Arc::new(cam);
     let state_path = bridge.state_path.clone();
     let pem = load_or_create_cert(&bridge.cert_path, &state_path)?;
-    // HTTPS client for snapshot uploads, with the camera's client identity.
+    // HTTPS client for snapshot and recording uploads, with the camera's
+    // client identity.
     let http = reqwest::Client::builder()
         .use_preconfigured_tls(tls::build_tls(&pem)?)
         .connect_timeout(Duration::from_secs(5))

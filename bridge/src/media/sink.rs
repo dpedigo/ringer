@@ -39,7 +39,6 @@ pub struct Target {
     pub port: u16,
     pub key: String,
     pub info: xflv::StreamInfo,
-    /// Keyframe interval in seconds.
     pub idr_secs: u32,
     pub osd: Osd,
     /// Called once the source knows which video codec it carries.
@@ -49,7 +48,6 @@ pub struct Target {
 }
 
 impl Target {
-    /// Tell Protect's video state which codec this source carries.
     pub fn set_codec(&self, codec: VideoCodec) {
         if let Some(f) = &self.on_codec {
             f(codec);

@@ -85,13 +85,10 @@ impl Paths {
     /// The default config: one restored from the SD card to para, else the
     /// one built into the image, else none.
     pub fn config(&self) -> Option<PathBuf> {
-        if self.para_config.is_file() {
-            Some(self.para_config.clone())
-        } else if self.etc_config.is_file() {
-            Some(self.etc_config.clone())
-        } else {
-            None
-        }
+        [&self.para_config, &self.etc_config]
+            .into_iter()
+            .find(|p| p.is_file())
+            .cloned()
     }
 
     /// Copy the image's certificate (`build.sh --cert`) to para when para has
@@ -116,13 +113,10 @@ impl Paths {
     /// The default certificate: para's if it exists, else the image's if it
     /// exists, else para's path for `load_or_create_cert` to create.
     pub fn cert(&self) -> PathBuf {
-        if self.para_cert.is_file() {
-            self.para_cert.clone()
-        } else if self.etc_cert.is_file() {
-            self.etc_cert.clone()
-        } else {
-            self.para_cert.clone()
+        if !self.para_cert.is_file() && self.etc_cert.is_file() {
+            return self.etc_cert.clone();
         }
+        self.para_cert.clone()
     }
 
     /// Camera-mode defaults passed to the parser before the config file and

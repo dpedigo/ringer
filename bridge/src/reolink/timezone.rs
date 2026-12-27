@@ -19,23 +19,23 @@ const MSG_APP_TZ_DST_DEF: u32 = 12;
 
 const TIMEOUT: Duration = Duration::from_secs(8);
 
-/// One M-rule transition from the firmware's DST settings (`Dst` in GetTime:
-/// `offset` is in hours; month 1-12, week 1-5 (5 = last), weekday 0 = Sunday).
+/// When DST starts or ends, as the firmware has it (`Dst` in GetTime): month
+/// 1-12, week 1-5 (5 = last), weekday 0 = Sunday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition {
+    mon: u32,
+    week: u32,
+    weekday: u32,
+    hour: u32,
+    min: u32,
+    sec: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DstRule {
-    pub offset_hours: i32,
-    pub start_mon: u32,
-    pub start_week: u32,
-    pub start_weekday: u32,
-    pub start_hour: u32,
-    pub start_min: u32,
-    pub start_sec: u32,
-    pub end_mon: u32,
-    pub end_week: u32,
-    pub end_weekday: u32,
-    pub end_hour: u32,
-    pub end_min: u32,
-    pub end_sec: u32,
+    offset_hours: i32,
+    start: Transition,
+    end: Transition,
 }
 
 /// The camera's timezone setting, as `bc_tz_set` turns it into a POSIX TZ
@@ -73,35 +73,28 @@ impl TimeZone {
             let u = |i: usize| -> Result<u32> {
                 u32::try_from(w(i)?).with_context(|| format!("timezone field {i} is negative"))
             };
+            let transition = |i: usize| -> Result<Transition> {
+                Ok(Transition {
+                    mon: u(i)?,
+                    week: u(i + 1)?,
+                    weekday: u(i + 2)?,
+                    hour: u(i + 3)?,
+                    min: u(i + 4)?,
+                    sec: u(i + 5)?,
+                })
+            };
             let rule = DstRule {
                 offset_hours: w(2)?,
-                start_mon: u(3)?,
-                start_week: u(4)?,
-                start_weekday: u(5)?,
-                start_hour: u(6)?,
-                start_min: u(7)?,
-                start_sec: u(8)?,
-                end_mon: u(9)?,
-                end_week: u(10)?,
-                end_weekday: u(11)?,
-                end_hour: u(12)?,
-                end_min: u(13)?,
-                end_sec: u(14)?,
+                start: transition(3)?,
+                end: transition(9)?,
             };
             // bc_tz_set ignores DST when both rules have the same month/week/day.
-            let same = rule.start_mon == rule.end_mon
-                && rule.start_week == rule.end_week
-                && rule.start_weekday == rule.end_weekday;
-            if same
-                || rule.start_mon == 0
-                || rule.end_mon == 0
-                || rule.start_mon > 12
-                || rule.end_mon > 12
-            {
-                None
-            } else {
-                Some(rule)
-            }
+            let day = |t: Transition| (t.mon, t.week, t.weekday);
+            let months = 1..=12;
+            (day(rule.start) != day(rule.end)
+                && months.contains(&rule.start.mon)
+                && months.contains(&rule.end.mon))
+            .then_some(rule)
         } else {
             None
         };
@@ -133,11 +126,7 @@ impl TimeZone {
                 tm.tm_sec = s as i32;
                 tm.tm_isdst = if dst_flag { 1 } else { -1 };
                 let t = unsafe { libc::mktime(&mut tm) };
-                if t == -1 {
-                    None
-                } else {
-                    u64::try_from(t).ok().map(|t| t.saturating_mul(1000))
-                }
+                u64::try_from(t).ok().map(|t| t.saturating_mul(1000))
             }
             TimeZone::Fixed { offset, dst } => {
                 let naive = naive_seconds(y, mo, d, h, m, s)?;
@@ -164,9 +153,6 @@ impl TimeZone {
                 } else {
                     naive + std_off
                 };
-                if utc < 0 {
-                    return None;
-                }
                 u64::try_from(utc).ok()?.checked_mul(1000)
             }
         }
@@ -196,65 +182,29 @@ fn naive_seconds(y: i32, mo: u32, d: u32, h: u32, m: u32, s: u32) -> Option<i64>
     Some(days * 86400 + h as i64 * 3600 + m as i64 * 60 + s as i64)
 }
 
-fn days_in_month(y: i32, mo: u32) -> u32 {
-    match mo {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
-        2 => 28,
-        _ => 30,
-    }
-}
-
-fn weekday_of_date(y: i32, mo: u32, d: u32) -> u32 {
-    // 1970-01-01 was Thursday (4 with Sunday = 0).
-    (days_from_civil(y as i64, mo, d) + 4).rem_euclid(7) as u32
-}
-
-fn rule_local_seconds(
-    y: i32,
-    mon: u32,
-    week: u32,
-    weekday: u32,
-    h: u32,
-    m: u32,
-    s: u32,
-) -> Option<i64> {
-    if !(1..=12).contains(&mon) || weekday > 6 || h >= 24 || m >= 60 || s > 60 {
+/// `t` in year `y`, in seconds since 1970 of the local time before it.
+fn transition_seconds(y: i32, t: &Transition) -> Option<i64> {
+    if !(1..=12).contains(&t.mon) || t.weekday > 6 {
         return None;
     }
-    let week = week.clamp(1, 5);
-    let first = weekday_of_date(y, mon, 1) as i64;
-    let mut day = 1 + (weekday as i64 - first).rem_euclid(7) + (week as i64 - 1) * 7;
-    let dim = days_in_month(y, mon) as i64;
-    while day > dim {
-        day -= 7;
+    let first = days_from_civil(y as i64, t.mon, 1);
+    // 1970-01-01 was Thursday (4 with Sunday = 0).
+    let to_weekday = (t.weekday as i64 - (first + 4)).rem_euclid(7);
+    let mut day = first + to_weekday + (t.week.clamp(1, 5) as i64 - 1) * 7;
+    if civil_from_days(day).1 != t.mon {
+        day -= 7; // no fifth one: the last
     }
-    naive_seconds(y, mon, day as u32, h, m, s)
+    let (_, _, d) = civil_from_days(day);
+    naive_seconds(y, t.mon, d, t.hour, t.min, t.sec)
 }
 
 fn dst_transitions(offset: i32, rule: &DstRule, year: i32) -> Option<(i64, i64)> {
-    let start_local = rule_local_seconds(
-        year,
-        rule.start_mon,
-        rule.start_week,
-        rule.start_weekday,
-        rule.start_hour,
-        rule.start_min,
-        rule.start_sec,
-    )?;
-    let end_local = rule_local_seconds(
-        year,
-        rule.end_mon,
-        rule.end_week,
-        rule.end_weekday,
-        rule.end_hour,
-        rule.end_min,
-        rule.end_sec,
-    )?;
     let std_off = offset as i64;
     let dst_off = std_off - rule.offset_hours as i64 * 3600;
-    Some((start_local + std_off, end_local + dst_off))
+    Some((
+        transition_seconds(year, &rule.start)? + std_off,
+        transition_seconds(year, &rule.end)? + dst_off,
+    ))
 }
 
 fn fixed_is_dst(offset: i32, rule: &DstRule, utc: i64) -> bool {

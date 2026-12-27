@@ -45,8 +45,8 @@ const HELD_MAX: Duration = Duration::from_secs(60);
 /// How recent a box from the pictures must be to be the object's place now.
 const FRESH: Duration = Duration::from_secs(2);
 
-fn fresh(t: Instant, now: Instant) -> bool {
-    now.duration_since(t) < FRESH
+fn fresh(t: Option<Instant>, now: Instant) -> bool {
+    t.is_some_and(|t| now.duration_since(t) < FRESH)
 }
 
 /// Where an object was in the last picture it was in.
@@ -69,16 +69,15 @@ enum Action {
     Package,
 }
 
-/// Events driven by the camera's detector, not a script:
-/// motion and smart tracks follow the source's on/off states. Motion spans
-/// every object (it starts before the first enter and stops after the last
-/// leave); a package is one packageDetected per rising edge.
+/// Motion and smart tracks, following the detector's state. Motion
+/// spans every object (it starts before the first enter and stops after the
+/// last leave); a package is one packageDetected per rising edge.
 #[derive(Default)]
 struct Live {
     /// The detector's last state. `boxes` may be empty: the simulated fixed
     /// box, as tests use.
     detector_motion: bool,
-    objects: Vec<(ObjectType, bool)>,
+    objects: BTreeSet<ObjectType>,
     boxes: Vec<(ObjectType, BBox)>,
     /// When `boxes` last changed. A motion change alone comes with the boxes of
     /// the last detection, however old.
@@ -114,17 +113,17 @@ impl Live {
         }
     }
 
-    /// Pure state step: the actions for detector state (`md`, `objs`) at `now`.
-    pub fn plan(&mut self, md: bool, objs: &[(ObjectType, bool)], now: Instant) -> Vec<Action> {
-        let on = |o: ObjectType| objs.iter().any(|(k, a)| *k == o && *a);
-        let mut active: BTreeSet<ObjectType> = objs
-            .iter()
-            .filter(|(k, a)| *a && *k != ObjectType::Package)
-            .map(|(k, _)| *k)
-            .collect();
+    /// Pure state step: the actions for detector state (`md`, `active`) at `now`.
+    pub fn plan(
+        &mut self,
+        md: bool,
+        mut active: BTreeSet<ObjectType>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let package = active.remove(&ObjectType::Package);
         self.drop_parked(&mut active, now);
-        let package_rising = on(ObjectType::Package) && !self.package;
-        self.package = on(ObjectType::Package);
+        let package_rising = package && !self.package;
+        self.package = package;
         let want_motion = md || !active.is_empty() || package_rising;
         let mut out = Vec::new();
         if want_motion && !self.motion {
@@ -217,14 +216,14 @@ impl Live {
     /// The pictures alone keep a [`HELD`] object's detection open: it ends
     /// without another event from the camera, so [`Live::update`] must run.
     fn holding(&self) -> bool {
-        self.active.contains(&HELD) && !self.objects.contains(&(HELD, true))
+        self.active.contains(&HELD) && !self.objects.contains(&HELD)
     }
 
     /// The detector's objects, with a [`HELD`] one it dropped still on while
     /// the pictures show it.
-    fn hold(&mut self, now: Instant) -> Vec<(ObjectType, bool)> {
+    fn hold(&mut self, now: Instant) -> BTreeSet<ObjectType> {
         let mut objs = self.objects.clone();
-        if objs.contains(&(HELD, true)) {
+        if objs.contains(&HELD) {
             self.detected = Some(now);
             return objs;
         }
@@ -233,8 +232,7 @@ impl Live {
             && self.detected.is_some_and(|t| since(t) < HELD_MAX)
             && self.seen.get(&HELD).is_some_and(|s| since(s.at) < HELD_GAP)
         {
-            objs.retain(|(k, _)| *k != HELD);
-            objs.push((HELD, true));
+            objs.insert(HELD);
         }
         objs
     }
@@ -243,22 +241,23 @@ impl Live {
     /// this state.
     fn place(&self, o: ObjectType, now: Instant) -> Option<Place> {
         match self.seen.get(&o) {
-            Some(s) if fresh(s.at, now) => Some((s.coord, s.score)),
+            Some(s) if fresh(Some(s.at), now) => Some((s.coord, s.score)),
             _ => largest_box(&self.boxes, o).map(|b| (b, SMART_CONFIDENCE)),
         }
     }
 
     fn pictures_coming(&self, now: Instant) -> bool {
-        self.pictures.is_some_and(|t| fresh(t, now))
+        fresh(self.pictures, now)
     }
 
     /// `o` has no new place: it isn't in the pictures now, which are coming or
     /// have placed it before, and the detector hasn't just given its box.
     fn out_of_view(&self, o: ObjectType, now: Instant) -> bool {
-        let recent = |t: Option<Instant>| t.is_some_and(|t| fresh(t, now));
         let placed = self.tracks.get(&o).is_some_and(|t| t.pictured.is_some());
-        let boxed = recent(self.boxed) && self.boxes.iter().any(|(k, _)| *k == o);
-        (placed || self.pictures_coming(now)) && !boxed && !recent(self.seen.get(&o).map(|s| s.at))
+        let boxed = fresh(self.boxed, now) && self.boxes.iter().any(|(k, _)| *k == o);
+        (placed || self.pictures_coming(now))
+            && !boxed
+            && !fresh(self.seen.get(&o).map(|s| s.at), now)
     }
 
     /// The detector's new state.
@@ -266,7 +265,7 @@ impl Live {
         &mut self,
         ev: &Events,
         motion: bool,
-        objects: Vec<(ObjectType, bool)>,
+        objects: BTreeSet<ObjectType>,
         boxes: Vec<(ObjectType, BBox)>,
     ) {
         self.detector_motion = motion;
@@ -284,7 +283,7 @@ impl Live {
         let now = Instant::now();
         let objs = self.hold(now);
         let pictures = self.pictures_coming(now);
-        for a in self.plan(self.detector_motion, &objs, now) {
+        for a in self.plan(self.detector_motion, objs, now) {
             match a {
                 Action::MotionStart => {
                     ev.pictures().forget_left();
@@ -327,9 +326,7 @@ impl Live {
                     let place = self.place(ObjectType::Package, now);
                     tracing::info!(tracker = t.tracker, "-> EVENT package detected");
                     ev.send(t.package(ev.smart_id(), place));
-                    if let Some((coord, _)) = place {
-                        ev.pictures().set_last_box(coord);
-                    }
+                    ev.pictures().set_last_box(t.best.coord);
                 }
             }
         }
@@ -360,7 +357,7 @@ impl Events {
                     mut objects,
                     mut boxes,
                 } => {
-                    objects.retain(|(k, _)| self.supports(*k));
+                    objects.retain(|k| self.supports(*k));
                     boxes.retain(|(k, _)| self.supports(*k));
                     live.detect(&self, motion, objects, boxes);
                 }
@@ -399,14 +396,13 @@ impl Events {
                 let x = (1.0 - b.w) * i as f32 / TEST_STEPS as f32;
                 (o, BBox { x, ..b })
             });
-            let objects = obj.map(|o| (o, true));
-            live.detect(self, true, Vec::from_iter(objects), Vec::from_iter(boxes));
+            live.detect(self, true, obj.into_iter().collect(), Vec::from_iter(boxes));
             if !self.connected() {
                 return;
             }
             tokio::time::sleep(MOVING_EVERY).await;
         }
-        live.detect(self, false, vec![], vec![]);
+        live.detect(self, false, BTreeSet::new(), vec![]);
     }
 }
 
@@ -423,7 +419,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn camera_events_become_protect_messages() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
-        let events = Events::new(true, vec![ObjectType::Person]);
+        let events = Events::new(true, [ObjectType::Person].into());
         events.set_session(Some(to_protect));
         let (cam, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(events.clone().run(rx, None));
@@ -480,7 +476,7 @@ mod tests {
     fn detected(on: bool) -> Event {
         Event::Detect {
             motion: on,
-            objects: vec![(ObjectType::Person, on)],
+            objects: on.then_some(ObjectType::Person).into_iter().collect(),
             boxes: vec![],
         }
     }
@@ -491,7 +487,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pictures_move_and_hold_a_person() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
-        let events = Events::new(true, vec![ObjectType::Person]);
+        let events = Events::new(true, [ObjectType::Person].into());
         events.set_session(Some(to_protect));
         let (cam, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(events.clone().run(rx, None));
@@ -549,7 +545,7 @@ mod tests {
         // The next motion has nothing to do with it; nor has a late picture.
         cam.send(Event::Detect {
             motion: true,
-            objects: vec![],
+            objects: [].into(),
             boxes: vec![],
         })
         .unwrap();
@@ -568,17 +564,17 @@ mod tests {
         let Event::Track(person) = seen(0.1, 0.2, 90) else {
             unreachable!()
         };
-        let on = [(HELD, true)];
-        let off = [(HELD, false)];
-        let hold = |l: &mut Live, objects: &[(ObjectType, bool)], now| {
-            l.objects = objects.to_vec();
+        let on = BTreeSet::from([HELD]);
+        let off = BTreeSet::new();
+        let hold = |l: &mut Live, objects: &BTreeSet<ObjectType>, now| {
+            l.objects = objects.clone();
             l.hold(now)
         };
         l.track(&person, at(0));
         let objs = hold(&mut l, &off, at(0));
         assert_eq!(objs, off, "the pictures start nothing");
         let objs = hold(&mut l, &on, at(0));
-        l.plan(false, &objs, at(0));
+        l.plan(false, objs, at(0));
         assert_eq!(hold(&mut l, &off, at(2)), on, "missed for a moment");
         assert_eq!(l.hold(at(3)), off, "gone");
         l.track(&person, at(59));
@@ -604,7 +600,7 @@ mod tests {
     /// it was sent (a leave's is its best box).
     fn session() -> (Events, impl FnMut() -> Vec<(String, Value)>) {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
-        let events = Events::new(true, vec![ObjectType::Person, ObjectType::Vehicle]);
+        let events = Events::new(true, [ObjectType::Person, ObjectType::Vehicle].into());
         events.set_session(Some(to_protect));
         let detections = move || {
             let mut out = Vec::new();
@@ -631,20 +627,18 @@ mod tests {
     async fn each_detection_gets_its_own_picture() {
         let (ev, mut sent) = session();
         let mut l = Live::new(None);
-        let state = |v, p| vec![(ObjectType::Vehicle, v), (ObjectType::Person, p)];
-        l.track(&[at(ObjectType::Vehicle, 0.6)], Instant::now());
-        l.detect(&ev, true, state(true, false), vec![]);
+        const VEHICLE: ObjectType = ObjectType::Vehicle;
+        const PERSON: ObjectType = ObjectType::Person;
+        l.track(&[at(VEHICLE, 0.6)], Instant::now());
+        l.detect(&ev, true, [VEHICLE].into(), vec![]);
         ev.pictures()
             .keep(ev.pictures().wanted().await, b"vehicle".to_vec());
-        l.track(
-            &[at(ObjectType::Vehicle, 0.6), at(ObjectType::Person, 0.1)],
-            Instant::now(),
-        );
-        l.detect(&ev, true, state(true, true), vec![]);
+        l.track(&[at(VEHICLE, 0.6), at(PERSON, 0.1)], Instant::now());
+        l.detect(&ev, true, [VEHICLE, PERSON].into(), vec![]);
         ev.pictures()
             .keep(ev.pictures().wanted().await, b"person".to_vec());
         assert_eq!(ev.pictures().thumbnail(""), None, "both are in view");
-        l.detect(&ev, true, state(false, true), vec![]);
+        l.detect(&ev, true, [PERSON].into(), vec![]);
         let vehicle = thumbnail(b"vehicle", [600, 200, 200, 300]);
         assert_eq!(ev.pictures().thumbnail(""), vehicle);
         assert_eq!(
@@ -653,7 +647,7 @@ mod tests {
         );
         // The person leaves before Protect asked about the vehicle.
         l.seen.clear();
-        l.detect(&ev, true, state(false, false), vec![]);
+        l.detect(&ev, true, [].into(), vec![]);
         let full = |tracker| format!("smartdetectsnap_zone_{tracker:08}_fullfov.jpg");
         assert_eq!(ev.pictures().thumbnail(&full(1)), vehicle);
         let person = thumbnail(b"person", [100, 200, 200, 300]);
@@ -674,13 +668,13 @@ mod tests {
         l.detect(
             &ev,
             true,
-            vec![(ObjectType::Vehicle, true), (ObjectType::Person, true)],
+            [ObjectType::Vehicle, ObjectType::Person].into(),
             vec![],
         );
         let wanted = ev.pictures().wanted().await;
         assert_eq!(wanted.len(), 2);
         ev.pictures().keep(wanted, vec![1]);
-        l.detect(&ev, true, vec![(ObjectType::Vehicle, true)], vec![]);
+        l.detect(&ev, true, [ObjectType::Vehicle].into(), vec![]);
         // Still held by the pictures: only the detector dropped it.
         assert!(ev.pictures().thumbnail("").is_none());
         l.seen.clear();
@@ -698,12 +692,12 @@ mod tests {
         let (ev, mut sent) = session();
         let mut l = Live::new(None);
         l.track(&[at(ObjectType::Vehicle, 0.0)], Instant::now());
-        l.detect(&ev, true, vec![(ObjectType::Vehicle, true)], vec![]);
+        l.detect(&ev, true, [ObjectType::Vehicle].into(), vec![]);
         let want = ev.pictures().wanted().await;
         tokio::time::sleep(Duration::from_millis(450)).await;
         l.track(&[at(ObjectType::Vehicle, 0.7)], Instant::now());
         l.update(&ev);
-        l.detect(&ev, true, vec![(ObjectType::Vehicle, false)], vec![]);
+        l.detect(&ev, true, [].into(), vec![]);
         ev.pictures().keep(want, vec![1]);
         let live = Thumbnail {
             jpeg: None,
@@ -726,7 +720,7 @@ mod tests {
         let mut l = Live::new(None);
         let t0 = Instant::now();
         l.track(&[at(ObjectType::Vehicle, 0.0)], t0);
-        l.detect(&ev, true, vec![(ObjectType::Vehicle, true)], vec![]);
+        l.detect(&ev, true, [ObjectType::Vehicle].into(), vec![]);
         let long_ago = t0.checked_sub(FRESH).unwrap();
         l.pictures = Some(long_ago);
         l.seen.get_mut(&ObjectType::Vehicle).unwrap().at = long_ago;
@@ -738,7 +732,7 @@ mod tests {
         l.detect(
             &ev,
             true,
-            vec![(ObjectType::Vehicle, true)],
+            [ObjectType::Vehicle].into(),
             vec![(ObjectType::Vehicle, b)],
         );
         assert_eq!(sent(), vec![("moving".into(), json!([700, 200, 200, 300]))]);
@@ -748,7 +742,7 @@ mod tests {
         l.detect(
             &ev,
             false,
-            vec![(ObjectType::Vehicle, true)],
+            [ObjectType::Vehicle].into(),
             vec![(ObjectType::Vehicle, b)],
         );
         assert_eq!(sent(), vec![]);
@@ -777,9 +771,9 @@ mod tests {
         let (ev, _) = session();
         let mut l = Live::new(None);
         l.track(&[at(ObjectType::Vehicle, 0.0)], Instant::now());
-        l.detect(&ev, true, vec![(ObjectType::Vehicle, true)], vec![]);
+        l.detect(&ev, true, [ObjectType::Vehicle].into(), vec![]);
         ev.pictures().keep(ev.pictures().wanted().await, vec![1]);
-        l.detect(&ev, false, vec![(ObjectType::Vehicle, false)], vec![]);
+        l.detect(&ev, false, [].into(), vec![]);
         assert!(ev.pictures().thumbnail("").is_some());
         ev.set_session(None);
         ev.fire(None).await;
@@ -789,17 +783,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unadvertised_objects_never_reach_protect() {
         let (to_protect, mut sent) = SessionTx::test_pair(1024);
-        let events = Events::new(false, vec![ObjectType::Person]);
+        let events = Events::new(false, [ObjectType::Person].into());
         events.set_session(Some(to_protect));
         let (cam, rx) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(events.clone().run(rx, None));
         cam.send(Event::Detect {
             motion: false,
-            objects: vec![
-                (ObjectType::Person, true),
-                (ObjectType::Package, true),
-                (ObjectType::Vehicle, true),
-            ],
+            objects: [ObjectType::Person, ObjectType::Package, ObjectType::Vehicle].into(),
             boxes: vec![
                 (
                     ObjectType::Package,
@@ -824,7 +814,7 @@ mod tests {
         .unwrap();
         cam.send(Event::Detect {
             motion: false,
-            objects: vec![],
+            objects: [].into(),
             boxes: vec![],
         })
         .unwrap();
@@ -848,6 +838,16 @@ mod tests {
         assert!(types.iter().all(|t| t == "person"), "{types:?}");
     }
 
+    /// Its thumbnail must not be cut where the detection before it was.
+    #[tokio::test(start_paused = true)]
+    async fn a_package_without_a_box_has_its_own_place() {
+        let (ev, _) = session();
+        ev.pictures().set_last_box([1, 2, 3, 4]);
+        Live::new(None).detect(&ev, false, [ObjectType::Package].into(), vec![]);
+        let typical = protect_box(typical_box(ObjectType::Package));
+        assert_eq!(ev.pictures().last_box(), Some(typical));
+    }
+
     #[test]
     fn live_plan_follows_detector_edges() {
         use std::time::Duration as D;
@@ -856,46 +856,40 @@ mod tests {
         let t0 = Instant::now();
         let at = |ms| t0 + D::from_millis(ms);
         // quiet: nothing
-        assert_eq!(l.plan(false, &[(ObjectType::Person, false)], at(0)), vec![]);
+        assert_eq!(l.plan(false, [].into(), at(0)), vec![]);
         // a person appears: motion starts first, then the enter
         assert_eq!(
-            l.plan(false, &[(ObjectType::Person, true)], at(500)),
+            l.plan(false, [ObjectType::Person].into(), at(500)),
             vec![MotionStart, Enter(ObjectType::Person)]
         );
         // still there: moving updates (>= 400 ms apart), motion update every 2 s
         assert_eq!(
-            l.plan(true, &[(ObjectType::Person, true)], at(1000)),
+            l.plan(true, [ObjectType::Person].into(), at(1000)),
             vec![Moving(ObjectType::Person)]
         );
+        assert_eq!(l.plan(true, [ObjectType::Person].into(), at(1200)), vec![]);
         assert_eq!(
-            l.plan(true, &[(ObjectType::Person, true)], at(1200)),
-            vec![]
-        );
-        assert_eq!(
-            l.plan(true, &[(ObjectType::Person, true)], at(2600)),
+            l.plan(true, [ObjectType::Person].into(), at(2600)),
             vec![Moving(ObjectType::Person), MotionUpdate]
         );
         // person leaves but motion persists: leave, motion keeps going
         assert_eq!(
-            l.plan(true, &[(ObjectType::Person, false)], at(3000)),
+            l.plan(true, [].into(), at(3000)),
             vec![Leave(ObjectType::Person)]
         );
         // motion clears: stop
-        assert_eq!(
-            l.plan(false, &[(ObjectType::Person, false)], at(3500)),
-            vec![MotionStop]
-        );
+        assert_eq!(l.plan(false, [].into(), at(3500)), vec![MotionStop]);
         // a package: one packageDetected per rising edge, wrapped in motion
         assert_eq!(
-            l.plan(false, &[(ObjectType::Package, true)], at(4000)),
+            l.plan(false, [ObjectType::Package].into(), at(4000)),
             vec![MotionStart, Package]
         );
         assert_eq!(
-            l.plan(false, &[(ObjectType::Package, true)], at(4500)),
+            l.plan(false, [ObjectType::Package].into(), at(4500)),
             vec![MotionStop]
         );
         assert_eq!(
-            l.plan(false, &[(ObjectType::Package, true)], at(5000)),
+            l.plan(false, [ObjectType::Package].into(), at(5000)),
             vec![]
         );
     }
@@ -907,57 +901,53 @@ mod tests {
         let mut l = Live::new(Some(D::from_secs(60)));
         let t0 = Instant::now();
         let at = |s| t0 + D::from_secs(s);
-        let car = |on| [(ObjectType::Vehicle, on), (ObjectType::Person, false)];
+        let car = |on: bool| BTreeSet::from_iter(on.then_some(ObjectType::Vehicle));
         assert_eq!(
-            l.plan(false, &car(true), at(0)),
+            l.plan(false, car(true), at(0)),
             vec![MotionStart, Enter(ObjectType::Vehicle)]
         );
         assert_eq!(
-            l.plan(false, &car(true), at(30)),
+            l.plan(false, car(true), at(30)),
             vec![Moving(ObjectType::Vehicle), MotionUpdate]
         );
         // A minute without a break: parked.
         assert_eq!(
-            l.plan(false, &car(true), at(60)),
+            l.plan(false, car(true), at(60)),
             vec![Leave(ObjectType::Vehicle), MotionStop]
         );
-        assert_eq!(l.plan(false, &car(true), at(600)), vec![]);
+        assert_eq!(l.plan(false, car(true), at(600)), vec![]);
         // A person still gets through while the car stays parked.
         assert_eq!(
             l.plan(
                 false,
-                &[(ObjectType::Vehicle, true), (ObjectType::Person, true)],
+                [ObjectType::Vehicle, ObjectType::Person].into(),
                 at(601)
             ),
             vec![MotionStart, Enter(ObjectType::Person)]
         );
         assert_eq!(
-            l.plan(false, &car(true), at(602)),
+            l.plan(false, car(true), at(602)),
             vec![Leave(ObjectType::Person), MotionStop]
         );
         // A missed detection or two doesn't un-park it.
-        assert_eq!(l.plan(false, &car(false), at(603)), vec![]);
-        assert_eq!(l.plan(false, &car(true), at(605)), vec![]);
+        assert_eq!(l.plan(false, car(false), at(603)), vec![]);
+        assert_eq!(l.plan(false, car(true), at(605)), vec![]);
         // Gone for 10 s: the next one is reported again.
-        assert_eq!(l.plan(false, &car(false), at(606)), vec![]);
-        assert_eq!(l.plan(false, &car(false), at(700)), vec![]);
+        assert_eq!(l.plan(false, car(false), at(606)), vec![]);
+        assert_eq!(l.plan(false, car(false), at(700)), vec![]);
         assert_eq!(
-            l.plan(false, &car(true), at(800)),
+            l.plan(false, car(true), at(800)),
             vec![MotionStart, Enter(ObjectType::Vehicle)]
         );
     }
 
     #[test]
-    fn stationary_off_by_default_in_new() {
+    fn without_a_limit_no_vehicle_is_parked() {
         use std::time::Duration as D;
         let mut l = Live::new(None);
         let t0 = Instant::now();
-        l.plan(false, &[(ObjectType::Vehicle, true)], t0);
-        let a = l.plan(
-            false,
-            &[(ObjectType::Vehicle, true)],
-            t0 + D::from_secs(3600),
-        );
+        l.plan(false, [ObjectType::Vehicle].into(), t0);
+        let a = l.plan(false, [ObjectType::Vehicle].into(), t0 + D::from_secs(3600));
         assert_eq!(
             a,
             vec![Action::Moving(ObjectType::Vehicle), Action::MotionUpdate]

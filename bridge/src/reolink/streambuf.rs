@@ -4,9 +4,7 @@
 //! The layout and locking come from those ARM binaries and were checked
 //! against the stock `rtsp` under qemu. `device` writes in mode 2
 //! (`write_video`/`write_audio`). Main-stream video frames carry an extended
-//! header with the camera's AI metadata (timestamp, frame counter, AI frame
-//! size and detection boxes), wrapped in a small LZ4-frame TLV; see
-//! [`super::ai_metadata`].
+//! header with the camera's AI metadata ([`super::ai_metadata`]).
 //!
 //! `device` writes encoded frames to this buffer and the other stock processes
 //! read them. A reader registers in a slot, follows the writer and yields
@@ -14,9 +12,9 @@
 //! (`streambuf_writer.rs`) is built for tests only.
 //!
 //! Video payloads are Annex B access units (with SPS/PPS prepended to
-//! keyframes by the stock writer); audio payloads are ADTS AAC frames (format
-//! index 4 / `'5'`, 16 kHz mono AAC-LC, as `device` writes in the emulated
-//! camera).
+//! keyframes by the stock writer); audio payloads are ADTS AAC frames (codec
+//! char `'0'`, format index 4 / `'5'`, 16 kHz mono AAC-LC, as `device` writes
+//! in the emulated camera).
 //!
 //! The camera has streams 0, 1, 4, 6 and 7; 0 (`video1`), 1 (`video2/3`) and
 //! 4 carry H.264 and 16 kHz ADTS AAC, the same in the emulated camera (stream
@@ -50,7 +48,9 @@ use std::sync::atomic::{fence, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 /// How often a reader looks for the next frame: the stock `rtsp`'s usual
-/// `usleep(10000)` between tries (frames come every 40-66 ms).
+/// `usleep(10000)` between tries (frames come every 40-66 ms). The camera's
+/// kernel timers tick every 10 ms: its sleeps are longer than this, and those of
+/// all the streams already end together.
 const POLL: Duration = Duration::from_millis(10);
 /// How long to wait for a lock, held for microseconds otherwise: a process that
 /// died holding one never releases it, and waiting blocks the whole bridge.
@@ -336,8 +336,6 @@ pub struct Frame {
     pub kind: FrameKind,
     /// Video header timestamp (u64 at offset 16), microseconds; 0 for audio.
     pub pts: u64,
-    /// Keyframe extra-header seconds (`time()` at offset 24), 0 if none.
-    pub time: u32,
     /// Main-stream AI metadata, when the extended header carries it.
     pub ai: Option<AiMetadata>,
     /// Video payload (Annex B NAL(s), excluding the 24-byte header, extra
@@ -351,8 +349,6 @@ struct ParsedHeader {
     payload_offset: usize,
     payload_len: usize,
     pts: u64,
-    time: u32,
-    ai: Option<AiMetadata>,
 }
 
 fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
@@ -386,8 +382,6 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
             payload_offset: 24 + extra_len,
             payload_len,
             pts,
-            time: 0, // filled from the extra header when present
-            ai: None,
         })
     } else if tag == 0x6277 {
         // 'w','b' audio header
@@ -409,8 +403,6 @@ fn parse_header(h: &[u8; 24], data_size: usize) -> Option<ParsedHeader> {
             payload_offset: 8,
             payload_len,
             pts: 0,
-            time: 0,
-            ai: None,
         })
     } else {
         None
@@ -438,12 +430,8 @@ pub struct Reader {
     data: Shm,
     channel: u32,
     stream: u32,
-    header_key: u32,
-    data_key: u32,
     /// Since the last check ([`CHECK_EVERY`]).
     looks: u32,
-    block_size: usize,
-    block_count: usize,
     data_size: usize,
     slot: usize,
     pos: usize,
@@ -501,28 +489,14 @@ impl Reader {
         if count as usize >= READER_SLOTS {
             bail!("stream buffer already has {READER_SLOTS} readers");
         }
-        let mut slot = None;
-        for i in 0..READER_SLOTS {
-            let base = OFF_READERS + i * READER_SLOT_SIZE;
-            if unsafe { rd_u32(header.ptr, base + SLOT_IN_USE) } == 0 {
-                slot = Some(i);
-                break;
-            }
-        }
-        let slot = slot.context("no free stream buffer reader slot")?;
+        let slot = (0..READER_SLOTS)
+            .find(|i| {
+                let base = OFF_READERS + i * READER_SLOT_SIZE;
+                unsafe { rd_u32(header.ptr, base + SLOT_IN_USE) == 0 }
+            })
+            .context("no free stream buffer reader slot")?;
         let base = OFF_READERS + slot * READER_SLOT_SIZE;
-        let mode = unsafe { rd_u32(header.ptr, OFF_MODE) };
-        let (start_pos, start_cycle) = if mode == 0 {
-            (
-                unsafe { rd_u32(header.ptr, OFF_PARSE_POS) } as usize,
-                unsafe { rd_u32(header.ptr, OFF_PARSE_CYCLE) },
-            )
-        } else {
-            (
-                unsafe { rd_u32(header.ptr, OFF_WRITE_POS) } as usize,
-                unsafe { rd_u32(header.ptr, OFF_WRITE_CYCLE) },
-            )
-        };
+        let (start_pos, start_cycle) = unsafe { visible(header.ptr) };
         unsafe {
             wr_u32(header.ptr, base + SLOT_OWNER, 0);
             wr_u32(header.ptr, base + SLOT_READ_POS, start_pos as u32);
@@ -537,11 +511,7 @@ impl Reader {
             data,
             channel,
             stream,
-            header_key: header_key(channel, stream),
-            data_key: data_key(channel, stream),
             looks: 0,
-            block_size,
-            block_count,
             data_size,
             slot,
             pos: start_pos,
@@ -557,14 +527,6 @@ impl Reader {
     /// resynced.
     pub fn overruns(&self) -> u64 {
         self.overruns
-    }
-
-    pub fn block_size(&self) -> usize {
-        self.block_size
-    }
-
-    pub fn block_count(&self) -> usize {
-        self.block_count
     }
 
     /// The stock writer's buffered SPS/PPS/SEI bytes (`hdr+0x84`), each NAL
@@ -583,23 +545,11 @@ impl Reader {
         Ok(out)
     }
 
-    /// The video codec recorded in the buffer header (`hdr+0x08`).
-    pub fn encoder(&self) -> Result<VideoCodec> {
-        decode_encoder(unsafe { rd_u32(self.header.ptr, OFF_ENCODER) })
-    }
-
     fn snapshot(&self) -> Result<Snapshot> {
         let _pos = lock_rd(self.header.ptr, OFF_LOCK_POS)?;
-        let mode = unsafe { rd_u32(self.header.ptr, OFF_MODE) };
         let write_pos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
         let write_cycle = unsafe { rd_u32(self.header.ptr, OFF_WRITE_CYCLE) };
-        let parse_pos = unsafe { rd_u32(self.header.ptr, OFF_PARSE_POS) } as usize;
-        let parse_cycle = unsafe { rd_u32(self.header.ptr, OFF_PARSE_CYCLE) };
-        let (visible_pos, visible_cycle) = if mode == 0 {
-            (parse_pos, parse_cycle)
-        } else {
-            (write_pos, write_cycle)
-        };
+        let (visible_pos, visible_cycle) = unsafe { visible(self.header.ptr) };
         Ok(Snapshot {
             write_pos,
             write_cycle,
@@ -644,20 +594,10 @@ impl Reader {
     }
 
     fn available(&self, snap: &Snapshot) -> Option<usize> {
-        if self.cycle == snap.visible_cycle {
-            if self.pos <= snap.visible_pos {
-                Some(snap.visible_pos - self.pos)
-            } else {
-                None
-            }
-        } else if snap.visible_cycle.wrapping_sub(self.cycle) == 1 {
-            if self.pos >= snap.visible_pos {
-                Some(self.data_size - self.pos + snap.visible_pos)
-            } else {
-                None
-            }
-        } else {
-            None
+        match snap.visible_cycle.wrapping_sub(self.cycle) {
+            0 => snap.visible_pos.checked_sub(self.pos),
+            1 if self.pos >= snap.visible_pos => Some(self.data_size - self.pos + snap.visible_pos),
+            _ => None,
         }
     }
 
@@ -677,8 +617,8 @@ impl Reader {
                 self.stream
             );
         }
-        let h = unsafe { libc::shmget(self.header_key as libc::key_t, 1, 0) };
-        let d = unsafe { libc::shmget(self.data_key as libc::key_t, 1, 0) };
+        let h = unsafe { libc::shmget(header_key(self.channel, self.stream) as libc::key_t, 1, 0) };
+        let d = unsafe { libc::shmget(data_key(self.channel, self.stream) as libc::key_t, 1, 0) };
         if h != self.header.id || d != self.data.id {
             bail!(
                 "stream buffer ch{} stream{} was replaced (shm segment changed)",
@@ -697,10 +637,7 @@ impl Reader {
                 self.resync(&snap);
                 return Ok(None);
             }
-            let avail = match self.available(&snap) {
-                Some(n) => n,
-                None => return Ok(None),
-            };
+            let avail = self.available(&snap).unwrap_or(0);
             if avail < 8 {
                 return Ok(None);
             }
@@ -714,7 +651,7 @@ impl Reader {
             if avail < 24 && !audio_tag {
                 return Ok(None);
             }
-            let Some(mut parsed) = parse_header(&h, self.data_size) else {
+            let Some(parsed) = parse_header(&h, self.data_size) else {
                 if avail < 24 {
                     return Ok(None);
                 }
@@ -726,8 +663,8 @@ impl Reader {
             if parsed.total > avail {
                 return Ok(None);
             }
-            // Extended header: keyframe time() in the first u32, then the
-            // LZ4 AI metadata blob (keyframes after 8 bytes, others at 0).
+            // The extended header's AI metadata.
+            let mut ai = None;
             if let FrameKind::Video { keyframe, .. } = parsed.kind {
                 let extra_len = parsed.payload_offset - 24;
                 if extra_len > 0 {
@@ -738,11 +675,8 @@ impl Reader {
                         (self.pos + 24) % self.data_size,
                         &mut extra,
                     );
-                    if keyframe && extra.len() >= 4 {
-                        parsed.time = le::u32_at(&extra, 0);
-                    }
                     if keyframe || extra.len() == extra_len {
-                        parsed.ai = ai_metadata::parse(&extra, keyframe);
+                        ai = ai_metadata::parse(&extra, keyframe);
                     }
                 }
             }
@@ -764,8 +698,7 @@ impl Reader {
             return Ok(Some(Frame {
                 kind: parsed.kind,
                 pts: parsed.pts,
-                time: parsed.time,
-                ai: parsed.ai,
+                ai,
                 data,
             }));
         }
@@ -839,6 +772,16 @@ impl Reader {
             tokio::time::sleep(POLL).await;
         }
     }
+}
+
+/// How far readers may read: position and cycle.
+unsafe fn visible(header: *const u8) -> (usize, u32) {
+    let (pos, cycle) = if rd_u32(header, OFF_MODE) == 0 {
+        (OFF_PARSE_POS, OFF_PARSE_CYCLE)
+    } else {
+        (OFF_WRITE_POS, OFF_WRITE_CYCLE)
+    };
+    (rd_u32(header, pos) as usize, rd_u32(header, cycle))
 }
 
 /// Free the slots of readers that were killed, which nothing else does before
@@ -972,9 +915,9 @@ mod tests {
         let sps = [0x67u8, 0x42, 0x00, 0x1e];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
         let idr = [0x65u8, 0x88, 0x84, 0x00, 0x11, 0x22];
-        assert!(w.write_nal(&sps, 0, VideoCodec::H264).unwrap().is_none());
-        assert!(w.write_nal(&pps, 0, VideoCodec::H264).unwrap().is_none());
-        assert!(w.write_nal(&idr, 1000, VideoCodec::H264).unwrap().is_some());
+        assert!(!w.write_nal(&sps, 0, VideoCodec::H264).unwrap());
+        assert!(!w.write_nal(&pps, 0, VideoCodec::H264).unwrap());
+        assert!(w.write_nal(&idr, 1000, VideoCodec::H264).unwrap());
         let pframe = [0x41u8, 0x9a, 0x11, 0x22];
         w.write_nal(&pframe, 2000, VideoCodec::H264).unwrap();
 
@@ -1109,13 +1052,12 @@ mod tests {
         let mut r = Reader::open(ch, 0).unwrap();
         let vps = [0x40u8, 0x01, 0x0c, 0x01];
         let idr = [0x26u8, 0x01, 0xaf, 0x08, 0x80];
-        assert!(w.write_nal(&vps, 0, VideoCodec::H265).unwrap().is_none());
-        assert!(w.write_nal(&idr, 1000, VideoCodec::H265).unwrap().is_some());
+        assert!(!w.write_nal(&vps, 0, VideoCodec::H265).unwrap());
+        assert!(w.write_nal(&idr, 1000, VideoCodec::H265).unwrap());
         assert_eq!(probe_encoder(ch, 0).unwrap(), VideoCodec::H265);
         w.write_audio(&[0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c], 2, 0)
             .unwrap();
         assert_eq!(probe_encoder(ch, 0).unwrap(), VideoCodec::H265);
-        assert_eq!(r.encoder().unwrap(), VideoCodec::H265);
         let f = r
             .next_frame_timeout(Duration::from_secs(1))
             .unwrap()
@@ -1131,7 +1073,7 @@ mod tests {
     }
 
     #[test]
-    fn header_fields_and_keyframe_index() {
+    fn header_fields() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 512, 4).unwrap();
         w.write_video_frame(&[0, 0, 0, 1, 0x65, 9, 8, 7], true, 123, VideoCodec::H264)
@@ -1145,20 +1087,9 @@ mod tests {
             assert_eq!(rd_u32(p, OFF_DATA_SIZE), 2048);
             assert_eq!(rd_u32(p, OFF_HDR_SIZE), HEADER_SIZE as u32);
             assert_eq!(rd_u32(p, OFF_MODE), 1);
-            assert_eq!(rd_u32(p, OFF_KFRAME_LIST + 4), 1);
-            assert_eq!(rd_u32(p, OFF_KFRAME_LIST + 8), 0); // pos
-            assert_eq!(rd_u64(p, OFF_KFRAME_LIST + 8 + 16), 123); // pts
             assert_eq!(rd_u64(p, OFF_CUR_PTS), 123);
             assert_eq!(rd_u32(p, OFF_TOTAL_BYTES) as usize, 24 + 8 + 8);
             assert_eq!(rd_u32(p, OFF_FRAME_COUNT), 1);
-            assert_eq!(rd_u32(p, OFF_VIDEO_INFO), 0);
-        }
-        w.set_video_info(1920, 1080, 15);
-        unsafe {
-            assert_eq!(rd_u32(p, OFF_VIDEO_INFO), 1);
-            assert_eq!(rd_u32(p, OFF_VIDEO_INFO + 4), 1920);
-            assert_eq!(rd_u32(p, OFF_VIDEO_INFO + 8), 1080);
-            assert_eq!(rd_u32(p, OFF_VIDEO_INFO + 12), 15);
         }
     }
 

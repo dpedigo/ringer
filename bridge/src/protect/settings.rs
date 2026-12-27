@@ -121,18 +121,17 @@ impl Settings {
     }
 
     /// The ChangeIspSettings reply: `base` (the fixed defaults), the camera's
-    /// values (`cam`), what Protect last set, then the request's own fields.
-    /// Without an applier it is `base` as is.
-    pub fn isp_reply(&self, base: Value, cam: &Image, request: &Value) -> Value {
+    /// values (`cam`), then what Protect has set, this request's fields included:
+    /// [`Settings::submit`] it first. Without an applier it is `base` as is.
+    pub fn isp_reply(&self, base: Value, cam: &Image) -> Value {
         if self.0.tx.get().is_none() {
             return base;
         }
-        merge_isp(base, cam, &self.0.sent.lock().unwrap().isp, request)
+        merge_isp(base, cam, &self.0.sent.lock().unwrap().isp)
     }
 
-    /// The `audio.volume` ChangeVideoSettings reports. Protect reads it once at
-    /// adoption as the mic volume, so it stays 100 unless
-    /// Protect itself set another.
+    /// The `audio.volume` ChangeVideoSettings reports: 100, which keeps the mic
+    /// enabled (`Video::video_payload`), unless Protect itself set another.
     pub fn mic_volume(&self) -> u64 {
         if self.0.tx.get().is_none() {
             return 100;
@@ -141,14 +140,11 @@ impl Settings {
     }
 }
 
-fn merge_isp(base: Value, cam: &Image, sent: &Map<String, Value>, request: &Value) -> Value {
+fn merge_isp(base: Value, cam: &Image, sent: &Map<String, Value>) -> Value {
     let mut out = base;
     if let Some(o) = out.as_object_mut() {
         o.extend(isp_fields(cam));
         o.extend(sent.clone());
-        if let Some(r) = request.as_object() {
-            o.extend(r.clone());
-        }
     }
     out
 }
@@ -191,22 +187,12 @@ fn isp_fields(img: &Image) -> Map<String, Value> {
 /// payloads add keys; ChangeVideoSettings (one stream per message) and
 /// ChangeOsdSettings merge nested objects too.
 fn merge_payload(func: &str, dst: &mut Value, src: &Value) {
-    fn deep(dst: &mut Value, src: &Value) {
-        match (dst.as_object_mut(), src.as_object()) {
-            (Some(d), Some(s)) => {
-                for (k, v) in s {
-                    deep(d.entry(k.clone()).or_insert(Value::Null), v);
-                }
-            }
-            _ => *dst = src.clone(),
-        }
-    }
     let nested = matches!(func, "ChangeVideoSettings" | "ChangeOsdSettings");
     match (dst.as_object_mut(), src.as_object()) {
         (Some(d), Some(s)) => {
             for (k, v) in s {
                 if nested {
-                    deep(d.entry(k.clone()).or_insert(Value::Null), v);
+                    merge_payload(func, d.entry(k.clone()).or_insert(Value::Null), v);
                 } else {
                     d.insert(k.clone(), v.clone());
                 }
@@ -504,10 +490,7 @@ mod tests {
             brightness: Some(60),
             ..Image::default()
         };
-        assert_eq!(
-            settings.isp_reply(base.clone(), &cam, &json!({"brightness":70})),
-            base
-        );
+        assert_eq!(settings.isp_reply(base.clone(), &cam), base);
         assert_eq!(settings.mic_volume(), 100);
     }
 
@@ -519,12 +502,11 @@ mod tests {
             brightness: Some(50),
             ..Image::default()
         };
-        let sent = json!({"irLedMode":"autoFilterOnly"});
+        let sent = json!({"irLedMode":"autoFilterOnly","flip":1});
         let r = merge_isp(
             json!({"irLedMode":"auto","wdr":1}),
             &cam,
             sent.as_object().unwrap(),
-            &json!({"flip":1}),
         );
         assert_eq!(r["irLedMode"], "autoFilterOnly");
         assert_eq!(r["brightness"], 50);

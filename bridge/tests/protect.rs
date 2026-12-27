@@ -12,10 +12,7 @@
 use ringer::camera::settings::{Change, Image, IrMode};
 use ringer::camera::{BBox, Camera, Capabilities, Event, ObjectType, TalkSink};
 use ringer::media::sink::Target;
-use ringer::protect::tls;
-use ringer::Args;
 use serde_json::{json, Value};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -59,7 +56,7 @@ impl Camera for FakeCam {
 
 mod common;
 
-use common::{adopt, free_tcp_port, free_udp_port, scan, step, FakeProtect, MAC, TOKEN};
+use common::{adopt, discover, scan, step, FakeProtect, MAC, TOKEN};
 
 async fn applied(rx: &mut UnboundedReceiver<Change>, what: &str) -> Change {
     step(what, rx.recv()).await.expect("applier running")
@@ -67,49 +64,23 @@ async fn applied(rx: &mut UnboundedReceiver<Change>, what: &str) -> Change {
 
 #[tokio::test]
 async fn adopt_session_settings_events_and_reconnect() {
-    let _ = tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("protect-e2e");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::test_dir("protect-e2e");
     let state = dir.join("state.json");
 
     let protect = FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
+    let console = protect.console();
     let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
     let events = Arc::new(Mutex::new(None));
     let cam = FakeCam {
         applied: applied_tx,
         events: events.clone(),
     };
-    let cert = common::fixture("test-camera.pem");
-    let args = <Args as clap::Parser>::try_parse_from([
-        "ringer",
-        "--mac",
-        MAC,
-        "--cert",
-        cert.to_str().unwrap(),
-        "--state",
-        state.to_str().unwrap(),
-        "--preset",
-        "g4doorbell",
-    ])
-    .unwrap();
-    let mut bridge =
-        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    bridge.dev.adopt_port = free_tcp_port().await;
-    bridge.dev.discovery_port = free_udp_port().await;
+    let bridge = common::bridge(&dir, "g4doorbell", &[]).await;
     let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);
 
     let protect_side = async {
         // Discovery: the camera answers Protect's scan as ready to adopt.
-        let tlv = step("a discovery reply", async {
-            loop {
-                if let Some(t) = scan(discovery_port, Duration::from_millis(200)).await {
-                    return t;
-                }
-            }
-        })
-        .await;
+        let tlv = discover(discovery_port).await;
         assert_eq!(tlv[&1], [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x7e], "HWADDR");
         assert_eq!(tlv[&16], 0xa571u16.to_le_bytes(), "SYSTEM_ID");
         let mut web = vec![0, 1];
@@ -200,7 +171,7 @@ async fn adopt_session_settings_events_and_reconnect() {
         let ev = events.lock().unwrap().clone().expect("camera started");
         ev.send(Event::Detect {
             motion: true,
-            objects: vec![(ObjectType::Person, true)],
+            objects: [ObjectType::Person].into(),
             boxes: vec![],
         })
         .unwrap();
@@ -214,7 +185,7 @@ async fn adopt_session_settings_events_and_reconnect() {
         assert_eq!(r["payload"]["eventType"], "EventRingButtonPressed");
         ev.send(Event::Detect {
             motion: false,
-            objects: vec![],
+            objects: [].into(),
             boxes: vec![],
         })
         .unwrap();
@@ -227,7 +198,7 @@ async fn adopt_session_settings_events_and_reconnect() {
         // (largest box when a type has several) and the leave snapshot.
         ev.send(Event::Detect {
             motion: false,
-            objects: vec![(ObjectType::Person, true)],
+            objects: [ObjectType::Person].into(),
             boxes: vec![
                 (
                     ObjectType::Person,
@@ -265,7 +236,7 @@ async fn adopt_session_settings_events_and_reconnect() {
         );
         ev.send(Event::Detect {
             motion: false,
-            objects: vec![],
+            objects: [].into(),
             boxes: vec![],
         })
         .unwrap();

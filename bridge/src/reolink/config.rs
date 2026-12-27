@@ -45,16 +45,8 @@ pub async fn wait_connected_for(bus: &Bus, limit: Duration) -> Result<()> {
     // Subscribed before the check: the bus sets `connected` before it bumps
     // the generation, so a registration in between still wakes us.
     let mut conn = bus.connection_watch();
-    let up = tokio::time::timeout(limit, async {
-        while !bus.connected() {
-            if conn.changed().await.is_err() {
-                return false;
-            }
-        }
-        true
-    })
-    .await;
-    if up != Ok(true) {
+    let up = tokio::time::timeout(limit, conn.wait_for(|_| bus.connected())).await;
+    if !matches!(up, Ok(Ok(_))) {
         bail!("reolink bus not connected (waited {}s)", limit.as_secs());
     }
     Ok(())

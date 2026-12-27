@@ -11,10 +11,11 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -33,6 +34,14 @@ pub fn skip(why: &str) {
     eprintln!("skipped: {why}");
 }
 
+/// What a tag has besides its body: header, PreviousTagSize, extended-FLV block.
+pub const FLV_TAG_OVERHEAD: usize = 11 + 4 + 16;
+
+/// Whether a video tag's body is an H.264 keyframe.
+pub fn is_keyframe(body: &[u8]) -> bool {
+    body.len() >= 2 && body[0] >> 4 == 1 && body[1] == 1
+}
+
 /// The tags of an extended-FLV byte stream (type, body), starting at the FLV
 /// header or at a tag; a cut-off last one is left out.
 pub fn flv_tags(mut b: &[u8]) -> Vec<(u8, &[u8])> {
@@ -42,7 +51,7 @@ pub fn flv_tags(mut b: &[u8]) -> Vec<(u8, &[u8])> {
     let mut out = Vec::new();
     while b.len() >= 11 {
         let size = u32::from_be_bytes([0, b[1], b[2], b[3]]) as usize;
-        let end = 11 + size + 4 + 16; // PreviousTagSize + extended-FLV block
+        let end = size + FLV_TAG_OVERHEAD;
         if b.len() < end {
             break;
         }
@@ -125,7 +134,7 @@ pub async fn step<F: std::future::Future>(what: &str, f: F) -> F::Output {
 /// Accepts any client certificate, as Protect does before it pins one; the
 /// handshake signature is still checked.
 #[derive(Debug)]
-pub struct AnyClient;
+struct AnyClient;
 
 impl ClientCertVerifier for AnyClient {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
@@ -164,7 +173,93 @@ impl ClientCertVerifier for AnyClient {
     }
 }
 
-/// Protect's camera port: TLS, the camera's certificate asked for.
+/// Protect's side of TLS, which asks for the camera's certificate.
+pub fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    let pem = std::fs::read(fixture("test-protect.pem")).unwrap();
+    let (certs, key) = tls::load_identity(&pem).unwrap();
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(tls::ring_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(Arc::new(AnyClient))
+        .with_single_cert(certs, key)
+        .unwrap();
+    Arc::new(cfg).into()
+}
+
+/// An HTTP request from the camera.
+pub struct Upload {
+    pub path: String,
+    pub headers: String,
+    pub body: Vec<u8>,
+}
+
+pub async fn read_http_request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Upload {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        assert!(buf.len() < 64 * 1024, "request head too large");
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "connection closed before the end of the headers");
+        buf.extend_from_slice(&tmp[..n]);
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let path = headers.split_whitespace().nth(1).unwrap().to_string();
+    let header = |name: &str| {
+        let lines = headers.lines().filter_map(|l| l.split_once(':'));
+        let mut values = lines.filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        values.next().map(|(_, v)| v.trim())
+    };
+    let len = header("content-length").map_or(0, |v| v.parse().unwrap());
+    if header("expect").is_some_and(|v| v.eq_ignore_ascii_case("100-continue")) {
+        let go = b"HTTP/1.1 100 Continue\r\n\r\n";
+        stream.write_all(go).await.unwrap();
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut tmp).await.unwrap();
+        assert!(n > 0, "connection closed before the end of the body");
+        body.extend_from_slice(&tmp[..n]);
+    }
+    body.truncate(len);
+    Upload {
+        path,
+        headers,
+        body,
+    }
+}
+
+/// `dir`, made empty.
+pub fn fresh_dir(dir: PathBuf) -> PathBuf {
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// An empty directory for the test `name`.
+pub fn test_dir(name: &str) -> PathBuf {
+    fresh_dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name))
+}
+
+/// The bridge with its state in `dir`, listening on free ports; `extra` are
+/// more arguments.
+pub async fn bridge(dir: &Path, preset: &str, extra: &[&str]) -> ringer::Bridge {
+    let (cert, state) = (fixture("test-camera.pem"), dir.join("state.json"));
+    let mut args = vec!["ringer", "--mac", MAC, "--preset", preset];
+    args.extend(["--cert", cert.to_str().unwrap()]);
+    args.extend(["--state", state.to_str().unwrap()]);
+    args.extend(extra);
+    let args = <ringer::Args as clap::Parser>::try_parse_from(args).unwrap();
+    let mut bridge =
+        ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
+    bridge.dev.adopt_port = free_tcp_port().await;
+    bridge.dev.discovery_port = free_udp_port().await;
+    bridge
+}
+
+/// Protect's camera port.
 pub struct FakeProtect {
     tcp: TcpListener,
     tls: tokio_rustls::TlsAcceptor,
@@ -178,22 +273,20 @@ impl FakeProtect {
     /// Bind to a chosen port (0 for a free one); used to come back on the same
     /// port after going away.
     pub async fn bind_on(port: u16) -> FakeProtect {
-        let pem = std::fs::read(fixture("test-protect.pem")).unwrap();
-        let (certs, key) = tls::load_identity(&pem).unwrap();
-        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(tls::ring_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(Arc::new(AnyClient))
-            .with_single_cert(certs, key)
-            .unwrap();
+        let _ = tls::ring_provider().install_default();
         FakeProtect {
             tcp: TcpListener::bind(("127.0.0.1", port)).await.unwrap(),
-            tls: tokio_rustls::TlsAcceptor::from(Arc::new(cfg)),
+            tls: tls_acceptor(),
         }
     }
 
     pub fn port(&self) -> u16 {
         self.tcp.local_addr().unwrap().port()
+    }
+
+    /// Its address, as `--host` and Adopt take it.
+    pub fn console(&self) -> String {
+        format!("127.0.0.1:{}", self.port())
     }
 
     /// The camera's next connection, upgraded.
@@ -370,6 +463,22 @@ impl Conn {
             .await;
         r["payload"].clone()
     }
+
+    /// Ask for video1 at `dest`.
+    pub async fn start_video(&mut self, dest: &str, name: &str, fps: u32) {
+        let serializer = json!({
+            "destinations": [dest],
+            "parameters": {"streamName": name},
+            "type": "extendedFlv"
+        });
+        let video1 = json!({"fps": fps, "bitRateVbrMax": 5_000_000, "avSerializer": serializer});
+        let settings = json!({
+            "audio": {"bitRate": 64000, "volume": 100},
+            "video": {"video1": video1}
+        });
+        let reply = self.request("ChangeVideoSettings", settings).await;
+        assert_eq!(reply["video"]["video1"]["enabled"], true, "{reply}");
+    }
 }
 
 /// A port free right now (the bridge binds it a moment later).
@@ -403,6 +512,18 @@ pub async fn scan(port: u16, wait: Duration) -> Option<HashMap<u8, Vec<u8>>> {
     Some(out)
 }
 
+/// The first answer to Protect's discovery scan.
+pub async fn discover(port: u16) -> HashMap<u8, Vec<u8>> {
+    step("a discovery reply", async {
+        loop {
+            if let Some(t) = scan(port, Duration::from_millis(200)).await {
+                return t;
+            }
+        }
+    })
+    .await
+}
+
 /// Protect's Adopt: POST /api/1.2/manage to the camera's adoption endpoint.
 pub async fn adopt(adopt_port: u16, console: &str) -> Value {
     let pem = std::fs::read(fixture("test-protect.pem")).unwrap();
@@ -422,3 +543,24 @@ pub async fn adopt(adopt_port: u16, console: &str) -> Value {
 }
 
 pub mod sandbox;
+
+/// Split length-prefixed NAL units, stopping cleanly on a truncated tail.
+pub fn split_length_prefixed(payload: &[u8], length_size: usize) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    if length_size == 0 || length_size > 4 {
+        return out;
+    }
+    let mut pos = 0;
+    while pos + length_size <= payload.len() {
+        let len = payload[pos..pos + length_size]
+            .iter()
+            .fold(0usize, |a, b| (a << 8) | *b as usize);
+        pos += length_size;
+        if len == 0 || pos + len > payload.len() {
+            break;
+        }
+        out.push(&payload[pos..pos + len]);
+        pos += len;
+    }
+    out
+}

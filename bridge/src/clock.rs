@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// When the process started (set first thing in main).
+/// When the process started (set first thing in [`crate::run`]).
 pub static START: OnceLock<Instant> = OnceLock::new();
 
 pub fn now_ms() -> u64 {

@@ -21,7 +21,7 @@
 //! by a `stat` 0 repeat.
 
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -96,9 +96,6 @@ const AI_BUFFER_LEN: usize = 256;
 
 /// Boxes from one 256-byte AI buffer, normalised to 0..1.
 fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
-    if buf.len() < AI_BUFFER_LEN {
-        return Vec::new();
-    }
     let w = le::u16_at(buf, AI_WIDTH);
     let h = le::u16_at(buf, AI_HEIGHT);
     let count = le::u32_at(buf, AI_COUNT) as usize;
@@ -245,18 +242,11 @@ fn wanted() -> Vec<u32> {
 /// capability record: u32 module, u32 count, and one 24-byte entry
 /// `{u32 msg, u32 pad, u64 channel mask, u32 flags, u32 pad}` per message.
 fn registration(msgs: &[u32]) -> Vec<u8> {
-    let mut b = Vec::with_capacity(2616);
-    for w in [u32::MAX, ME, 0, 0, ME, msgs.len() as u32] {
-        b.extend_from_slice(&w.to_le_bytes());
+    let mut w = vec![u32::MAX, ME, 0, 0, ME, msgs.len() as u32];
+    for &m in msgs {
+        w.extend([m, 0, u32::MAX, u32::MAX, 0, 0]);
     }
-    for m in msgs {
-        b.extend_from_slice(&m.to_le_bytes());
-        b.extend_from_slice(&[0; 4]);
-        b.extend_from_slice(&u64::MAX.to_le_bytes());
-        b.extend_from_slice(&[0; 8]);
-    }
-    b.resize(2616, 0);
-    b
+    le::words(&w, 2616)
 }
 
 /// `{u32 channel, u32 state}`, the start of the motion, AI and doorbell messages.
@@ -275,11 +265,12 @@ fn cbw_night(data: &[u8]) -> Option<bool> {
     }
 }
 
-/// Protect object types on/off from an AI state word.
-fn ai_objects(state: u32) -> Vec<(ObjectType, bool)> {
+/// The Protect object types in an AI state word.
+fn ai_objects(state: u32) -> BTreeSet<ObjectType> {
     AI_TYPES
         .iter()
-        .map(|(obj, bit, _)| (*obj, state & (1 << bit) != 0))
+        .filter(|(_, bit, _)| state & (1 << bit) != 0)
+        .map(|(obj, ..)| *obj)
         .collect()
 }
 
@@ -465,15 +456,14 @@ impl Bus {
             bus: self.clone(),
             events,
             motion: false,
-            objects: ai_objects(0),
+            objects: BTreeSet::new(),
             boxes: Vec::new(),
             ringing: false,
         };
         let mut backoff = 1;
         loop {
-            match session(&path, &mut d, &mut out, &mut backoff).await {
-                Ok(()) => backoff = 1,
-                Err(e) => tracing::warn!("{e:#}; retrying in {backoff}s"),
+            if let Err(e) = session(&path, &mut d, &mut out, &mut backoff).await {
+                tracing::warn!("{e:#}; retrying in {backoff}s");
             }
             d.reset();
             tokio::time::sleep(Duration::from_secs(backoff)).await;
@@ -551,7 +541,7 @@ struct Detections {
     bus: Bus,
     events: UnboundedSender<Event>,
     motion: bool,
-    objects: Vec<(ObjectType, bool)>,
+    objects: BTreeSet<ObjectType>,
     boxes: Vec<(ObjectType, BBox)>,
     ringing: bool,
 }
@@ -589,7 +579,7 @@ impl Detections {
                 self.objects = ai_objects(state);
                 self.boxes = parse_ai_boxes(&f.data)
                     .into_iter()
-                    .filter(|(obj, _)| self.objects.iter().any(|(k, on)| k == obj && *on))
+                    .filter(|(obj, _)| self.objects.contains(obj))
                     .collect();
             }
             MSG_DOORBELL => {
@@ -618,7 +608,7 @@ impl Detections {
     /// Lost the bus: close any open events instead of leaving them on.
     fn reset(&mut self) {
         self.motion = false;
-        self.objects = ai_objects(0);
+        self.objects.clear();
         self.boxes.clear();
         self.ringing = false;
         self.detect();
@@ -704,17 +694,17 @@ async fn serve_loop(
     ));
     beat.tick().await;
     let mut pending: Option<u32> = None;
-    // Our requests waiting for an ack, by sequence number.
-    let mut waiting: HashMap<u32, (u32, oneshot::Sender<Ack>)> = HashMap::new();
+    // Our requests waiting for an ack, by sequence number and message.
+    let mut waiting: HashMap<(u32, u32), oneshot::Sender<Ack>> = HashMap::new();
     loop {
         tokio::select! {
             Some(o) = out.recv() => {
                 let (seq, flag) = match o.reply {
                     Some(reply) => {
                         // Forget callers that gave up (timed out).
-                        waiting.retain(|_, (_, r)| !r.is_closed());
+                        waiting.retain(|_, r| !r.is_closed());
                         let seq = c.next_seq();
-                        waiting.insert(seq, (o.msg, reply));
+                        waiting.insert((seq, o.msg), reply);
                         (seq, FLAG_REQUEST)
                     }
                     None => (NO_REPLY, 0),
@@ -733,12 +723,9 @@ async fn serve_loop(
             f = frames.recv() => {
                 let f = f.context("bus reader stopped")??;
                 if f.is_ack {
-                    if let Some((msg, reply)) = waiting.remove(&f.seq) {
-                        if msg == f.msg {
-                            let _ = reply.send(Ack { ret: f.ret, data: f.data });
-                            continue;
-                        }
-                        waiting.insert(f.seq, (msg, reply));
+                    if let Some(reply) = waiting.remove(&(f.seq, f.msg)) {
+                        let _ = reply.send(Ack { ret: f.ret, data: f.data });
+                        continue;
                     }
                     if f.msg == MSG_APP_HB && Some(f.seq) == pending {
                         pending = None;
@@ -797,15 +784,7 @@ mod tests {
             (MSG_AI, 61, NO_REPLY, false)
         );
         assert_eq!(channel_state(&f.data), Some((0, 1 << 18)));
-        assert_eq!(
-            ai_objects(1 << 18),
-            vec![
-                (ObjectType::Person, true),
-                (ObjectType::Vehicle, false),
-                (ObjectType::Animal, false),
-                (ObjectType::Package, false)
-            ]
-        );
+        assert_eq!(ai_objects(1 << 18), BTreeSet::from([ObjectType::Person]));
     }
 
     #[test]

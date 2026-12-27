@@ -7,7 +7,7 @@
 //! firmware or a container engine is missing. Inside, it starts the stock
 //! processes, waits for them to answer, and kills them when the body ends.
 
-use super::{fixture, has_container_engine, on_path, repo_dir};
+use super::{has_container_engine, on_path, repo_dir};
 use ringer::reolink::bus;
 use serde_json::{json, Value};
 use std::fs::File;
@@ -24,6 +24,7 @@ const MARKER: &str = "REOLINK_SANDBOX_INSIDE";
 const WORK_ENV: &str = "REOLINK_SANDBOX_WORK";
 const ROUTER_READY: Duration = Duration::from_secs(30);
 const CGI_READY: Duration = Duration::from_secs(60);
+const UPGRADE_READY: Duration = Duration::from_secs(60);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Serialises the sandbox runs: the FastCGI socket (`127.0.0.1:9527`) and the
@@ -56,7 +57,7 @@ impl Ctx {
         if msg == 8011 && data.len() < 1320 {
             data.resize(1320, 0);
         }
-        let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = ringer::log::hex(&data);
         let out = Command::new(&self.arm_sh)
             .arg("./rpctool")
             .args(["-b", "-c", &msg.to_string(), "-m", &hex])
@@ -231,9 +232,8 @@ impl ChildGuard {
     }
 
     fn log_tail(&self) -> String {
-        let s = std::fs::read_to_string(&self.log).unwrap_or_default();
-        let lines: Vec<&str> = s.lines().collect();
-        lines[lines.len().saturating_sub(40)..].join("\n")
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        format!("{}:\n{}", self.name, super::tail(&log, 40))
     }
 }
 
@@ -266,94 +266,47 @@ fn spawn_python(fcgi: &Path, args: &[&str], name: &'static str, preload: bool) -
     ChildGuard::spawn(name, cmd, log_path(name))
 }
 
-async fn wait_router(router: &mut ChildGuard) {
-    let deadline = tokio::time::Instant::now() + ROUTER_READY;
+/// Wait until `ready`; none of `procs` may exit before it.
+async fn wait_ready(
+    what: &str,
+    timeout: Duration,
+    procs: &mut [&mut ChildGuard],
+    mut ready: impl AsyncFnMut() -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Some(status) = router.exited() {
-            panic!("router exited early ({status}):\n{}", router.log_tail());
-        }
-        if tokio::net::UnixStream::connect("/dev/ROUT").await.is_ok() {
+        let exited = procs.iter_mut().find_map(|p| Some((p.name, p.exited()?)));
+        let late = tokio::time::Instant::now() >= deadline;
+        if exited.is_none() && ready().await {
             return;
         }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for /dev/ROUT:\n{}", router.log_tail());
+        if exited.is_some() || late {
+            let logs: Vec<String> = procs.iter().map(|p| p.log_tail()).collect();
+            let why = match exited {
+                Some((name, status)) => format!("{name} exited early ({status})"),
+                None => "timed out".into(),
+            };
+            panic!("waiting for {what}: {why}\n{}", logs.join("\n"));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-async fn wait_upgrade(upgrade: &mut ChildGuard) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = upgrade.exited() {
-            panic!("upgrade exited early ({status}):\n{}", upgrade.log_tail());
-        }
-        if Path::new("/dev/UPGRADE_PIP").exists() {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for /dev/UPGRADE_PIP:\n{}",
-                upgrade.log_tail()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn wait_cgi_http(port: u16, cgi: &mut ChildGuard, http: &mut ChildGuard) -> String {
-    let base = format!("http://127.0.0.1:{port}");
-    let url = format!("{base}/cgi-bin/api.cgi?cmd=Login");
+/// Whether the stock HTTP API at `base` takes a login.
+async fn api_answers(client: &reqwest::Client, base: &str) -> bool {
     let body = json!([{
         "cmd": "Login", "action": 0,
         "param": {"User": {"userName": "admin", "password": ""}}
-    }])
-    .to_string();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()
-        .unwrap();
-    let deadline = tokio::time::Instant::now() + CGI_READY;
-    loop {
-        if let Some(status) = cgi.exited() {
-            panic!(
-                "cgiserver exited early ({status}):\n{}\n{}",
-                cgi.log_tail(),
-                http.log_tail()
-            );
-        }
-        if let Some(status) = http.exited() {
-            panic!(
-                "fcgi http exited early ({status}):\n{}\n{}",
-                cgi.log_tail(),
-                http.log_tail()
-            );
-        }
-        if let Ok(r) = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .body(body.clone())
-            .send()
-            .await
-        {
-            if r.status().is_success() {
-                let bytes = r.bytes().await.unwrap_or_default();
-                if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
-                    if v[0]["code"].as_i64() == Some(0) {
-                        return base;
-                    }
-                }
-            }
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!(
-                "timed out waiting for the stock HTTP API:\n{}\n{}",
-                cgi.log_tail(),
-                http.log_tail()
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    }]);
+    let login = client
+        .post(format!("{base}/cgi-bin/api.cgi?cmd=Login"))
+        .header("Content-Type", "application/json")
+        .body(body.to_string());
+    let Ok(r) = login.send().await.and_then(|r| r.error_for_status()) else {
+        return false;
+    };
+    let bytes = r.bytes().await.unwrap_or_default();
+    serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v[0]["code"] == 0)
 }
 
 async fn run_inside<F, Fut>(opts: Opts, body: F)
@@ -367,7 +320,10 @@ where
     let fcgi = sandbox_dir.join("fcgi.py");
 
     let mut router = spawn_arm(&arm_sh, "./router", "router", false);
-    wait_router(&mut router).await;
+    wait_ready("/dev/ROUT", ROUTER_READY, &mut [&mut router], async || {
+        tokio::net::UnixStream::connect("/dev/ROUT").await.is_ok()
+    })
+    .await;
 
     let mut children = vec![router];
     let mut api = None;
@@ -382,13 +338,26 @@ where
         let port = listener.local_addr().unwrap().port();
         drop(listener);
         let mut http = spawn_python(&fcgi, &["http", &port.to_string()], "fcgi-http", false);
-        api = Some(wait_cgi_http(port, &mut cgi, &mut http).await);
+        let base = format!("http://127.0.0.1:{port}");
+        let timeout = Duration::from_secs(3);
+        let client = reqwest::Client::builder().timeout(timeout).build().unwrap();
+        let procs = &mut [&mut cgi, &mut http];
+        wait_ready("the stock HTTP API", CGI_READY, procs, async || {
+            api_answers(&client, &base).await
+        })
+        .await;
+        api = Some(base);
         children.push(cgi);
         children.push(http);
     }
     if opts.upgrade {
         let mut upgrade = spawn_arm(&arm_sh, "./upgrade", "upgrade", true);
-        wait_upgrade(&mut upgrade).await;
+        let pip = Path::new("/dev/UPGRADE_PIP");
+        let procs = &mut [&mut upgrade];
+        wait_ready("/dev/UPGRADE_PIP", UPGRADE_READY, procs, async || {
+            pip.exists()
+        })
+        .await;
         children.push(upgrade);
     }
 
@@ -417,9 +386,4 @@ pub async fn start_bus(
     })
     .await;
     (bus, rx)
-}
-
-/// The `test-camera.pem` fixture path, for tests that need a client identity.
-pub fn test_camera_cert() -> PathBuf {
-    fixture("test-camera.pem")
 }

@@ -12,6 +12,13 @@ what's known about the stock firmware beyond that.
   with everything running. No ffmpeg, no OpenSSL, nothing dynamically linked:
   the bridge is a static musl binary. Bound any buffer that scales with
   picture size.
+- **The hot path is counted.** The code that runs for every frame
+  (`reolink/streambuf.rs`, `reolink/stream.rs`, `media/xflv.rs`,
+  `media/sink.rs`, `media/audio.rs`) sends once per picture, reuses its
+  buffers, has no thread per stream and logs nothing per frame.
+  Sending costs the most. `bridge/tests/hot_path.rs` checks sends and
+  allocations: raise one only on purpose. Measure CPU on the camera: its
+  kernel timers tick every 10 ms, so a gain on the host may not be one there.
 - **One backend on the camera: the message bus.** Events, settings, talk,
   snapshots and firmware updates go over the bus; video and audio come from
   `device`'s stream buffers. The image has no HTTP API, nginx or RTSP.
@@ -167,8 +174,8 @@ ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1
 - A config or certificate in `/mnt/para/ringer/` overrides the image's.
 - `ringer ai-boxes 60` on the camera (or the emulator) prints the detection
   boxes in the main stream as they change.
-- `firmware/re/probe/probe.py root@<camera>` answers the `Open:` notes in one
-  run. Its output holds Wi-Fi settings: keep it private.
+- `firmware/re/probe/probe.py root@<camera>` collects facts from the camera in
+  one run. Its output holds Wi-Fi settings: keep it private.
 
 ## Reverse engineering
 

@@ -5,7 +5,7 @@
 //! happen, plays talk on the speaker, takes snapshots over the bus, applies
 //! Protect's settings, reads video and audio from the shared-memory stream
 //! buffers, holds off Reolink's automatic firmware updates and serves the
-//! upgrade control socket. It never uses the HTTP API or RTSP.
+//! control socket of `ringer upgrade`, `store-get` and `chime`.
 
 pub mod adpcm;
 pub mod ai_metadata;

@@ -87,20 +87,20 @@ pub fn network_status(ip: Ipv4Addr) -> Value {
     })
 }
 
-pub fn uptime_s() -> f64 {
-    read("/proc/uptime")
+fn first_number(path: &str) -> f64 {
+    read(path)
         .split_whitespace()
         .next()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0.0)
 }
 
+pub fn uptime_s() -> f64 {
+    first_number("/proc/uptime")
+}
+
 pub fn load_1m() -> f64 {
-    read("/proc/loadavg")
-        .split_whitespace()
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0.0)
+    first_number("/proc/loadavg")
 }
 
 /// Our IPv4 address on the route toward `peer` (no packet is sent).

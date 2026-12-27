@@ -15,14 +15,19 @@ use tokio::time::Instant;
 /// The least time between two pictures of one object.
 const PICTURE_EVERY: Duration = Duration::from_secs(2);
 
-/// Clock fields every camera event carries, on the video stream clock.
-fn clock_fields() -> Map<String, Value> {
-    let up = xflv::stream_clock_ms().unwrap_or_else(|| {
+/// Now on the video stream clock.
+fn stream_ms() -> u64 {
+    xflv::stream_clock_ms().unwrap_or_else(|| {
         START
             .get_or_init(std::time::Instant::now)
             .elapsed()
             .as_millis() as u64
-    });
+    })
+}
+
+/// Clock fields every camera event carries, on the video stream clock.
+fn clock_fields() -> Map<String, Value> {
+    let up = stream_ms();
     let mut p = Map::new();
     merge(
         &mut p,
@@ -109,24 +114,23 @@ pub struct SmartTrack {
     pub pictured: Option<Instant>,
 }
 
-/// A track's best box so far.
+/// The box a track's leave message gives: its last, or the kept picture's.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Best {
     pub coord: [u32; 4],
     score: u32,
     /// The clockMonotonic and clockWall it was seen at.
-    mono: Value,
-    wall: Value,
+    mono: u64,
+    wall: u64,
 }
 
 impl Best {
     fn now(coord: [u32; 4], score: u32) -> Best {
-        let mut clock = clock_fields();
         Best {
             coord,
             score,
-            mono: clock["clockMonotonic"].take(),
-            wall: clock["clockWall"].take(),
+            mono: stream_ms(),
+            wall: now_ms(),
         }
     }
 }
@@ -213,24 +217,22 @@ impl SmartTrack {
     /// then asks for the package snapshots.
     pub fn package(&mut self, event_id: u64, place: Option<Place>) -> Value {
         let coord = self.seen(place);
-        let desc = json!([self.descriptor(coord)]);
-        let mut m = self.leave(event_id);
-        let p = m["payload"].as_object_mut().unwrap();
-        p.insert("edgeType".into(), json!("packageDetected"));
-        p.insert("objectTypes".into(), json!(["package"]));
-        p.insert("descriptors".into(), desc);
-        p.insert(
-            "zonesStatus".into(),
-            json!({ "1": { "level": self.score, "status": "packageDetected" } }),
-        );
-        m
+        self.ended(
+            "packageDetected",
+            event_id,
+            json!([self.obj.name()]),
+            json!([self.descriptor(coord)]),
+        )
     }
 
-    /// The leave message carries `smartDetectSnapshots` and
-    /// `trackerIDAttrMap`; without them Protect's filter chips don't list the
-    /// detection.
     pub fn leave(&self, event_id: u64) -> Value {
-        let mut p = self.base("leave", event_id, json!([]), json!([]));
+        self.ended("leave", event_id, json!([]), json!([]))
+    }
+
+    /// A message with `smartDetectSnapshots` and `trackerIDAttrMap`; without
+    /// them Protect's filter chips don't list the detection.
+    fn ended(&self, edge: &str, event_id: u64, objects: Value, descriptors: Value) -> Value {
+        let mut p = self.base(edge, event_id, objects, descriptors);
         let Best {
             coord,
             score,

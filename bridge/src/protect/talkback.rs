@@ -47,9 +47,7 @@ const IDLE_END: Duration = Duration::from_secs(3);
 
 impl Talkback {
     pub fn set_format(&self, rate: u32, channels: u8) {
-        if let Ok(mut f) = self.0.format.lock() {
-            *f = (rate, channels.max(1));
-        }
+        *self.0.format.lock().unwrap() = (rate, channels.max(1));
     }
 
     /// Start listening on `port` (once per port).
@@ -203,18 +201,21 @@ impl Session {
         }
     }
 
-    fn put(&mut self, talkback: &Talkback, d: &[u8]) -> std::io::Result<()> {
+    fn put(&mut self, talkback: &Talkback, d: &[u8]) {
         tracing::debug!(len = d.len(), data = %hex(d), "TALKBACK: datagram");
         let ok = match (&mut self.sink, self.kind) {
             (None, _) => true,
             (Some(sink), Kind::Rtp) => match rtp_payload(d) {
-                Some(packet) => sink.opus(packet).map(|()| true)?,
+                Some(packet) => {
+                    sink.opus(packet);
+                    true
+                }
                 None => false,
             },
             (Some(sink), kind) => {
                 let (units, ok) = talkback.units(kind, d);
                 if !units.is_empty() {
-                    sink.aac(units)?;
+                    sink.aac(units);
                 }
                 ok
             }
@@ -225,14 +226,13 @@ impl Session {
         self.last = Instant::now();
         self.datagrams += 1;
         self.bytes += d.len() as u64;
-        Ok(())
     }
 
     /// Idle too long: close the sink and log.
-    fn end(self) -> std::io::Result<()> {
+    fn end(self) {
         let target = match self.sink {
-            Some(sink) => sink.end()?,
-            None => "dropped (no speaker)".to_string(),
+            Some(_) => "(speaker)",
+            None => "dropped (no speaker)",
         };
         tracing::info!(
             %target, kind = ?self.kind, datagrams = self.datagrams, bytes = self.bytes,
@@ -240,7 +240,6 @@ impl Session {
             secs = format!("{:.1}", (self.last - self.started).as_secs_f32()),
             "TALKBACK: session ended (idle)"
         );
-        Ok(())
     }
 }
 
@@ -250,11 +249,13 @@ async fn listen<C: Camera>(talkback: Talkback, port: u16, camera: Arc<C>) -> any
     let mut buf = vec![0u8; 65536];
     let mut cur: Option<Session> = None;
     loop {
-        let recv = tokio::time::timeout(Duration::from_millis(500), sock.recv_from(&mut buf)).await;
-        if cur.as_ref().is_some_and(|s| s.last.elapsed() >= IDLE_END) {
-            if let Some(s) = cur.take() {
-                s.end()?;
-            }
+        let recv = sock.recv_from(&mut buf);
+        let recv = match &cur {
+            Some(s) => tokio::time::timeout_at((s.last + IDLE_END).into(), recv).await,
+            None => Ok(recv.await),
+        };
+        if let Some(s) = cur.take_if(|s| s.last.elapsed() >= IDLE_END) {
+            s.end();
         }
         let Ok(res) = recv else { continue };
         let (n, from) = res?;
@@ -266,7 +267,7 @@ async fn listen<C: Camera>(talkback: Talkback, port: u16, camera: Arc<C>) -> any
             Some(s) => s,
             None => cur.insert(Session::start(&*camera, &talkback, from, d)),
         };
-        s.put(&talkback, d)?;
+        s.put(&talkback, d);
     }
 }
 

@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{flv_tags, FeedGuard};
+use common::{flv_tags, split_length_prefixed, FeedGuard};
 use ringer::camera::VideoCodec;
 use ringer::media::sink::Target;
 use ringer::media::xflv::StreamInfo;
@@ -110,14 +110,14 @@ async fn stream_buffer_h265_reaches_media_server() {
             }
             assert_eq!(kinds, vec![32, 33, 34]);
             // Frames: 4-byte length-prefixed NALs, IDR (19) and Trail (1).
-            let key_units = ringer::media::hevc::split_length_prefixed(&key[5..], 4);
+            let key_units = split_length_prefixed(&key[5..], 4);
             assert!(key_units
                 .iter()
                 .any(|u| { ringer::media::hevc::nal_type(u) == Some(19) }));
             assert!(!key_units
                 .iter()
                 .any(|u| { ringer::media::hevc::is_parameter_set(u) }));
-            let inter_units = ringer::media::hevc::split_length_prefixed(&inter[5..], 4);
+            let inter_units = split_length_prefixed(&inter[5..], 4);
             assert!(inter_units
                 .iter()
                 .any(|u| { ringer::media::hevc::nal_type(u) == Some(1) }));

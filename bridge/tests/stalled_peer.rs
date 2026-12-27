@@ -14,21 +14,18 @@ use common::{FakeProtect, FeedGuard};
 use ringer::camera::VideoCodec;
 use ringer::reolink::streambuf;
 use serde_json::json;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 
-struct ChildGuard(Option<Child>);
+struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut c) = self.0.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -61,10 +58,7 @@ fn write_keyframe(w: &mut streambuf::Writer, sps: &[u8], pps: &[u8], idr: &[u8],
 
 #[tokio::test]
 async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
-    let _ = ringer::protect::tls::ring_provider().install_default();
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stalled-peer");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::test_dir("stalled-peer");
     let state = dir.join("state.json");
     let cert = common::fixture("test-camera.pem");
     let dummy_bus = dir.join("no-bus.sock");
@@ -73,43 +67,36 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     // thread that writes slow keyframes until `fast`, then frames much faster
     // than Protect could consume them.
     let (sps, pps, idr, p) = frame_nals();
-    let writer = Arc::new(Mutex::new(
-        streambuf::Writer::create(0, 0, 64 * 1024, 8).expect("create stream buffer"),
-    ));
+    let mut w = streambuf::Writer::create(0, 0, 64 * 1024, 8).expect("create stream buffer");
     let stop = Arc::new(AtomicBool::new(false));
     let fast = Arc::new(AtomicBool::new(false));
     let (stop_w, fast_w) = (stop.clone(), fast.clone());
-    let writer_w = writer.clone();
-    let (sps_w, pps_w, idr_w, p_w) = (sps.clone(), pps.clone(), idr.clone(), p.clone());
     let join = std::thread::spawn(move || {
         let mut pts = 0u64;
         let mut n = 0u64;
         while !stop_w.load(Ordering::Relaxed) {
-            let mut w = writer_w.lock().unwrap();
             if fast_w.load(Ordering::Relaxed) {
                 if n.is_multiple_of(30) {
-                    write_keyframe(&mut w, &sps_w, &pps_w, &idr_w, &mut pts);
+                    write_keyframe(&mut w, &sps, &pps, &idr, &mut pts);
                 } else {
-                    let _ = w.write_nal(&p_w, pts, VideoCodec::H264);
+                    let _ = w.write_nal(&p, pts, VideoCodec::H264);
                     pts += 66_666;
                 }
                 n += 1;
-                drop(w);
                 std::thread::sleep(Duration::from_micros(500));
             } else {
-                write_keyframe(&mut w, &sps_w, &pps_w, &idr_w, &mut pts);
-                drop(w);
+                write_keyframe(&mut w, &sps, &pps, &idr, &mut pts);
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
     });
-    let feed = FeedGuard {
+    let _feed = FeedGuard {
         stop,
         join: Some(join),
     };
 
     let protect = FakeProtect::bind().await;
-    let console = format!("127.0.0.1:{}", protect.port());
+    let console = protect.console();
     // Already adopted: connect straight to --host with no token or listener.
     std::fs::write(
         &state,
@@ -142,7 +129,7 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     .stderr(Stdio::from(log2));
     let child = cmd.spawn().expect("spawn ringer");
     let pid = child.id();
-    let _child = ChildGuard(Some(child));
+    let _child = ChildGuard(child);
 
     // Fake Protect connects and asks for video1 to a media server that accepts
     // and never reads.
@@ -155,32 +142,13 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let media_port = media.local_addr().unwrap().port();
     let dest = format!("tcp://127.0.0.1:{media_port}");
-    let _ = c
-        .request(
-            "ChangeVideoSettings",
-            json!({
-                "video": {
-                    "video1": {
-                        "fps": 15,
-                        "avSerializer": {
-                            "destinations": [dest],
-                            "parameters": {"streamName": "stalled"},
-                            "type": "extendedFlv"
-                        }
-                    }
-                }
-            }),
-        )
-        .await;
-    let (mut stalled_media, _) = tokio::time::timeout(Duration::from_secs(15), media.accept())
+    c.start_video(&dest, "stalled", 15).await;
+    // Keep the socket open but never read from it: its receive window closes
+    // and the bridge's media writes stall.
+    let (_stalled_media, _) = tokio::time::timeout(Duration::from_secs(15), media.accept())
         .await
         .expect("bridge did not connect the media stream")
         .unwrap();
-    // Keep the socket open but never read from it: its receive window closes
-    // and the bridge's media writes stall.
-    let mut one = [0u8; 1];
-    let _ = &mut one;
-    let _ = &mut stalled_media;
 
     // Let the first frame go through, then measure a quiet baseline.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -200,13 +168,11 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     }
     let after = rss_kb(pid);
     fast.store(false, Ordering::Relaxed);
-    let _feed = feed;
     let grown = after.saturating_sub(before);
 
     // The Protect WebSocket also stops being read and stops answering
     // pings: the bridge must notice and reconnect.
     c.stall();
-    let _stalled_ws = c;
     let reconnect = tokio::time::timeout(Duration::from_secs(40), protect.accept()).await;
     let mut report = format!(
         "bridge RSS before={before} KB, after 6 s stalled={after} KB, peak={peak} KB, grew={grown} KB; \
@@ -234,23 +200,8 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
     let mut c2 = c2.unwrap();
     let media2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let media2_port = media2.local_addr().unwrap().port();
-    let _ = c2
-        .request(
-            "ChangeVideoSettings",
-            json!({
-                "video": {
-                    "video1": {
-                        "fps": 15,
-                        "avSerializer": {
-                            "destinations": [format!("tcp://127.0.0.1:{media2_port}")],
-                            "parameters": {"streamName": "after-reconnect"},
-                            "type": "extendedFlv"
-                        }
-                    }
-                }
-            }),
-        )
-        .await;
+    let dest = format!("tcp://127.0.0.1:{media2_port}");
+    c2.start_video(&dest, "after-reconnect", 15).await;
     let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), media2.accept())
         .await
         .expect("no media connection after reconnect")

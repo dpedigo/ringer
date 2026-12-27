@@ -11,6 +11,7 @@ pub mod settings;
 use crate::media::sink::Target;
 use anyhow::Result;
 use settings::{Change, Image};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use tokio::sync::mpsc::UnboundedSender;
@@ -109,14 +110,14 @@ pub struct Tracked {
 /// the parked-vehicle filter, rings) in `protect::live`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
-    /// The detector's whole state: motion, each object type on or off, and
+    /// The detector's whole state: motion, the object types detected, and
     /// the boxes of the detected objects when the camera reports them
     /// (normalised 0..1; empty means the Protect side uses a fixed box).
-    /// Send `Detect { motion: false, objects: vec![], boxes: vec![] }` when
+    /// Send `Detect { motion: false, objects: [].into(), boxes: vec![] }` when
     /// the detector can no longer be heard, so nothing stays open in Protect.
     Detect {
         motion: bool,
-        objects: Vec<(ObjectType, bool)>,
+        objects: BTreeSet<ObjectType>,
         boxes: Vec<(ObjectType, BBox)>,
     },
     /// Every object in the newest picture, sent while the main stream is
@@ -157,7 +158,7 @@ pub struct Capabilities {
     pub main: Option<Encoder>,
     /// The encoder of the second stream (`video2` and `video3`).
     pub sub: Option<Encoder>,
-    /// An SD card with the camera's recordings is attached (direct backend).
+    /// An SD card with the camera's recordings is attached.
     /// Protect is told `hasEdgeRecording` and `hotplug.sdCardAttached` only
     /// then, and asks for storage details and downloads.
     pub sd_card: bool,
@@ -220,21 +221,19 @@ pub struct Osd {
     pub date: Option<String>,
 }
 
-/// One talk session's audio, from the first datagram to [`TalkSink::end`].
+/// One talk session's audio. Dropping it ends the session.
 pub trait TalkSink: Send {
     /// AAC access units from one datagram.
-    fn aac(&mut self, units: Vec<Au>) -> std::io::Result<()>;
+    fn aac(&mut self, units: Vec<Au>);
     /// One Opus packet (the RTP path, header already stripped).
-    fn opus(&mut self, packet: &[u8]) -> std::io::Result<()>;
-    /// The session is over (idle). Returns where the audio went, for the log.
-    fn end(self: Box<Self>) -> std::io::Result<String>;
+    fn opus(&mut self, packet: &[u8]);
 }
 
 pub trait Camera: Send + Sync + 'static {
     fn capabilities(&self) -> Capabilities;
 
-    /// Start the camera's background work (event sources, snapshots, keeping
-    /// its own firmware updates off, ...). Called once; events go to `events`.
+    /// Start the camera's background work (event sources, keeping its own
+    /// firmware updates off, ...). Called once; events go to `events`.
     fn start(&self, events: UnboundedSender<Event>);
 
     /// The camera's own name (on the Reolink, `DEV_NAME` over the bus), if it
@@ -243,8 +242,9 @@ pub trait Camera: Send + Sync + 'static {
         async { None }
     }
 
-    /// Start the camera's local control socket (e.g. for `ringer upgrade`
-    /// to run through the bridge's own bus connection). No-op by default.
+    /// Start the camera's local control socket (for `ringer upgrade` and
+    /// the like to run through the bridge's own bus connection). No-op by
+    /// default.
     fn serve_control(&self, _path: &str) {}
 
     /// Send stream `to.key` (`video1` high, `video2`, `video3` low) with its

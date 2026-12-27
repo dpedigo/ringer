@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""probe.py: answer the "needs a camera" questions (the code's `Open:` notes) from a
-camera running the ringer image, in one run.
+"""probe.py: collect the facts only a real camera can give, from one running the
+ringer image, in one run.
 
     probe.py [options] root@<camera>
 
 Writes a directory (default firmware/work/probe-<camera>-<UTC time>) with the
-raw data and summary.md, which goes through the open questions one by one.
+raw data and summary.md, which sums up each part.
 Every step is independent: one that fails is noted in the summary and the rest
 still run.
 
@@ -980,7 +980,7 @@ class Probe:
             "",
             (
                 f"{datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%SZ')}. "
-                "Raw data next to this file; the code's `Open:` notes say what each part answers."
+                "Raw data next to this file."
             ),
             "",
         ]

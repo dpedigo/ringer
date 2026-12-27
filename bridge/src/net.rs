@@ -6,19 +6,14 @@
 //! probes plus Linux's `TCP_USER_TIMEOUT` close it in seconds.
 //!
 //! Sockets to Protect time out after 15 s, writes too; the session reconnects
-//! after 20 s without a message (`protect::session`). 15-20 s is longer than the
+//! after 20 s without a message (`protect::ws`). 15-20 s is longer than the
 //! 7 s an Ethernet-to-Wi-Fi switch takes. Every queue toward a stalled peer is
 //! bounded: queueing every frame for a stalled media sink takes 61 MB in 6 s
 //! (`tests/stalled_peer.rs`). Video waits in the camera's own stream buffer, and
 //! a stream that is behind skips to the next keyframe; the WebSocket queues hold
 //! 256 control and 64 event messages (events past that are dropped and counted);
-//! at most 4 snapshot uploads run at once; the bus frame log (256 frames) and
-//! the log writer (1 MiB) drop and count.
-//!
-//! Open: after Ethernet was plugged back in on the bench camera (Wi-Fi to
-//! Ethernet in under 15 s), the bridge reconnected and was re-adopted, but
-//! Protect's media server closed every new stream right after its first
-//! keyframe for ~2 minutes before taking them.
+//! at most 4 snapshot uploads run at once; the log writer (1 MiB) drops and
+//! counts.
 
 use std::os::unix::io::AsRawFd;
 use tokio::net::TcpStream;
@@ -51,8 +46,7 @@ pub fn tune_protect_socket(sock: &TcpStream) {
         opt(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 2);
         opt(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 5);
         // Any data unacknowledged for 15 s (a WebSocket ping, a media tag)
-        // closes the socket instead of ~15 min of retransmits. Longer than
-        // a Wi-Fi dropout or the 7 s an Ethernet-to-Wi-Fi switch takes.
+        // closes the socket instead of ~15 min of retransmits.
         opt(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, 15_000);
     }
 }

@@ -17,8 +17,9 @@
 //!     the stream after ~2 s without it. Opus goes in FLV tag type 0x0A on the
 //!     48 kHz clock: one header tag (cf 00 + OpusHead) then one packet per 20 ms.
 //!     Each slot carries a transcoded frame (access-unit path) or a silent packet.
-//!   * SPS/PPS/AUD NAL units are removed from frames (a real camera sends them only
-//!     in the AVC sequence header).
+//!   * Frames have no SPS/PPS/AUD NAL units (a real camera sends them only in the
+//!     AVC sequence header): `reolink::stream` drops them, and ffmpeg puts none
+//!     there.
 
 use super::hevc;
 use crate::camera::VideoCodec;
@@ -49,7 +50,7 @@ const AUDIO_CLOCK: u64 = 48_000;
 /// nothing from it, so send the full OpusHead: v1, mono, pre-skip 120 (CELT
 /// low-delay lookahead), 48 kHz, gain 0, mapping family 0.
 const OPUS_HEADER: [u8; 21] = [
-    0xcf, 0x00, // prefix (as before), then setup bytes:
+    0xcf, 0x00, // prefix, then setup bytes:
     b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 0x01, // version
     0x01, // channels: mono
     0x78, 0x00, // pre-skip 120, LE
@@ -141,37 +142,6 @@ pub fn is_avc_param(nal: &[u8]) -> bool {
     nal.first().is_some_and(|b| matches!(b & 0x1f, 7..=9))
 }
 
-/// The NAL units of an AVC video tag body with `n`-byte length prefixes, each
-/// with its prefix, and whether it is a parameter set or AUD.
-fn nal_units(body: &[u8], n: usize) -> impl Iterator<Item = (&[u8], bool)> {
-    let mut pos = 5;
-    std::iter::from_fn(move || {
-        if pos + n > body.len() {
-            return None;
-        }
-        let len = body[pos..pos + n]
-            .iter()
-            .fold(0usize, |a, b| (a << 8) | *b as usize);
-        let end = (pos + n + len).min(body.len());
-        let unit = (&body[pos..end], is_avc_param(&body[pos + n..end]));
-        pos = end;
-        Some(unit)
-    })
-}
-
-/// The body without its parameter sets and AUD; None when there are none to
-/// drop (most frames), so those go out without a copy or allocation.
-fn strip_params(body: &[u8], n: usize) -> Option<Vec<u8>> {
-    if !nal_units(body, n).any(|(_, p)| p) {
-        return None;
-    }
-    let mut kept = body[..5].to_vec();
-    for (unit, _) in nal_units(body, n).filter(|(_, p)| !p) {
-        kept.extend_from_slice(unit);
-    }
-    (kept.len() > 5).then_some(kept)
-}
-
 /// onMpma never changes; build it once.
 fn onmpma_body() -> &'static [u8] {
     static BODY: OnceLock<Vec<u8>> = OnceLock::new();
@@ -229,26 +199,28 @@ pub struct Stats {
     pub opus_real: u64, // of `opus`, how many were transcoded audio (not silence)
 }
 
+/// 90 kHz time of stream time 0. A real camera starts its base at an arbitrary
+/// uptime-ish value; any constant works.
+const BASE_TICKS: u64 = 90 * 30_000;
+
+fn ticks(rel_ms: u64, clock: u64) -> u64 {
+    BASE_TICKS * clock / VIDEO_CLOCK + rel_ms * clock / 1000
+}
+
 pub struct Muxer {
     buf: Vec<u8>,
     header_done: bool,
-    base_ticks: u64,
     first_ts: Option<u32>,
-    nalu_len: usize,
     opus_header_sent: bool,
     opus_next_ms: Option<u64>,
-    // Access-unit path only: real source audio (AAC) forwarded for recordings, as its
-    // own FLV audio stream alongside the live-view Opus.
+    // From here to `multi_slice_warned`: the access-unit path only, not `feed`.
+    // The source's AAC, forwarded for recordings.
     aac_header_sent: bool,
-    audio_base_ts: Option<u32>,
-    // Access-unit path only: this stream's cursor into the shared live-view Opus
-    // frames (see audio.rs); the slots carry one when it's ready, else silence.
+    // This stream's cursor into the shared live-view Opus frames (audio.rs).
     audio: Option<super::audio::Reader>,
-    // Access-unit path only: slews the camera's clock toward wall (unused by
-    // `feed`, the host-paced ffmpeg path). `au_start` fixes wall-time zero.
+    // `au_start` is its wall-time zero.
     clock: MediaClock,
     au_start: Option<std::time::Instant>,
-    // Access-unit path only: warned that the source is multi-slice (once).
     multi_slice_warned: bool,
     pub stats: Stats,
 }
@@ -258,8 +230,7 @@ pub struct Muxer {
 /// (InNetLiveFLVStream::FeedData FAILED). Ported (video only: the one caller
 /// stamps video frames) from `MediaClock` in andy83-projects/reolink-unifi-protect's
 /// clock_sync.py, Copyright (c) 2023 Keshav Varma, MIT (THIRD_PARTY_NOTICES.md).
-/// All times in seconds. Used on the access-unit path (feed_access_unit), where the source clock is
-/// the camera's, not the host's. The drift tests exercise it directly.
+/// All times in seconds.
 #[derive(Default)]
 struct MediaClock {
     prev_ts_ms: Option<i64>,
@@ -329,25 +300,16 @@ impl Muxer {
         Muxer {
             buf: Vec::new(),
             header_done: false,
-            // 90 kHz time of stream time 0. A real camera starts its base at an
-            // arbitrary uptime-ish value; any constant works.
-            base_ticks: 90 * 30_000,
             first_ts: None,
-            nalu_len: 4,
             opus_header_sent: false,
             opus_next_ms: None,
             aac_header_sent: false,
-            audio_base_ts: None,
             audio: None,
             clock: MediaClock::default(),
             au_start: None,
             multi_slice_warned: false,
             stats: Stats::default(),
         }
-    }
-
-    fn ticks(&self, rel_ms: u64, clock: u64) -> u64 {
-        self.base_ticks * clock / VIDEO_CLOCK + rel_ms * clock / 1000
     }
 
     /// FLV header + onMetaData + onMpma + onClockSync, each followed by its block.
@@ -371,9 +333,9 @@ impl Muxer {
                 ("videoWidth", Amf::Num(s.width as f64)),
             ]),
         );
-        let sync = onclocksync_body(0, self.base_ticks / 90);
+        let sync = onclocksync_body(0, BASE_TICKS / 90);
         for body in [&meta[..], onmpma_body(), &sync] {
-            write_tag(&mut out, TAG_SCRIPT, 0, body, VIDEO_CLOCK, self.base_ticks);
+            write_tag(&mut out, TAG_SCRIPT, 0, body, VIDEO_CLOCK, BASE_TICKS);
         }
         out
     }
@@ -381,7 +343,7 @@ impl Muxer {
     fn opus_header(&mut self, out: &mut Vec<u8>) {
         if !self.opus_header_sent {
             self.opus_header_sent = true;
-            let ticks = self.ticks(0, AUDIO_CLOCK);
+            let ticks = ticks(0, AUDIO_CLOCK);
             write_tag(out, TAG_OPUS, 0, &OPUS_HEADER, AUDIO_CLOCK, ticks);
         }
     }
@@ -394,7 +356,7 @@ impl Muxer {
         let mut slot = *self.opus_next_ms.get_or_insert(rel);
         while slot <= rel {
             let frame = self.audio.as_mut().and_then(|r| r.frame());
-            let ticks = self.ticks(slot, AUDIO_CLOCK);
+            let ticks = ticks(slot, AUDIO_CLOCK);
             let body: &[u8] = frame.as_deref().unwrap_or(&OPUS_SILENCE);
             write_tag(out, TAG_OPUS, slot as u32, body, AUDIO_CLOCK, ticks);
             slot += OPUS_FRAME_MS;
@@ -412,9 +374,8 @@ impl Muxer {
     }
 
     /// Feed a raw AAC access unit from stream `key` to the shared live-audio
-    /// transcoder (only the leading stream's audio is used; see audio.rs). The
-    /// Opus frames surface through `opus_fill`. Separate from
-    /// `feed_audio_frame`, which forwards the same AAC for recordings.
+    /// transcoder (audio.rs). [`Muxer::feed_audio_frame`] forwards the same AAC
+    /// for recordings.
     pub fn push_aac(&mut self, key: &str, au: &[u8]) {
         if self.audio.is_some() {
             super::audio::push(key, au);
@@ -423,11 +384,11 @@ impl Muxer {
 
     fn sync_tags(&self, rel: u64, out: &mut Vec<u8>) {
         if let Ok(mut g) = LAST_SYNC.lock() {
-            *g = Some((self.base_ticks / 90 + rel, now_ms()));
+            *g = Some((BASE_TICKS / 90 + rel, now_ms()));
         }
-        let ticks = self.ticks(rel, VIDEO_CLOCK);
+        let ticks = ticks(rel, VIDEO_CLOCK);
         write_tag(out, TAG_SCRIPT, 0, onmpma_body(), VIDEO_CLOCK, ticks);
-        let sync = onclocksync_body(rel, self.base_ticks / 90);
+        let sync = onclocksync_body(rel, BASE_TICKS / 90);
         write_tag(out, TAG_SCRIPT, rel as u32, &sync, VIDEO_CLOCK, ticks);
     }
 
@@ -467,24 +428,12 @@ impl Muxer {
     }
 
     /// Emit one FLV media tag (audio/video body, with its codec header byte(s))
-    /// as extended-FLV bytes: silent-Opus fill, keyframe sync, SPS/PPS strip,
-    /// the tag + block. For the ffmpeg FLV path (`feed`) and sequence headers.
+    /// as extended-FLV bytes: silent-Opus fill, keyframe sync, the tag +
+    /// block.
     fn process_media_tag(&mut self, kind: u8, ts: u32, body: &[u8], out: &mut Vec<u8>) {
         let is_avc = kind == TAG_VIDEO && body.len() >= 5 && body[0] & 0x0f == 7;
-        // UniFi's HEVC-in-FLV config tag: frame type 6, codec id 8.
-        let hevc_config = kind == TAG_VIDEO && body.first() == Some(&0x68);
         let codec_hdr = (is_avc && body[1] == 0)
-            || hevc_config
             || (kind == TAG_AUDIO && body.len() >= 2 && body[0] >> 4 == 10 && body[1] == 0);
-        if is_avc && body[1] == 0 && body.len() > 9 {
-            self.nalu_len = (body[9] & 0x03) as usize + 1; // from avcC
-        }
-        let stripped = if is_avc && body[1] == 1 {
-            strip_params(body, self.nalu_len)
-        } else {
-            None
-        };
-        let body = stripped.as_deref().unwrap_or(body);
         let rel = if codec_hdr && self.first_ts.is_none() {
             self.opus_header(out);
             0
@@ -497,7 +446,7 @@ impl Muxer {
         } else {
             AUDIO_CLOCK
         };
-        write_tag(out, kind, rel as u32, body, clock, self.ticks(rel, clock));
+        write_tag(out, kind, rel as u32, body, clock, ticks(rel, clock));
         self.stats.tags += 1;
     }
 
@@ -519,20 +468,35 @@ impl Muxer {
     /// from ffmpeg.
     pub fn avc_sequence_header(&mut self, avcc: &[u8], out: &mut Vec<u8>) {
         // keyframe << 4 | h264(7), AVC seq header, composition time 0
-        let body = [&[0x17, 0, 0, 0, 0], avcc].concat();
-        self.process_media_tag(TAG_VIDEO, 0, &body, out);
+        self.video_header(&[&[0x17, 0, 0, 0, 0], avcc], out);
     }
 
     /// Append the H.265 sequence header (UniFi's codec-id-8 config tag, from
     /// [`hevc::ParameterSets::unifi_config`]).
     pub fn hevc_sequence_header(&mut self, config: &[u8], out: &mut Vec<u8>) {
-        self.process_media_tag(TAG_VIDEO, 0, config, out);
+        self.video_header(&[config], out);
+    }
+
+    /// Stamped 0, also in the middle of a stream.
+    fn video_header(&mut self, body: &[&[u8]], out: &mut Vec<u8>) {
+        self.opus_header(out);
+        write_tag_with(
+            out,
+            TAG_VIDEO,
+            0,
+            VIDEO_CLOCK,
+            ticks(0, VIDEO_CLOCK),
+            |out| {
+                body.iter().for_each(|part| out.extend_from_slice(part));
+            },
+        );
+        self.stats.tags += 1;
     }
 
     /// Append one access unit at `ts_ms` on the source clock: the Opus slots
     /// and sync tags due before it, and an FLV video tag with `nals`, which are
     /// without start codes, parameter sets and AUD. H.265 goes as UniFi
-    /// Protect's HEVC-in-FLV (codec id 8).
+    /// Protect's HEVC-in-FLV (codec id 8). Returns its stream time in ms.
     pub fn feed_access_unit(
         &mut self,
         codec: VideoCodec,
@@ -540,11 +504,9 @@ impl Muxer {
         ts_ms: u32,
         keyframe: bool,
         out: &mut Vec<u8>,
-    ) {
-        // Slew the camera's source timestamp toward wall time, so its crystal's
-        // offset can't drift the trailer past Protect's drop threshold over a
-        // long session. The whole tag (video + the Opus/sync derived from its
-        // `rel`) rides this one corrected timeline, so they can't desync.
+    ) -> u64 {
+        // The Opus and sync tags take their time from the corrected one too, so
+        // they can't desync from the video.
         let wall = self
             .au_start
             .get_or_insert_with(std::time::Instant::now)
@@ -567,7 +529,7 @@ impl Muxer {
         let frame_type = if keyframe { 1 } else { 2 };
         // The tag's 31 bytes, the body's 5, and a length before each NAL unit.
         out.reserve(36 + nals.iter().map(|n| 4 + n.len()).sum::<usize>());
-        let ticks = self.ticks(rel, VIDEO_CLOCK);
+        let ticks = ticks(rel, VIDEO_CLOCK);
         write_tag_with(out, TAG_VIDEO, rel as u32, VIDEO_CLOCK, ticks, |out| {
             // NALU, composition time 0
             out.extend_from_slice(&[frame_type << 4 | codec_id, 1, 0, 0, 0]);
@@ -577,6 +539,7 @@ impl Muxer {
             }
         });
         self.stats.tags += 1;
+        rel
     }
 
     /// The AAC sequence header (AudioSpecificConfig), sent once before any audio
@@ -589,14 +552,14 @@ impl Muxer {
 
     /// `kind`: 0 = sequence header, 1 = raw frame.
     fn aac_tag(&self, kind: u8, rel: u32, data: &[u8], out: &mut Vec<u8>) {
-        let ticks = self.ticks(u64::from(rel), AUDIO_CLOCK);
+        let ticks = ticks(u64::from(rel), AUDIO_CLOCK);
         write_tag_with(out, TAG_AUDIO, rel, AUDIO_CLOCK, ticks, |out| {
             out.extend_from_slice(&[0xAF, kind]);
             out.extend_from_slice(data);
         });
     }
 
-    /// Append one raw AAC access unit at `ts_ms` on the source audio clock. This
+    /// Append one raw AAC access unit at `ts_ms` since the first one. This
     /// is the recorded-audio stream; live view gets the transcoded Opus instead.
     /// Timed naively (source media time), like the ffmpeg path's audio: the
     /// MediaClock slew guards the live video path, and recordings tolerate the
@@ -605,8 +568,7 @@ impl Muxer {
         if !self.aac_header_sent {
             return; // no sequence header yet: Protect can't decode
         }
-        let base = *self.audio_base_ts.get_or_insert(ts_ms);
-        self.aac_tag(1, ts_ms.saturating_sub(base), au, out);
+        self.aac_tag(1, ts_ms, au, out);
         self.stats.tags += 1;
     }
 }
@@ -679,15 +641,6 @@ mod tests {
     #[test]
     fn access_unit_path() {
         let mut m = Muxer::new();
-        let _ = m.bootstrap(&StreamInfo {
-            name: "cam".into(),
-            stream_id: 0,
-            width: 1280,
-            height: 720,
-            fps: 15,
-            video_bps: 2_000_000,
-            audio_bps: 64_000,
-        });
         // avcC: version, 3 profile bytes, lengthSizeMinusOne=3 (nalu_len 4), then
         // a minimal SPS set (count byte, len, a type-7 NAL). Enough to parse.
         let avcc = [
@@ -699,14 +652,11 @@ mod tests {
         // does), then the AVC sequence header video tag.
         assert_eq!(tag_types(&hdr), vec![TAG_OPUS, TAG_VIDEO]);
 
-        // Keyframe access unit: an IDR NAL (type 5), which gets a 4-byte length
-        // prefix.
+        // The IDR NAL gets a 4-byte length prefix.
         let out = feed(&mut m, &[0x65, 0x88, 0x84], 0, true);
         let body = [0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 0x88, 0x84];
         assert_eq!(&out[out.len() - 20 - body.len()..][..body.len()], &body);
         let types = tag_types(&out);
-        // A keyframe triggers: silent-Opus header, the onMpma + onClockSync sync
-        // scripts, then the video tag.
         assert!(types.contains(&TAG_OPUS), "opus injected: {types:02x?}");
         assert_eq!(
             types.iter().filter(|&&t| t == TAG_SCRIPT).count(),
@@ -716,7 +666,6 @@ mod tests {
         assert_eq!(*types.last().unwrap(), TAG_VIDEO, "video tag last");
         assert_eq!(m.stats.keyframes, 1);
 
-        // A following inter frame: a video tag, no new keyframe/sync.
         let out2 = feed(&mut m, &[0x41, 0x9a], 66, false);
         let t2 = tag_types(&out2);
         assert!(
@@ -750,20 +699,9 @@ mod tests {
     #[test]
     fn feed_access_unit_reanchors_source_jump_via_media_clock() {
         let mut m = Muxer::new();
-        let _ = m.bootstrap(&StreamInfo {
-            name: "c".into(),
-            stream_id: 0,
-            width: 1280,
-            height: 720,
-            fps: 15,
-            video_bps: 2_000_000,
-            audio_bps: 64_000,
-        });
         let t0 = last_video_trailer_s(&feed(&mut m, &[0x65, 0x88, 0x84], 0, true)).unwrap();
-        // A 10 s source-timestamp jump (> MediaClock::MAX_STEP_MS): the clock
-        // re-anchors, so the emitted trailer barely moves. Were the raw source
-        // ts used, the trailer would leap ~10 s — proving feed_access_unit
-        // routes through MediaClock, not the naive media time.
+        // A 10 s source jump re-anchors the clock: stamped with the raw source
+        // time, the trailer would leap ~10 s.
         let t1 = last_video_trailer_s(&feed(&mut m, &[0x41, 0x9a], 10_000, false)).unwrap();
         assert!((t1 - t0).abs() < 1.0, "re-anchored: t0={t0} t1={t1}");
     }
@@ -782,26 +720,13 @@ mod tests {
         assert_eq!(tag_types(&hdr), vec![TAG_AUDIO]);
         // body = AF 00 <asc>; it sits right after the 11-byte tag header.
         assert_eq!(&hdr[11..11 + 2 + asc.len()], &[0xAF, 0x00, 0x14, 0x08]);
-        // A raw frame now emits one audio tag (AF 01 <au>).
+        // A raw frame emits one audio tag (AF 01 <au>).
         let au = [0x21, 0x10, 0x05];
         let mut f = Vec::new();
         m.feed_audio_frame(&au, 20, &mut f);
         assert_eq!(tag_types(&f), vec![TAG_AUDIO]);
         assert_eq!(&f[11..11 + 2 + au.len()], &[0xAF, 0x01, 0x21, 0x10, 0x05]);
     }
-
-    // Naive stamping (the ffmpeg `feed` path) sets each trailer from the SOURCE
-    // media timestamp alone (`ticks(rel, clock)`, no wall component). Protect
-    // compares that against its own wall clock and drops frames once the gap
-    // passes ~1000 ms (InNetLiveFLVStream::FeedData FAILED). With the test
-    // pattern there's no drift: `ffmpeg -re` advances media time at the host's
-    // real rate. The access-unit path copies the camera's stream, whose encoder
-    // crystal runs at some offset from Protect's clock, so media and wall time
-    // diverge at that offset's rate — which is why `feed_access_unit` routes
-    // its timestamps through the production `MediaClock` (above).
-    //
-    // These tests exercise that `MediaClock`: they confirm naive stamping does
-    // fail over a long session, and that the slew bounds it.
 
     /// A drifting 15 fps source: video frames whose media timestamps advance
     /// at `skew_ppm` off real time, delivered at `wall` with up to `jitter_ms`
@@ -835,27 +760,12 @@ mod tests {
 
     const DROP_THRESHOLD_S: f64 = 1.0; // Protect drops past ~1000 ms
 
-    // Crossover: a source clock off by `ppm` reaches the 1 s threshold after
-    // 1e6/ppm seconds, independent of frame rate. So a 300 ppm crystal lasts
-    // ~55 min, a typical 100 ppm one ~2.8 h — fine for a short clip, not for
-    // the always-on sessions Protect keeps. We simulate 2 h at 300 ppm.
+    // A clock off by `ppm` reaches the threshold after 1e6/ppm seconds if
+    // nothing corrects it: ~55 min at the 300 ppm used here.
     const LONG_SESSION_S: u64 = 7200;
 
     #[test]
-    fn naive_media_stamping_drifts_past_threshold() {
-        let seq = drifting_stream(LONG_SESSION_S, 300.0, 0.0);
-        let first = seq[0].0 as f64 / 1000.0;
-        // What we ship: trailer = source media seconds (no wall correction).
-        let gap = max_gap(&seq, |ts, _| ts as f64 / 1000.0 - first);
-        assert!(
-            gap > DROP_THRESHOLD_S,
-            "expected naive stamping to exceed the drop threshold, gap={gap:.3}s"
-        );
-    }
-
-    #[test]
     fn media_clock_bounds_drift_under_skew() {
-        // Same drifting source; MediaClock must keep the gap well bounded.
         let seq = drifting_stream(LONG_SESSION_S, 300.0, 0.0);
         let mut mc = MediaClock::default();
         let gap = max_gap(&seq, |ts, wall| mc.stamp(ts, wall));
@@ -881,22 +791,6 @@ mod tests {
         assert!(
             worst < DROP_THRESHOLD_S,
             "jittered gap too large: {worst:.3}s"
-        );
-    }
-
-    #[test]
-    fn media_clock_reanchors_on_discontinuity() {
-        // A stream restart jumps the source timestamp by 10 s; the clock must
-        // re-anchor to wall instead of emitting a 10 s step.
-        let mut mc = MediaClock::default();
-        for i in 0..30u32 {
-            mc.stamp(i * 66, i as f64 * 0.066);
-        }
-        let before = mc.stamp(30 * 66, 2.0);
-        let after = mc.stamp(30 * 66 + 10_000, 2.066); // +10 s source jump
-        assert!(
-            (after - before).abs() < 0.2,
-            "discontinuity leaked into the trailer: {before:.3} -> {after:.3}"
         );
     }
 }

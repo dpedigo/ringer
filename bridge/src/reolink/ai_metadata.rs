@@ -34,16 +34,28 @@ const LZ4_MAGIC: u32 = 0x184d_2204;
 
 fn tlv_next<'a>(buf: &'a [u8], pos: &mut usize) -> Option<(u8, &'a [u8])> {
     let start = *pos;
-    if start.checked_add(3)? > buf.len() {
-        return None;
-    }
-    let len = le::u16_at(buf, start + 1) as usize;
-    let end = start.checked_add(3)?.checked_add(len)?;
-    if end > buf.len() {
-        return None;
-    }
+    let head = buf.get(start..start + 3)?;
+    let end = start + 3 + le::u16_at(head, 1) as usize;
+    let value = buf.get(start + 3..end)?;
     *pos = end;
-    Some((buf[start], &buf[start + 3..end]))
+    Some((head[0], value))
+}
+
+/// A literal or match length: its 4 bits in the token, continued at `i` when
+/// they are all set.
+fn lz4_len(src: &[u8], i: &mut usize, bits: u8) -> Option<usize> {
+    let mut len = usize::from(bits);
+    if bits == 15 {
+        loop {
+            let b = *src.get(*i)?;
+            *i += 1;
+            len += usize::from(b);
+            if b != 255 {
+                break;
+            }
+        }
+    }
+    Some(len)
 }
 
 fn lz4_block(src: &[u8], out: &mut Vec<u8>, max: usize) -> Option<()> {
@@ -51,45 +63,23 @@ fn lz4_block(src: &[u8], out: &mut Vec<u8>, max: usize) -> Option<()> {
     while i < src.len() {
         let token = src[i];
         i += 1;
-        let mut lit_len = (token >> 4) as usize;
-        if lit_len == 15 {
-            loop {
-                let b = *src.get(i)?;
-                i += 1;
-                lit_len = lit_len.checked_add(b as usize)?;
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        if i.checked_add(lit_len)? > src.len() || out.len().checked_add(lit_len)? > max {
+        let lit_len = lz4_len(src, &mut i, token >> 4)?;
+        let literal = src.get(i..i + lit_len)?;
+        if out.len() + lit_len > max {
             return None;
         }
-        out.extend_from_slice(&src[i..i + lit_len]);
+        out.extend_from_slice(literal);
         i += lit_len;
         if i == src.len() {
             break;
         }
-        if i + 2 > src.len() {
-            return None;
-        }
-        let offset = le::u16_at(src, i) as usize;
+        let offset = le::u16_at(src.get(i..i + 2)?, 0) as usize;
         i += 2;
         if offset == 0 || offset > out.len() {
             return None;
         }
-        let mut match_len = (token & 0x0f) as usize + 4;
-        if (token & 0x0f) == 15 {
-            loop {
-                let b = *src.get(i)?;
-                i += 1;
-                match_len = match_len.checked_add(b as usize)?;
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        if out.len().checked_add(match_len)? > max {
+        let match_len = lz4_len(src, &mut i, token & 0x0f)? + 4;
+        if out.len() + match_len > max {
             return None;
         }
         let start = out.len() - offset;
@@ -111,50 +101,35 @@ fn lz4_decompress(src: &[u8], max: usize) -> Option<Vec<u8>> {
     if flg >> 6 != 1 {
         return None;
     }
-    let mut pos = 6usize;
+    let mut pos = 7; // magic, flags, block size and header checksum
     if flg & 0x08 != 0 {
-        pos = pos.checked_add(8)?;
+        pos += 8;
     }
     if flg & 0x01 != 0 {
-        pos = pos.checked_add(4)?;
-    }
-    pos = pos.checked_add(1)?; // header checksum
-    if pos > src.len() {
-        return None;
+        pos += 4;
     }
     let mut out = Vec::new();
     loop {
-        if pos.checked_add(4)? > src.len() {
-            return None;
-        }
-        let block = le::u32_at(src, pos);
+        let block = le::u32_at(src.get(pos..pos + 4)?, 0);
         pos += 4;
         if block == 0 {
             break;
         }
-        let uncompressed = block & 0x8000_0000 != 0;
         let len = (block & 0x7fff_ffff) as usize;
-        let end = pos.checked_add(len)?;
-        if end > src.len() {
+        let data = src.get(pos..pos + len)?;
+        if block & 0x8000_0000 == 0 {
+            lz4_block(data, &mut out, max)?;
+        } else if out.len() + len <= max {
+            out.extend_from_slice(data);
+        } else {
             return None;
         }
-        if uncompressed {
-            if out.len().checked_add(len)? > max {
-                return None;
-            }
-            out.extend_from_slice(&src[pos..end]);
-        } else {
-            lz4_block(&src[pos..end], &mut out, max)?;
-        }
-        pos = end;
+        pos += len;
         if flg & 0x10 != 0 {
-            pos = pos.checked_add(4)?;
-            if pos > src.len() {
-                return None;
-            }
+            pos += 4;
         }
     }
-    if flg & 0x04 != 0 && pos.checked_add(4)? > src.len() {
+    if flg & 0x04 != 0 && pos + 4 > src.len() {
         return None;
     }
     Some(out)

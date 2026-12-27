@@ -42,13 +42,9 @@ impl fmt::Debug for FileSettings {
 }
 
 /// Parse `argv` (program name first) into `P`, merging in the file named by
-/// `--config` if there is one. Clap errors (and --help) exit as usual.
-pub fn parse<P: clap::Parser>(argv: Vec<OsString>) -> Result<(P, FileSettings)> {
-    parse_with_defaults(argv, Vec::new())
-}
-
-/// Like [`parse`], with default flags placed before the config file and the
-/// command line, so both override them. Defaults use `--flag=value`.
+/// `--config` if there is one. `defaults` go before the file and the command
+/// line, so both override them; they use `--flag=value`. A clap error is
+/// returned as such.
 pub fn parse_with_defaults<P: clap::Parser>(
     argv: Vec<OsString>,
     defaults: Vec<OsString>,
@@ -57,20 +53,13 @@ pub fn parse_with_defaults<P: clap::Parser>(
     merged.extend(defaults);
     let mut settings = FileSettings::default();
     if let Some(path) = config_path(&argv) {
-        let path = Path::new(&path);
-        let (flags, wifi_ssid, wifi_password) = file_flags::<P>(path)?;
+        let flags;
+        (flags, settings) = file_flags::<P>(Path::new(&path))?;
         merged.extend(flags.into_iter().map(OsString::from));
-        settings.wifi_ssid = wifi_ssid;
-        settings.wifi_password = wifi_password;
-        settings.dir = Some(path.parent().unwrap_or(Path::new("")).to_path_buf());
     }
     merged.extend(argv.into_iter().skip(1));
-    let parsed = P::try_parse_from(merged).unwrap_or_else(|e| e.exit());
+    let parsed = P::try_parse_from(merged)?;
     Ok((parsed, settings))
-}
-
-pub fn has_config(argv: &[OsString]) -> bool {
-    config_path(argv).is_some()
 }
 
 /// The `--config` value, found without a full parse: flags may only be in the
@@ -92,16 +81,17 @@ fn config_path(argv: &[OsString]) -> Option<OsString> {
     None
 }
 
-/// The config file as `--flag=value` arguments, plus the Wi-Fi credentials
-/// (config-only keys, never passed as flags).
-fn file_flags<P: clap::CommandFactory>(
-    path: &Path,
-) -> Result<(Vec<String>, Option<String>, Option<String>)> {
+/// The config file as `--flag=value` arguments, and what never goes in flags.
+fn file_flags<P: clap::CommandFactory>(path: &Path) -> Result<(Vec<String>, FileSettings)> {
     let shown = path.display();
     let text = std::fs::read_to_string(path).with_context(|| format!("reading config {shown}"))?;
-    let table: toml::Table = text
-        .parse()
-        .with_context(|| format!("parsing config {shown}"))?;
+    let table: toml::Table = text.parse().map_err(|e: toml::de::Error| {
+        // Without the line itself, which toml quotes: it may be a password.
+        let line = e
+            .span()
+            .map_or(0, |s| text[..s.start].lines().count().max(1));
+        anyhow!("config {shown}, near line {line}: {}", e.message())
+    })?;
     let dir = path.parent().unwrap_or(Path::new(""));
     let cmd = P::command();
     let known: Vec<&str> = cmd
@@ -111,19 +101,24 @@ fn file_flags<P: clap::CommandFactory>(
         .collect();
 
     let mut flags = Vec::new();
-    let mut wifi_ssid = None;
-    let mut wifi_password = None;
+    let mut settings = FileSettings {
+        dir: Some(dir.to_path_buf()),
+        ..FileSettings::default()
+    };
     for (key, value) in table {
         let flag = key.replace('_', "-");
         let bad = |what: &str| anyhow!("config {shown}: `{key}` {what}");
+        let string = || {
+            let s = value.as_str().ok_or_else(|| bad("must be a string"))?;
+            anyhow::Ok(s.to_string())
+        };
         match flag.as_str() {
-            "wifi-ssid" | "wifi-password" => {
-                let s = value.as_str().ok_or_else(|| bad("must be a string"))?;
-                if flag == "wifi-ssid" {
-                    wifi_ssid = Some(s.to_string());
-                } else {
-                    wifi_password = Some(s.to_string());
-                }
+            "wifi-ssid" => {
+                settings.wifi_ssid = Some(string()?);
+                continue;
+            }
+            "wifi-password" => {
+                settings.wifi_password = Some(string()?);
                 continue;
             }
             _ => {}
@@ -148,7 +143,7 @@ fn file_flags<P: clap::CommandFactory>(
         // `--flag=value`, so a value starting with '-' isn't read as a flag.
         flags.push(format!("--{flag}={value}"));
     }
-    Ok((flags, wifi_ssid, wifi_password))
+    Ok((flags, settings))
 }
 
 #[cfg(test)]
@@ -156,6 +151,10 @@ mod tests {
     use super::*;
     use crate::fsutil::TestDir;
     use clap::Parser;
+
+    fn parse<P: Parser>(argv: Vec<OsString>) -> Result<(P, FileSettings)> {
+        parse_with_defaults(argv, Vec::new())
+    }
 
     #[derive(Parser, Debug)]
     #[command(args_override_self = true)]
@@ -224,7 +223,7 @@ mod tests {
         // A typo or a nested `config` is ignored; the rest still applies.
         let (_dir, p) = write(
             "ignores_unknown_keys_and_rejects_bad_values",
-            "host = \"h\"\ncert = \"/c.pem\"\nrtps = \"typo\"\nconfig = \"other.toml\"\n",
+            "host = \"h\"\ncert = \"/c.pem\"\nhots = \"typo\"\nconfig = \"other.toml\"\n",
         );
         let (t, _): (T, _) = parse(argv(&["--config", p.to_str().unwrap()])).unwrap();
         assert_eq!(t.host, "h");
@@ -234,22 +233,6 @@ mod tests {
         );
         let e = parse::<T>(argv(&["--config", p.to_str().unwrap()])).unwrap_err();
         assert!(e.to_string().contains("must be a string"), "{e}");
-    }
-
-    #[test]
-    fn unknown_settings_are_ignored() {
-        for key in [
-            "reolink_streams = true",
-            "rtsp = \"rtsp://m\"",
-            "snapshot = \"s.jpg\"",
-        ] {
-            let (_dir, p) = write(
-                "unknown_settings_are_ignored",
-                &format!("mac = \"AABBCCDDEE09\"\ncert = \"/c.pem\"\n{key}\n"),
-            );
-            let (a, _) = parse::<crate::Args>(argv(&["--config", p.to_str().unwrap()])).unwrap();
-            assert_eq!(a.mac.as_deref(), Some("AABBCCDDEE09"), "{key}");
-        }
     }
 
     #[test]
@@ -306,6 +289,24 @@ mod tests {
         assert!(cli.command.is_none());
         let (cli, _): (crate::Cli, _) = parse(argv(&["--config", cfg, "--log", "error"])).unwrap();
         assert_eq!(cli.args.log.as_deref(), Some("error"));
+    }
+
+    /// They go to the camera's log.
+    #[test]
+    fn errors_say_what_is_wrong_without_the_secrets() {
+        let (_dir, p) = write(
+            "bad-toml",
+            "host = \"h\"\nwifi_password = \"hunter2\ncert = \"c\"\n",
+        );
+        let parsed = parse::<T>(argv(&["--config", p.to_str().unwrap()]));
+        let e = format!("{:#}", parsed.unwrap_err());
+        assert!(e.contains("near line 2"), "{e}");
+        assert!(!e.contains("hunter2"), "{e}");
+
+        let (_dir, p) = write("bad-value", "host = \"h\"\ncert = \"c\"\npoll_ms = \"x\"\n");
+        let e = parse::<T>(argv(&["--config", p.to_str().unwrap()])).unwrap_err();
+        assert!(e.is::<clap::Error>(), "{e:#}");
+        assert!(e.to_string().contains("--poll-ms"), "{e:#}");
     }
 
     #[test]

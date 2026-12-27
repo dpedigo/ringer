@@ -1,8 +1,11 @@
 //! The emulated camera for the end-to-end tests (`emulated.rs`,
-//! `emulated_scene.rs`): building the direct image, preparing the flash,
-//! booting `firmware/qemu/boot.sh`, and reaching the guest over SSH.
+//! `emulated_scene.rs`, `emulated_sd.rs`): building the image, preparing the
+//! flash, booting `firmware/qemu/boot.sh`, and reaching the guest over SSH.
 
-use super::{adopt, has_container_engine, on_path, repo_dir, tail, Conn, FakeProtect};
+use super::{
+    adopt, flv_tags, has_container_engine, is_keyframe, on_path, repo_dir, tail, Conn, FakeProtect,
+    FLV_TAG_OVERHEAD,
+};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -123,7 +126,7 @@ pub fn run_checked(what: &str, cmd: &mut Command) {
     }
 }
 
-/// Build the direct image from the stock `.pak` with `cfg`, letting in
+/// Build the image from the stock `.pak` with `cfg`, letting in
 /// `pubkey` over SSH, into `pak`.
 pub fn build_image(dir: &Path, pubkey: &Path, cfg: &Path, pak: &Path) {
     let stock = find_stock_pak().unwrap();
@@ -314,13 +317,13 @@ pub fn test_dir() -> (PathBuf, RunGuard) {
     (dir, guard)
 }
 
-/// Build the direct image (build.sh builds the ARMv7 bridge too) with `cfg`
-/// as `ringer.toml`, returning `dir/direct.pak`.
+/// Build the image (build.sh builds the ARMv7 bridge too) with `cfg`
+/// as `ringer.toml`, returning `dir/ringer.pak`.
 pub fn build_bridge_image(dir: &Path, cfg: &str) -> PathBuf {
     let (_key, pubkey) = key_paths();
     let cfg_path = dir.join("ringer.toml");
     std::fs::write(&cfg_path, cfg).unwrap();
-    let pak = dir.join("direct.pak");
+    let pak = dir.join("ringer.pak");
     build_image(dir, &pubkey, &cfg_path, &pak);
     pak
 }
@@ -376,10 +379,8 @@ fn ssh_cmd(key: &Path, port: u16, cmd: &str) -> Option<String> {
 pub struct Boot<'a> {
     /// A blank para (first boot), syncing once the router has formatted it.
     pub fresh: bool,
-    /// Host networking (SSH and the bridge's ports forwarded).
+    /// Let the guest reach the host (the fake Protect).
     pub net: bool,
-    /// Run this command in the guest after this many seconds.
-    pub run_cmd: Option<(u64, &'a str)>,
     /// Capture the guest's audio output to this WAV file.
     pub audio_wav: Option<&'a Path>,
     /// The bridge's log filter (`RUST_LOG`).
@@ -485,9 +486,6 @@ impl Emu {
             cmd.arg("--sd").arg(sd);
         }
         cmd.arg(&pak);
-        if let Some((secs, command)) = opts.run_cmd {
-            cmd.arg(secs.to_string()).arg(command);
-        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(err));
@@ -578,7 +576,8 @@ impl Emu {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    pub fn stop(mut self) {
+    /// Stop qemu, waiting for it to end (drop only asks it to).
+    pub fn stop(self) {
         if let Some(pid) = read_pid(&self.pidfile) {
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
@@ -593,8 +592,6 @@ impl Emu {
                 }
             }
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -724,34 +721,19 @@ pub fn spawn_media_drain(listener: tokio::net::TcpListener) -> Arc<MediaCounts> 
                         pending.drain(..13);
                         started = true;
                     }
-                    let mut off = 0;
-                    while pending.len() >= off + 11 {
-                        let kind = pending[off];
-                        let size = u32::from_be_bytes([
-                            0,
-                            pending[off + 1],
-                            pending[off + 2],
-                            pending[off + 3],
-                        ]) as usize;
-                        let body_end = off + 11 + size;
-                        let end = body_end + 4 + 16;
-                        if pending.len() < end {
-                            break;
-                        }
-                        let body = &pending[off + 11..body_end];
+                    let mut used = 0;
+                    for (kind, body) in flv_tags(&pending) {
+                        used += body.len() + FLV_TAG_OVERHEAD;
                         if kind == 9 {
                             c.video.fetch_add(1, Ordering::Relaxed);
-                            if body.len() >= 2 && body[0] >> 4 == 1 && body[1] == 1 {
+                            if is_keyframe(body) {
                                 c.keyframes.fetch_add(1, Ordering::Relaxed);
                             }
                         } else if kind == 8 {
                             c.audio.fetch_add(1, Ordering::Relaxed);
                         }
-                        off = end;
                     }
-                    if off > 0 {
-                        pending.drain(..off);
-                    }
+                    pending.drain(..used);
                 }
             });
         }
@@ -759,31 +741,10 @@ pub fn spawn_media_drain(listener: tokio::net::TcpListener) -> Arc<MediaCounts> 
     counts
 }
 
-/// Start video1 to `media` from Protect's ChangeVideoSettings.
+/// Start video1 to the host's `media_port`.
 pub async fn start_video(c: &mut Conn, media_port: u16, name: &str) {
     let dest = format!("tcp://10.0.2.2:{media_port}");
-    let reply = c
-        .request(
-            "ChangeVideoSettings",
-            json!({
-                "audio": {"bitRate": 64000, "volume": 100},
-                "video": {
-                    "video1": {
-                        "fps": 15,
-                        "bitRateVbrMax": 5_000_000,
-                        "avSerializer": {
-                            "destinations": [dest],
-                            "parameters": {"streamName": name},
-                            "type": "extendedFlv"
-                        }
-                    }
-                }
-            }),
-        )
-        .await;
-    assert!(reply["video"]["video1"]["enabled"]
-        .as_bool()
-        .unwrap_or(false));
+    c.start_video(&dest, name, 15).await;
 }
 
 pub fn sp_populated(flash: &Path) -> bool {

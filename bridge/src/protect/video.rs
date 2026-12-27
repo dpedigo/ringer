@@ -96,16 +96,36 @@ pub struct Video(Arc<Inner>);
 
 #[derive(Default)]
 struct Inner {
-    /// Encoder settings per stream key; absent = its profile's ([`Enc::of`]).
-    enc: Mutex<HashMap<String, Enc>>,
-    /// On-screen text per stream key; absent = none.
-    osd: Mutex<HashMap<String, Osd>>,
-    /// The video codec each stream actually carries.
-    codecs: Mutex<HashMap<String, VideoCodec>>,
-    /// The codec Protect last asked for per stream in ChangeVideoSettings.
-    requested_codecs: Mutex<HashMap<String, VideoCodec>>,
+    /// By stream key.
+    streams: Mutex<HashMap<String, Stream>>,
     /// The camera's main and second encoders, in place of the [`PROFILES`]'.
     encoders: [Option<Encoder>; 2],
+}
+
+#[derive(Default)]
+struct Stream {
+    /// None = its profile's ([`Enc::of`]).
+    enc: Option<Enc>,
+    osd: Osd,
+    /// The video codec it actually carries.
+    codec: Option<VideoCodec>,
+    /// The codec Protect last asked for in ChangeVideoSettings.
+    requested: Option<VideoCodec>,
+}
+
+/// The reply always reports the actual codec: warn when Protect asked for
+/// another.
+fn check_codec(key: &str, requested: Option<VideoCodec>, actual: Option<VideoCodec>) {
+    if let (Some(requested), Some(actual)) = (requested, actual) {
+        if requested != actual {
+            tracing::warn!(
+                key,
+                requested = requested.name(),
+                actual = actual.name(),
+                "Protect asked for a video codec the source does not carry; replying with the actual codec"
+            );
+        }
+    }
 }
 
 fn requested_codec(v: &Value) -> Option<VideoCodec> {
@@ -121,6 +141,16 @@ impl Video {
         }))
     }
 
+    fn with<T>(&self, key: &str, f: impl FnOnce(&mut Stream) -> T) -> T {
+        f(self
+            .0
+            .streams
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default())
+    }
+
     /// Stream `key` as the camera encodes it.
     fn profile(&self, key: &str) -> Profile {
         let mut p = *profile(key);
@@ -133,44 +163,23 @@ impl Video {
     /// The video codec stream `key` carries (default h264 until a source says
     /// otherwise).
     pub fn codec(&self, key: &str) -> VideoCodec {
-        self.0
-            .codecs
-            .lock()
-            .unwrap()
-            .get(key)
-            .copied()
-            .unwrap_or_default()
+        self.with(key, |s| s.codec).unwrap_or_default()
     }
 
-    /// Record the video codec a stream source reported. If Protect asked for
-    /// a different codec, warn: the reply always reports the actual codec.
+    /// Record the video codec a stream source reported.
     pub fn set_codec(&self, key: &str, codec: VideoCodec) {
-        {
-            let mut m = self.0.codecs.lock().unwrap();
-            if m.get(key).copied().unwrap_or_default() != codec {
+        let requested = self.with(key, |s| {
+            if s.codec.unwrap_or_default() != codec {
                 tracing::info!(key, codec = codec.name(), "video codec");
-                m.insert(key.to_string(), codec);
+                s.codec = Some(codec);
             }
-        }
-        let requested = self.0.requested_codecs.lock().unwrap().get(key).copied();
-        if let Some(requested) = requested.filter(|r| *r != codec) {
-            tracing::warn!(
-                key,
-                requested = requested.name(),
-                actual = codec.name(),
-                "Protect asked for a video codec the source does not carry; replying with the actual codec"
-            );
-        }
+            s.requested
+        });
+        check_codec(key, requested, Some(codec));
     }
 
-    /// The encoder settings for stream `key` (defaults if unset).
     pub fn enc(&self, key: &str) -> Enc {
-        self.0
-            .enc
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
+        self.with(key, |s| s.enc.clone())
             .unwrap_or_else(|| Enc::of(&self.profile(key)))
     }
 
@@ -178,20 +187,11 @@ impl Video {
     /// Returns true if anything changed.
     pub fn apply_video_settings(&self, key: &str, v: &Value) -> bool {
         if let Some(requested) = requested_codec(v) {
-            self.0
-                .requested_codecs
-                .lock()
-                .unwrap()
-                .insert(key.to_string(), requested);
-            let actual = self.0.codecs.lock().unwrap().get(key).copied();
-            if let Some(actual) = actual.filter(|a| *a != requested) {
-                tracing::warn!(
-                    key,
-                    requested = requested.name(),
-                    actual = actual.name(),
-                    "Protect asked for a video codec the source does not carry; replying with the actual codec"
-                );
-            }
+            let actual = self.with(key, |s| {
+                s.requested = Some(requested);
+                s.codec
+            });
+            check_codec(key, Some(requested), actual);
         }
         let mut e = self.enc(key);
         let before = e.clone();
@@ -208,19 +208,12 @@ impl Video {
             return false;
         }
         tracing::info!(key, ?before, after = ?e, "encoder settings changed");
-        self.0.enc.lock().unwrap().insert(key.to_string(), e);
+        self.with(key, |s| s.enc = Some(e));
         true
     }
 
-    /// The on-screen text for stream `key` (none if unset).
     pub fn osd(&self, key: &str) -> Osd {
-        self.0
-            .osd
-            .lock()
-            .unwrap()
-            .get(key)
-            .cloned()
-            .unwrap_or_default()
+        self.with(key, |s| s.osd.clone())
     }
 
     /// Apply ChangeOsdSettings. Protect sends one entry per stream (`_1`.. for
@@ -243,7 +236,7 @@ impl Video {
             };
             if self.osd(key) != new {
                 tracing::info!(key, osd = ?new, "OSD changed");
-                self.0.osd.lock().unwrap().insert(key.to_string(), new);
+                self.with(key, |s| s.osd = new);
                 changed.push(key.to_string());
             }
         }
@@ -300,10 +293,9 @@ impl Video {
             "audio": {
                 "bitRate": 64000, "channels": 1, "description": "audio track",
                 "enableTemporalNoiseShaping": false, "enabled": true, "mode": 0,
-                // At adoption Protect reads audio.volume from this reply as the mic
-                // volume, and sets isMicEnabled = volume > 0 once (the UI can't turn
-                // a disabled mic on later). A volume of 0 here leaves the mic off for
-                // good, so it is 100 unless Protect set another (Settings::mic_volume).
+                // Protect reads this once at adoption as the mic volume and
+                // sets isMicEnabled = volume > 0; the UI can't turn a disabled
+                // mic on later (Settings::mic_volume).
                 "quality": 0, "sampleRate": 48000, "type": "aac",
                 "volume": mic_volume,
             },
@@ -355,7 +347,6 @@ fn stream_info(p: &Profile, name: &str, e: &Enc) -> xflv::StreamInfo {
 /// A video stream we're pushing to Protect. Dropping it stops the stream.
 pub struct Running {
     handle: JoinHandle<()>,
-    /// Start the push over.
     restart: Arc<Notify>,
     dests: Vec<String>,
     name: Option<String>,

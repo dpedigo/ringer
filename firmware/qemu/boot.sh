@@ -18,22 +18,21 @@
 #
 # Emulator only, in the flash and not the image: a root shell on the serial
 # console and the generated key (work/qemu/ssh/id_ed25519, made if missing, no
-# passphrase) in root's authorized_keys. The AI models run.
-# An image built with --ssh then takes
+# passphrase) in root's authorized_keys. A Ringer image then takes
 # `ssh -i work/qemu/ssh/id_ed25519 -p 2222 root@127.0.0.1`.
 #
 # With [seconds], runs each command in the serial shell after that long,
 # then stops; without, runs until Ctrl-C. The console is logged to
 # work/qemu/run/console.log.
 # Forwarded: 127.0.0.1:2222 -> 22 (SSH), 8443 -> 443 (the bridge's adoption
-# endpoint), 9000 -> 9000 (Baichuan). QEMU_TALKBACK_PORT also forwards that
-# UDP port to the guest, for the bridge's talkback listener.
+# endpoint), 9000 -> 9000 (Baichuan, in a stock image). QEMU_TALKBACK_PORT
+# also forwards that UDP port to the guest, for the bridge's talkback listener.
 # --sd puts a card in the SD slot: the image, a raw disk, made when
 # the file doesn't exist. --make-sd only makes one: 256 MB, empty, one FAT32
-# partition labelled RINGER at 1 MiB, where mtools' @@1M finds it. The camera's device tree has the slot on the
-# second host (mmc@f0500000, -drive index 1; the first is disabled), and it
-# mounts the card at /mnt/sda as the camera does. Under 1 GB, Reolink's
-# recorder doesn't record to it. Card detect (gpio171, H_GPIO 11, low with a
+# partition labelled RINGER at 1 MiB, where mtools' @@1M finds it. The
+# camera's device tree has the slot on the second host (mmc@f0500000, -drive
+# index 1; the first is disabled), and it mounts the card at /mnt/sda as the
+# camera does. Under 1 GB, Reolink's recorder doesn't record to it. Card detect (gpio171, H_GPIO 11, low with a
 # card in) reads low with or without --sd: the camera always looks as if it
 # has a card.
 # Files go on and off it with mtools while the emulator isn't running:

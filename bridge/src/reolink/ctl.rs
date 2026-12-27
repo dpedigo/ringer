@@ -134,11 +134,9 @@ async fn send_line(w: &mut OwnedWriteHalf, line: &str) -> std::io::Result<()> {
 pub async fn serve_ctl(path: &str, bus: Bus) -> Result<()> {
     let p = Path::new(path);
     if let Some(parent) = p.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("creating {}", parent.display()))?;
     }
     match tokio::fs::remove_file(p).await {
         Ok(()) => {}

@@ -12,12 +12,10 @@
 #
 # The image starts from the stock update, changes the rootfs (section 6) and
 # removes the vendor web/RTSP stack and unused services from the app
-# (section 7). It removes cloud, push, netclient, ftp, onvif, netserver,
-# factory, nginx, cgiserver.cgi, spawn-fcgi and rtsp (their start_app lines
-# and binaries):
-# they are unused by the bridge, and router's watchdog is only fed once every
-# /mnt/app binary it knows has registered on the bus, so leaving a binary
-# while not starting it resets the camera.
+# (section 7): cloud, push, netclient, ftp, onvif, netserver, factory, nginx,
+# cgiserver.cgi, spawn-fcgi and rtsp, both their start_app lines and their
+# binaries. A binary left in place but not started resets the camera
+# (firmware/re/FIRMWARE.md, "Processes").
 #   /usr/bin/ringer        the ARMv7 build (built here)
 #   /usr/bin/ringer-device supervises device (starts it as start_app did,
 #                               restarts it when it exits)
@@ -143,14 +141,8 @@ install -d -m 755 "$root/etc/ringer"
 [ -z "$config" ] || install -m 600 "$config" "$root/etc/ringer/ringer.toml"
 [ -z "$cert" ] || install -m 600 "$cert" "$root/etc/ringer/cert.pem"
 
-# start_app: supervise device (nothing in the stock image restarts it). Unused
-# services are dropped
-# by removing both their start_app line and their binary: router builds its
-# expected-module list from /mnt/app/<name>, and withholds the /dev/watchdog
-# feed while any expected module has not registered on the bus (180 s grace
-# plus the 60 s timeout is the ~4 minute reset). Removing the binary removes
-# it from that list. rtsp and the web stack are dropped too (device itself
-# starts nginx if /mnt/app/nginx exists).
+# start_app: supervise device (nothing in the stock image restarts it) and drop
+# the unused services. device itself starts nginx if /mnt/app/nginx exists.
 start="$root/etc/init.d/start_app"
 device_start='(sleep 3; echo 3 > /proc/sys/vm/drop_caches; free; ./device) &'
 [ "$(grep -Fxc -- "$device_start" "$start")" = 1 ] ||

@@ -34,7 +34,7 @@ pub struct Shared<C> {
     pub cam: Arc<C>,
     /// Client key + certificate (PEM).
     pub pem: Vec<u8>,
-    /// Uploads snapshots, with the camera's client identity.
+    /// Uploads snapshots and recordings, with the camera's client identity.
     pub http: reqwest::Client,
     pub events: events::Events,
     pub settings: settings::Settings,
@@ -121,9 +121,9 @@ pub async fn session<C: Camera>(
         let bytes = match incoming {
             Ok(Message::Text(t)) => t.into(),
             Ok(Message::Binary(b)) => b,
-            Ok(Message::Ping(p)) => {
-                tracing::debug!("<- ping");
-                session.ctrl.send(Message::Pong(p))?;
+            Ok(Message::Ping(_)) => {
+                // tungstenite answers it on the next read.
+                tracing::debug!("<- ping, -> pong");
                 continue;
             }
             Ok(Message::Pong(_)) => {
@@ -301,9 +301,7 @@ impl<C: Camera> Session<'_, C> {
             "ubnt_avclient_paramAgreement" => self.param_agreement(&req),
             "ubnt_avclient_time" => req.reply(json!({ "utcTime": now_ms() })),
             "NetworkStatus" => req.reply(sysinfo::network_status(self.ip)),
-            "ChangeIspSettings" => {
-                req.reply(settings.isp_reply(isp_payload(), &cam.image(), &req.payload))
-            }
+            "ChangeIspSettings" => req.reply(settings.isp_reply(isp_payload(), &cam.image())),
             "ResetIspSettings" => req.reply(isp_payload()),
             "ChangeVideoSettings" => self.change_video(&req),
             "ChangeOsdSettings" => {
@@ -499,24 +497,18 @@ fn echo(req: &Request) -> Result<()> {
 
 /// The x.y.z version in an UpdateFirmwareRequest (from the uri or fwPath).
 fn offered_fw_version(payload: &Value) -> Option<String> {
-    let is_ver = |p: &str| {
-        let parts: Vec<&str> = p.split('.').collect();
-        parts.len() == 3
-            && parts
-                .iter()
-                .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    let is_ver = |p: &&str| {
+        p.split('.').count() == 3
+            && p.split('.')
+                .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
-    for key in ["uri", "fwPath"] {
-        if let Some(s) = payload[key].as_str() {
-            for part in s.split(['/', '-']) {
-                let part = part.trim_end_matches(".bin");
-                if is_ver(part) {
-                    return Some(part.to_string());
-                }
-            }
-        }
-    }
-    None
+    ["uri", "fwPath"]
+        .iter()
+        .filter_map(|key| payload[*key].as_str())
+        .flat_map(|s| s.split(['/', '-']))
+        .map(|part| part.trim_end_matches(".bin"))
+        .find(is_ver)
+        .map(String::from)
 }
 
 /// ISP settings payload, from keshavdv/unifi-cam-proxy's

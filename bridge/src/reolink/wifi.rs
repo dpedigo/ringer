@@ -143,13 +143,14 @@ pub fn redact_log(msg: u32, data: &[u8]) -> Cow<'_, [u8]> {
 /// key differs. Returns whether a SET was sent.
 pub async fn configure(bus: &Bus, creds: &Credentials) -> Result<bool> {
     creds.validate()?;
-    let mut data = store::read(bus, &store::WIFI).await?;
-    if matches(&data, creds)? {
-        return Ok(false);
-    }
-    encode(&mut data, creds)?;
-    store::write(bus, &store::WIFI, data).await?;
-    Ok(true)
+    store::edit(bus, &store::WIFI, |data| {
+        // What follows the NUL in a field may differ: that's no change.
+        if matches(data, creds)? {
+            return Ok(());
+        }
+        encode(data, creds)
+    })
+    .await
 }
 
 /// Apply the config-file Wi-Fi credentials. Invalid ones are logged (without

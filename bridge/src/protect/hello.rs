@@ -220,10 +220,6 @@ pub fn hello_payload(dev: &Device, caps: &Capabilities) -> Value {
         }
         None => (None, CONSOLE_PORT),
     };
-    // Adoption hello with a full camera identity. Protect >= 3.x no longer
-    // takes the model from `model`; it keys recognition on sysid + platform +
-    // firmwareBuild (and the camera-model WSS header), which is what makes it
-    // actually pull video.
     json!({
         "adoptionCode": dev.token.clone().unwrap_or_default(),
         "connectionHost": host,
