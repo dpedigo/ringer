@@ -358,9 +358,10 @@ impl Default for Bus {
 }
 
 impl Bus {
-    /// Heartbeat every `every` instead of 10 s, so tests needn't wait.
-    #[cfg(test)]
-    pub(crate) fn set_heartbeat(&self, every: Duration) {
+    /// Heartbeat every `every` instead of 10 s, so tests needn't wait. The router
+    /// has as long to ack it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_heartbeat(&self, every: Duration) {
         self.0
             .heartbeat_ms
             .store(every.as_millis() as u64, Ordering::Relaxed);
@@ -995,6 +996,31 @@ mod tests {
         );
     }
 
+    /// `device`'s broadcast for the emulator's people scene: three people, one
+    /// of them not active. Protect gets the largest box, as in that scene's
+    /// end-to-end test.
+    #[tokio::test]
+    async fn people_from_device_become_the_largest_box() {
+        let dir = TestDir::new("bus-people");
+        let bus = Bus::default();
+        let (broadcasts, mut rx) =
+            fake_router::device(&bus, &dir.join("bus"), Arc::default()).await;
+        let data = include_bytes!("../../tests/fixtures/ai-8011-people.bin");
+        broadcasts
+            .send(fake_router::broadcast(61, MSG_AI, data.to_vec()))
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap();
+        let Some(Event::Detect { objects, boxes, .. }) = ev else {
+            panic!("{ev:?}");
+        };
+        assert_eq!(objects, BTreeSet::from([ObjectType::Person]));
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        let largest = crate::protect::event_msg::largest_box(&boxes, ObjectType::Person);
+        assert_eq!(largest, Some([329, 483, 112, 450]));
+    }
+
     #[test]
     fn payloads_are_logged_in_full_without_wifi_keys() {
         let logged = |msg, data: Vec<u8>| logged(&Frame::to(ME, NO_REPLY, 0, msg, data));
@@ -1038,8 +1064,8 @@ mod tests {
     }
 
     /// The router can drop our registration on a live connection (a second
-    /// client registering as module 144 does it): the next heartbeat's ack is
-    /// -1. The bridge then reconnects and registers again.
+    /// client on module 144 does it when it disconnects): the next heartbeat's
+    /// ack is -1. The bridge then reconnects and registers again.
     #[tokio::test]
     async fn reregisters_when_router_drops_registration() {
         let dir = TestDir::new("bus-dropped");

@@ -2,18 +2,12 @@
 //! `emulated_scene.rs`, `emulated_sd.rs`): building the image, preparing the
 //! flash, booting `firmware/qemu/boot.sh`, and reaching the guest over SSH.
 
-use super::{
-    adopt, flv_tags, has_container_engine, is_keyframe, on_path, repo_dir, tail, Conn, FakeProtect,
-    FLV_TAG_OVERHEAD,
-};
+use super::{adopt, has_container_engine, on_path, repo_dir, tail, Conn, FakeProtect};
 use serde_json::{json, Value};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Copy)]
 pub struct Ports {
@@ -679,66 +673,6 @@ pub async fn adopt_and_hello(ports: Ports, protect: &FakeProtect) -> (String, Co
     assert_eq!(hello["payload"]["mac"], mac);
     let agreement = c.request("ubnt_avclient_paramAgreement", json!({})).await;
     (mac, c, hello, agreement)
-}
-
-#[derive(Default)]
-pub struct MediaCounts {
-    pub video: AtomicU64,
-    pub keyframes: AtomicU64,
-    pub audio: AtomicU64,
-    pub bytes: AtomicU64,
-    pub connections: AtomicU64,
-}
-
-/// Accept stream connections and count complete extended-FLV video/keyframe
-/// and audio tags, across reconnects.
-pub fn spawn_media_drain(listener: tokio::net::TcpListener) -> Arc<MediaCounts> {
-    let counts = Arc::new(MediaCounts::default());
-    let c2 = counts.clone();
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            let c = c2.clone();
-            c.connections.fetch_add(1, Ordering::Relaxed);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 16384];
-                let mut pending = Vec::new();
-                let mut started = false;
-                loop {
-                    let n = match sock.read(&mut buf).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => n,
-                    };
-                    c.bytes.fetch_add(n as u64, Ordering::Relaxed);
-                    pending.extend_from_slice(&buf[..n]);
-                    if !started {
-                        if pending.len() < 13 {
-                            continue;
-                        }
-                        assert_eq!(&pending[..3], b"FLV", "media stream is not FLV");
-                        pending.drain(..13);
-                        started = true;
-                    }
-                    let mut used = 0;
-                    for (kind, body) in flv_tags(&pending) {
-                        used += body.len() + FLV_TAG_OVERHEAD;
-                        if kind == 9 {
-                            c.video.fetch_add(1, Ordering::Relaxed);
-                            if is_keyframe(body) {
-                                c.keyframes.fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if kind == 8 {
-                            c.audio.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    pending.drain(..used);
-                }
-            });
-        }
-    });
-    counts
 }
 
 /// Start video1 to the host's `media_port`.

@@ -6,7 +6,7 @@ mod common;
 use ringer::camera::VideoCodec::H264;
 use ringer::reolink::streambuf::{access_unit, Writer};
 
-use common::{adopt, discover, flv_bodies, step, FakeProtect, FeedGuard, MAC};
+use common::{adopt, adts_frame, discover, flv_bodies, step, FakeProtect, FeedGuard, MAC};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -51,15 +51,6 @@ fn pictures(nals: &[Vec<u8>]) -> Vec<(bool, Vec<u8>)> {
 const KEY_EXTRA: &[u8] = include_bytes!("fixtures/streambuf-real-key-152.bin");
 const EXTRA: &[u8] = include_bytes!("fixtures/streambuf-real-nonkey-104.bin");
 
-/// A 16 kHz mono AAC-LC ADTS frame (256 bytes) with `marker` at the start of
-/// its raw payload, as `device` writes into the stream buffer.
-fn adts_frame(marker: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut frame = vec![0u8; 256];
-    frame[..7].copy_from_slice(&[0xff, 0xf9, 0x60, 0x40, 0x20, 0x02, 0x00]);
-    frame[7..7 + marker.len()].copy_from_slice(marker);
-    (frame, marker.to_vec())
-}
-
 /// The on-camera `Device` backend against the fake Protect: the Rust writer fills
 /// streams 0 and 1 with H.264 and ADTS AAC (format index 4, as `device`
 /// writes), the bridge opens the stream buffer and pushes extended FLV video
@@ -70,7 +61,8 @@ async fn streams_reach_fake_protect_media_server() {
     let dir = common::test_dir("streambuf-e2e");
     let nals = clip();
 
-    let (audio_frame, audio_marker) = adts_frame(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+    let audio_marker = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let audio_frame = adts_frame(&audio_marker);
     let mut writer = Writer::create(0, 0, 64 * 1024, 8).expect("create main writer");
     let mut sub_writer = Writer::create(0, 1, 64 * 1024, 8).expect("create sub writer");
     let pictures = pictures(&nals);

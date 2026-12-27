@@ -15,7 +15,7 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -68,6 +68,76 @@ pub fn flv_tags(mut b: &[u8]) -> Vec<(u8, &[u8])> {
 pub fn flv_bodies(data: &[u8], want: u8) -> Vec<&[u8]> {
     let tags = flv_tags(data).into_iter();
     tags.filter(|t| t.0 == want).map(|t| t.1).collect()
+}
+
+/// A 16 kHz mono AAC-LC ADTS frame (256 bytes) with `marker` at the start of
+/// its raw payload, as `device` writes into the stream buffer.
+pub fn adts_frame(marker: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8; 256];
+    frame[..7].copy_from_slice(&[0xff, 0xf9, 0x60, 0x40, 0x20, 0x02, 0x00]);
+    frame[7..7 + marker.len()].copy_from_slice(marker);
+    frame
+}
+
+/// What [`spawn_media_drain`] received.
+#[derive(Default)]
+pub struct MediaCounts {
+    pub video: AtomicU64,
+    pub keyframes: AtomicU64,
+    pub audio: AtomicU64,
+    pub bytes: AtomicU64,
+    pub connections: AtomicU64,
+}
+
+/// Accept stream connections and count complete extended-FLV video/keyframe
+/// and audio tags, across reconnects.
+pub fn spawn_media_drain(listener: TcpListener) -> Arc<MediaCounts> {
+    let counts = Arc::new(MediaCounts::default());
+    let c2 = counts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let c = c2.clone();
+            c.connections.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 16384];
+                let mut pending = Vec::new();
+                let mut started = false;
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    c.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    pending.extend_from_slice(&buf[..n]);
+                    if !started {
+                        if pending.len() < 13 {
+                            continue;
+                        }
+                        assert_eq!(&pending[..3], b"FLV", "media stream is not FLV");
+                        pending.drain(..13);
+                        started = true;
+                    }
+                    let mut used = 0;
+                    for (kind, body) in flv_tags(&pending) {
+                        used += body.len() + FLV_TAG_OVERHEAD;
+                        if kind == 9 {
+                            c.video.fetch_add(1, Ordering::Relaxed);
+                            if is_keyframe(body) {
+                                c.keyframes.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if kind == 8 {
+                            c.audio.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    pending.drain(..used);
+                }
+            });
+        }
+    });
+    counts
 }
 
 /// A thread feeding a stream buffer, stopped on drop.
@@ -242,6 +312,41 @@ pub async fn read_http_request(stream: &mut (impl AsyncRead + AsyncWrite + Unpin
         headers,
         body,
     }
+}
+
+/// A tracing writer that keeps the formatted log in memory, for checking what
+/// the bridge logs.
+#[derive(Clone)]
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Keep the log of this thread, from `level` up, until the guard is dropped.
+pub fn capture_log(
+    level: tracing::Level,
+) -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_writer(LogWriter(log.clone()))
+        .finish();
+    (log, tracing::subscriber::set_default(subscriber))
 }
 
 /// `dir`, made empty.

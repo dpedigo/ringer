@@ -621,20 +621,29 @@ mod tests {
         assert!(private_mask::load(&none.data, UPRIGHT).unwrap().is_empty());
     }
 
+    /// A mask stays on the same part of the picture whichever way it turns,
+    /// whether or not Protect sends it again.
     #[test]
     fn masks_turn_with_the_picture() {
-        let mirrored = Orientation {
-            mirrored: true,
-            flipped: false,
-        };
-        let mut e = blank(&store::PRIVATE_MASK);
-        turn_masks(UPRIGHT, mirrored, &mut e).unwrap();
-        assert!(e.notes.is_empty(), "no masks: nothing to do");
+        let ways = [(false, false), (true, false), (false, true), (true, true)]
+            .map(|(mirrored, flipped)| Orientation { mirrored, flipped });
         let shown = [[100, 200, 300, 400]];
-        private_mask::store(&mut e.data, &shown, UPRIGHT).unwrap();
-        turn_masks(UPRIGHT, mirrored, &mut e).unwrap();
-        assert_eq!(e.notes.len(), 1);
-        assert_eq!(private_mask::load(&e.data, mirrored).unwrap(), shown);
+        let sent = [poly(&[100., 200., 400., 200., 400., 600., 100., 600.])];
+        for was in ways {
+            for now in ways {
+                let mut e = blank(&store::PRIVATE_MASK);
+                turn_masks(was, now, &mut e).unwrap();
+                assert!(e.notes.is_empty(), "no masks: nothing to do");
+                plan_masks(&sent, was, &mut e).unwrap();
+                assert_eq!(private_mask::load(&e.data, was).unwrap(), shown);
+                let mut turned = again(&e);
+                turn_masks(was, now, &mut turned).unwrap();
+                assert_eq!(turned.notes.len(), 1);
+                assert_eq!(private_mask::load(&turned.data, now).unwrap(), shown);
+                plan_masks(&sent, now, &mut e).unwrap();
+                assert_eq!(private_mask::load(&e.data, now).unwrap(), shown);
+            }
+        }
     }
 
     #[test]

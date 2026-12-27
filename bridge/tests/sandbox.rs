@@ -12,7 +12,7 @@ mod common;
 
 use common::api::{self, Client};
 use common::sandbox::{connect, next_event, start_bus, wait_for, Opts};
-use common::{FakeProtect, FeedGuard, MAC, STEP, TOKEN};
+use common::{capture_log, FakeProtect, FeedGuard, MAC, STEP, TOKEN};
 use ringer::camera::settings::Change;
 use ringer::camera::{Camera, Capabilities, Event, ObjectType, TalkSink};
 use ringer::media::sink::Target;
@@ -231,39 +231,6 @@ fn assert_has(got: &Value, want: &Value, path: &str) {
     }
 }
 
-/// A tracing writer that keeps the formatted log in memory, for checking what
-/// the bridge logs of the bus.
-#[derive(Clone)]
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
-    type Writer = LogWriter;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-/// Keep the log of this thread, from `level` up, until the guard is dropped.
-fn capture_log(level: tracing::Level) -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_ansi(false)
-        .with_writer(LogWriter(log.clone()))
-        .finish();
-    (log, tracing::subscriber::set_default(subscriber))
-}
-
 /// The state of every object type: only `on` detected.
 fn only(on: Option<ObjectType>) -> BTreeSet<ObjectType> {
     on.into_iter().collect()
@@ -317,23 +284,26 @@ async fn settings_over_bus() {
         }
 
         // A mask covers the same part of the picture whichever way the picture
-        // is turned, whether or not Protect sends it again.
+        // is turned, whether or not Protect sends it again. One turn at a
+        // time, so a mixed up axis shows; all turns are in settings.rs's tests.
         let masks = json!({"1":{"coord":[100,200,400,200,400,600,100,600]}});
-        for with_masks in [true, false] {
-            for (mirror, flip) in [(false, false), (true, false), (false, true), (true, true)] {
-                let mut p = json!({"mirror":mirror,"flip":flip});
-                if with_masks {
-                    p["masks"] = masks.clone();
-                }
-                let changes = if with_masks { 2 } else { 1 };
-                applier.apply(&[("ChangeIspSettings", p)], changes).await;
-                let v = client.get("GetMask", json!({})).await.unwrap();
-                assert_eq!(
-                    v["Mask"]["area"][0]["block"],
-                    json!({"x":100,"y":200,"width":300,"height":400}),
-                    "mirror {mirror}, flip {flip}, masks sent {with_masks}"
-                );
+        for (mirror, flip, with_masks) in [
+            (true, false, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let mut p = json!({"mirror":mirror,"flip":flip});
+            if with_masks {
+                p["masks"] = masks.clone();
             }
+            let changes = if with_masks { 2 } else { 1 };
+            applier.apply(&[("ChangeIspSettings", p)], changes).await;
+            let v = client.get("GetMask", json!({})).await.unwrap();
+            assert_eq!(
+                v["Mask"]["area"][0]["block"],
+                json!({"x":100,"y":200,"width":300,"height":400}),
+                "mirror {mirror}, flip {flip}, masks sent {with_masks}"
+            );
         }
 
         // A used mask slot keeps its layer and color, an unused one is
@@ -883,6 +853,9 @@ async fn firmware_upgrade_over_bus() {
     .await;
 }
 
+/// How often [`with_bridge`]'s bridge heartbeats the router.
+const HEARTBEAT: Duration = Duration::from_secs(2);
+
 /// Run `f` with a bridge that is connected to a fake Protect, on the bus at
 /// `bus_path` and listening on `ctl`; `f` gets its bus connection.
 async fn with_bridge(dir: &Path, bus_path: &str, ctl: &Path, f: impl AsyncFnOnce(Bus)) {
@@ -890,6 +863,7 @@ async fn with_bridge(dir: &Path, bus_path: &str, ctl: &Path, f: impl AsyncFnOnce
     let console = protect.console();
     let cam = Device::new(bus_path.to_string());
     let bus = cam.bus().clone();
+    bus.set_heartbeat(HEARTBEAT);
     let mut extra = vec!["--host", &console, "--token", TOKEN];
     extra.extend(["--reolink-bus", bus_path]);
     extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
@@ -1011,10 +985,10 @@ async fn store_get_through_bridge_socket() {
                     .map(|l| serde_json::from_str(l).unwrap())
                     .collect();
                 assert_eq!(through, direct, "socket read differs from direct read");
-                // Wait past a heartbeat: a second client taking module 144
-                // makes the router drop the bridge, seen at its next heartbeat
-                // (10 s) and re-registered ~1 s later.
-                tokio::time::sleep(Duration::from_secs(12)).await;
+                // Wait past a heartbeat: when a second client on module 144
+                // disconnects, the router drops the bridge too, seen at its
+                // next heartbeat and re-registered ~1 s later.
+                tokio::time::sleep(HEARTBEAT + Duration::from_secs(1)).await;
                 assert!(bus.connected(), "bridge lost its bus registration");
                 assert_eq!(
                     *conn.borrow_and_update(),

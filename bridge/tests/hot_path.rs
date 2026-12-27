@@ -129,9 +129,7 @@ fn write_picture(writer: &mut Writer, extra: &[u8], n: u64) {
 #[test]
 fn audio_and_the_next_picture_go_out_in_one_send() {
     let (mut writer, mut sock, _seen) = start_stream(channel(0), false);
-    // A 16 kHz mono AAC-LC ADTS frame, as `device` writes it.
-    let mut aac = vec![0u8; 256];
-    aac[..7].copy_from_slice(&[0xff, 0xf9, 0x60, 0x40, 0x20, 0x02, 0x00]);
+    let aac = common::adts_frame(&[]);
     let mut buf = vec![0; 64 * 1024];
     for n in 1..=20 {
         writer.write_audio(&aac, 4, 0).unwrap();

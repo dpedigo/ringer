@@ -1,12 +1,11 @@
-//! Protect stops reading while the camera keeps producing video: the bridge's
-//! memory must stay bounded, and the session and media streams must notice the
-//! dead peer and reconnect.
+//! Protect's media server stops reading while the camera keeps producing video:
+//! the bridge's memory must stay bounded. (Noticing a dead Protect and
+//! reconnecting is in `reconnect.rs`.)
 //!
 //! A real bridge child process streams from a stream buffer (the on-camera
 //! path) to a fake media server that accepts the TCP connection and never
 //! reads. Its RSS is sampled while the test writer feeds frames much faster
-//! than Protect consumes them; then the Protect WebSocket also stops being read
-//! and the bridge must reconnect to the same fake Protect.
+//! than Protect consumes them.
 
 mod common;
 
@@ -18,7 +17,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
 
 struct ChildGuard(Child);
 
@@ -51,7 +49,7 @@ fn pictures() -> [Vec<u8>; 2] {
 }
 
 #[tokio::test]
-async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
+async fn a_stalled_media_server_keeps_memory_bounded() {
     let dir = common::test_dir("stalled-peer");
     let state = dir.join("state.json");
     let cert = common::fixture("test-camera.pem");
@@ -154,52 +152,14 @@ async fn stalled_protect_keeps_memory_bounded_and_reconnects() {
         peak = peak.max(rss_kb(pid));
     }
     let after = rss_kb(pid);
-    fast.store(false, Ordering::Relaxed);
     let grown = after.saturating_sub(before);
 
-    // The Protect WebSocket also stops being read and stops answering
-    // pings: the bridge must notice and reconnect.
-    c.stall();
-    let reconnect = tokio::time::timeout(Duration::from_secs(40), protect.accept()).await;
-    let mut report = format!(
-        "bridge RSS before={before} KB, after 6 s stalled={after} KB, peak={peak} KB, grew={grown} KB; \
-         reconnect after stall: {}",
-        match &reconnect {
-            Ok(_) => "connected".to_string(),
-            Err(_) => "timed out (40 s)".to_string(),
-        }
+    let report = format!(
+        "bridge RSS before={before} KB, after 6 s stalled={after} KB, peak={peak} KB, grew={grown} KB"
     );
-    let c2 = match reconnect {
-        Ok(mut c2) => {
-            let hello = c2.recv("ubnt_avclient_hello").await;
-            report.push_str(&format!("; hello mac={}", hello["payload"]["mac"]));
-            Some(c2)
-        }
-        Err(_) => None,
-    };
     println!("{report}");
-    if grown > 4096 || c2.is_none() {
+    if grown > 4096 {
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
         panic!("{report}\nbridge log tail:\n{}", common::tail(&log, 25));
     }
-
-    // Media follows the new session: ask for video1 again and drain it.
-    let mut c2 = c2.unwrap();
-    let media2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let media2_port = media2.local_addr().unwrap().port();
-    let dest = format!("tcp://127.0.0.1:{media2_port}");
-    c2.start_video(&dest, "after-reconnect", 15).await;
-    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), media2.accept())
-        .await
-        .expect("no media connection after reconnect")
-        .unwrap();
-    let mut buf = [0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(10), sock.read(&mut buf))
-        .await
-        .expect("no media data after reconnect")
-        .unwrap_or(0);
-    assert!(
-        n > 0 && buf[..n.min(3)].starts_with(b"FLV"),
-        "not FLV: {n} bytes"
-    );
 }

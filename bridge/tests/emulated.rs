@@ -9,6 +9,8 @@
 //! buffer, applies Protect's settings over the bus and reads them
 //! back from the bus store (`ringer store-get`).
 //!
+//! Reconnecting to Protect is tested on the host, in `reconnect.rs`.
+//!
 //! Each test fails without what `require_emulator` checks, and takes about
 //! four minutes: it boots the emulator twice (a fresh flash needs one boot to
 //! create `sp`/`para`, then the image boots with `device`).
@@ -16,12 +18,12 @@
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator,
-    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu, MediaCounts,
-    Ports, SLOW,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, start_video,
+    test_dir, wait_bridge_ready, wait_log, Boot, Emu, Ports, SLOW,
 };
 use common::{
-    fixture, flv_bodies, is_keyframe, read_http_request, tail, tls_acceptor, Conn, FakeProtect,
+    fixture, flv_bodies, is_keyframe, read_http_request, spawn_media_drain, tail, tls_acceptor,
+    Conn, FakeProtect, MediaCounts,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -968,8 +970,8 @@ talkback_port = {}
 }
 
 /// Start video1 to a [`spawn_media_drain`] and wait until video and audio
-/// arrive. Returns its counts and port.
-async fn start_media(c: &mut Conn, name: &str) -> (Arc<MediaCounts>, u16) {
+/// arrive. Returns its counts.
+async fn start_media(c: &mut Conn, name: &str) -> Arc<MediaCounts> {
     let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = media.local_addr().unwrap().port();
     let counts = spawn_media_drain(media);
@@ -981,7 +983,7 @@ async fn start_media(c: &mut Conn, name: &str) -> (Arc<MediaCounts>, u16) {
         |c| c.keyframes.load(Ordering::Relaxed) >= 1 && c.audio.load(Ordering::Relaxed) >= 1,
     )
     .await;
-    (counts, port)
+    counts
 }
 
 async fn wait_media(
@@ -1062,7 +1064,7 @@ async fn device_restart_in_the_emulated_camera() {
     let protect = FakeProtect::bind().await;
     let (_mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
 
-    let (counts, _) = start_media(&mut c, "emulated-restart").await;
+    let counts = start_media(&mut c, "emulated-restart").await;
 
     let old_pid = emu
         .ssh("pidof device")
@@ -1173,107 +1175,6 @@ async fn device_restart_in_the_emulated_camera() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "boots the emulated camera twice; takes ~4 minutes (run with --ignored)"]
-async fn protect_reconnect_in_the_emulated_camera() {
-    require_emulator();
-    let (dir, _cleanup) = test_dir();
-    let (emu, ports) = boot_image(&dir, Some("ringer=info")).await;
-
-    let port = common::free_tcp_port().await;
-    let protect = FakeProtect::bind_on(port).await;
-    let (mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
-
-    let (counts, media_port) = start_media(&mut c, "emulated-reconnect").await;
-
-    // Protect closes the websocket and goes away (listener closed too).
-    let mark = emu.bridge_log().len();
-    c.close().await;
-    drop(c);
-    drop(protect);
-    wait_log(
-        &emu,
-        "the bridge noticing the closed session",
-        Duration::from_secs(30),
-        |l| {
-            l.get(mark..)
-                .is_some_and(|t| t.contains("session ended") || t.contains("session error"))
-        },
-    );
-    // The first reconnect attempt fails while Protect is gone.
-    wait_log(
-        &emu,
-        "a failed reconnect while Protect is gone",
-        Duration::from_secs(30),
-        |l| {
-            l.get(mark..).is_some_and(|t| {
-                t.contains("session error") && t.contains("connecting")
-                    || t.contains("session error: tcp connect")
-            })
-        },
-    );
-
-    // Protect comes back on the same address.
-    let protect = FakeProtect::bind_on(port).await;
-    let mut c = tokio::time::timeout(Duration::from_secs(40), protect.accept())
-        .await
-        .expect("timed out waiting for the bridge's reconnect");
-    assert_eq!(c.uri, "/camera/1.0/ws", "adopted reconnect without token");
-    assert_eq!(c.headers["adopted"], "true");
-    assert_eq!(c.headers["camera-mac"], mac);
-    let hello = c.recv("ubnt_avclient_hello").await;
-    assert_eq!(hello["payload"]["mac"], mac);
-    let _ = c.request("ubnt_avclient_paramAgreement", json!({})).await;
-
-    // Protect asks for video again; the bridge streams from the buffer.
-    let kf0 = counts.keyframes.load(Ordering::Relaxed);
-    let audio0 = counts.audio.load(Ordering::Relaxed);
-    start_video(&mut c, media_port, "emulated-reconnect").await;
-    wait_media(
-        &counts,
-        "video after Protect reconnect",
-        Duration::from_secs(90),
-        |c| c.keyframes.load(Ordering::Relaxed) > kf0 && c.audio.load(Ordering::Relaxed) > audio0,
-    )
-    .await;
-    let log = wait_log(
-        &emu,
-        "the stream-buffer path after reconnect",
-        Duration::from_secs(60),
-        |l| {
-            l.get(mark..)
-                .is_some_and(|t| t.contains("stream buffer media connected"))
-        },
-    );
-    assert!(log
-        .get(mark..)
-        .is_some_and(|t| t.contains("connected (secure_transfer)")));
-    println!(
-        "after Protect reconnect: video={} keyframes={} audio={} connections={}",
-        counts.video.load(Ordering::Relaxed),
-        counts.keyframes.load(Ordering::Relaxed),
-        counts.audio.load(Ordering::Relaxed),
-        counts.connections.load(Ordering::Relaxed)
-    );
-
-    // Protect lost track of the stream and asks again, though it's running.
-    let connections0 = counts.connections.load(Ordering::Relaxed);
-    let kf0 = counts.keyframes.load(Ordering::Relaxed);
-    start_video(&mut c, media_port, "emulated-reconnect").await;
-    wait_media(
-        &counts,
-        "a new connection with video after asking again",
-        Duration::from_secs(90),
-        |c| {
-            c.connections.load(Ordering::Relaxed) > connections0
-                && c.keyframes.load(Ordering::Relaxed) > kf0 + 1
-        },
-    )
-    .await;
-    drop(c);
-    emu.stop();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "set REOLINK_EMU_SOAK_SECS=1200 to run a 20-minute emulated soak"]
 async fn soak_in_the_emulated_camera() {
     let secs: u64 = match std::env::var("REOLINK_EMU_SOAK_SECS")
@@ -1292,7 +1193,7 @@ async fn soak_in_the_emulated_camera() {
 
     let protect = FakeProtect::bind().await;
     let (_mac, mut c, _hello, _agreement) = adopt_and_hello(ports, &protect).await;
-    let (counts, _) = start_media(&mut c, "emulated-soak").await;
+    let counts = start_media(&mut c, "emulated-soak").await;
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let started = Instant::now();

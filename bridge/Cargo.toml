@@ -62,5 +62,5 @@ test-support = []
 ringer = { path = ".", features = ["test-support"] }
 # The emulated tests block on ssh while the fake Protect answers pings. Edition
 # 2021's resolver keeps this out of the camera build, which stays single-threaded.
-# `test-util` lets the event tests run on a simulated clock.
+# `test-util` lets tests run on a simulated clock.
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }

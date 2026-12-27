@@ -8,17 +8,21 @@
 //! reaches Protect; the package scene checks that package is neither
 //! advertised nor reported by this firmware.
 //!
+//! The `stock_firmware_*` scenes (people, package) check what `device` sends,
+//! not what the bridge makes of it, which unit tests cover (`reolink/bus.rs`
+//! on a recorded people message, `reolink/info.rs`, `protect/live.rs`): run
+//! them when the stock firmware changes.
+//!
 //! Fails without what `require_emulator` checks. Ignored by default
 //! because each test boots the emulator (~2 minutes).
 
 mod common;
 
 use common::emulator::{
-    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator,
-    spawn_media_drain, start_video, test_dir, wait_bridge_ready, wait_log, Boot, Emu, RunGuard,
-    SLOW,
+    adopt_and_hello, build_bridge_image, pick_ports, prepare_flash, require_emulator, start_video,
+    test_dir, wait_bridge_ready, wait_log, Boot, Emu, RunGuard, SLOW,
 };
-use common::{repo_dir, Conn, FakeProtect};
+use common::{repo_dir, spawn_media_drain, Conn, FakeProtect};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -446,7 +450,7 @@ async fn emulated_scene_dog_reaches_protect_when_animal_enabled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
-async fn emulated_scene_people_reaches_protect_with_multiple_records() {
+async fn stock_firmware_scene_people_reaches_protect_with_multiple_records() {
     let (_cleanup, emu, mut c, hello) = start_scene("people").await;
     assert!(
         advertises(&hello, "person"),
@@ -472,6 +476,10 @@ async fn emulated_scene_people_reaches_protect_with_multiple_records() {
         boxes.iter().any(|&b| box_close(&coord, b, 10)),
         "Protect person box {coord:?} is not one of the 8011 @16 active records {boxes:?}"
     );
+    // tests/fixtures/ai-8011-people.bin is one of these.
+    for l in ai_lines(&log) {
+        println!("{l}");
+    }
     println!("emulated scene people: {max_active} active @16 records, Protect box {coord:?}");
 
     emu.stop();
@@ -479,7 +487,7 @@ async fn emulated_scene_people_reaches_protect_with_multiple_records() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "boots the emulated camera; takes ~2 minutes (run with --ignored)"]
-async fn emulated_scene_package_not_advertised_or_detected() {
+async fn stock_firmware_scene_package_not_advertised_or_detected() {
     let (_cleanup, emu, mut c, hello) = start_scene("package").await;
     assert!(
         !advertises(&hello, "package"),

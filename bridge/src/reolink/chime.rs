@@ -835,7 +835,7 @@ mod tests {
     }
 
     /// A chime found just before the time is up is still paired properly.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_does_not_cut_pairing_off() {
         let (fake, bus) = start("limit").await;
         fake.lock().unwrap().add_takes = Duration::from_secs(2);
@@ -849,7 +849,7 @@ mod tests {
 
     /// The bridge finishes a search whose command was interrupted: another
     /// one meanwhile doesn't disturb it.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn one_search_at_a_time() {
         let (fake, bus) = start("twice").await;
         fake.lock().unwrap().in_range.clear();
@@ -888,7 +888,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn commands_against_a_fake_alarmcenter() {
         let (fake, bus) = start("commands").await;
         let run = |line: &'static str| {

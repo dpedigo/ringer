@@ -3,10 +3,11 @@
 //! the bus, paced to its jitter buffer.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use opus_rs::OpusDecoder;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::adpcm::{self, Encoder, Frame, Resampler};
 use super::bus::Bus;
@@ -478,8 +479,8 @@ mod tests {
     /// The whole speaker path without a camera: AAC datagrams in, through the
     /// real bus client, to a fake router and audio module. Checks the OPEN,
     /// FEED and CLOSE messages, real-time pacing, and the reopen after a
-    /// doorbell press. Takes ~10 s.
-    #[tokio::test]
+    /// doorbell press. On a simulated clock.
+    #[tokio::test(start_paused = true)]
     async fn speaker_end_to_end_over_a_fake_bus() {
         use crate::reolink::bus::fake_router::{device, press, Seen};
         use std::sync::{Arc, Mutex};
@@ -505,20 +506,18 @@ mod tests {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let session = tokio::spawn(bus_session(bus, rx));
-        // Real time: 1024 samples per AAC frame at 22050 Hz.
-        let send_all = |tx: mpsc::UnboundedSender<Input>, aus: Vec<Au>| async move {
-            for a in aus {
-                tx.send(Input::Units(vec![a])).unwrap();
-                tokio::time::sleep(Duration::from_micros(46_440)).await;
-            }
-        };
-        send_all(tx.clone(), aus.clone()).await;
+        // As fast as it plays: 1024 samples per AAC frame at 22050 Hz.
+        for au in &aus {
+            tx.send(Input::Units(vec![au.clone()])).unwrap();
+            tokio::time::sleep(Duration::from_micros(46_440)).await;
+        }
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let first = seen.lock().unwrap().feeds.len();
         let pressed = Instant::now();
         broadcasts.send(press()).unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        send_all(tx.clone(), aus.clone()).await;
+        // All at once: the pacing has to hold it back.
+        tx.send(Input::Units(aus)).unwrap();
         tokio::time::sleep(Duration::from_millis(6000)).await;
         drop(tx);
         session.await.unwrap();
@@ -536,20 +535,21 @@ mod tests {
             assert_eq!(&f[4504..], &528u32.to_le_bytes());
         }
         // Never more than the device's target ahead of real time.
-        let t0 = seen.feeds[0].0;
-        for (i, (t, _)) in seen.feeds[..first].iter().enumerate() {
-            let due = Duration::from_millis(64) * (i as u32).saturating_sub(DEVICE_TARGET);
-            assert!(
-                t.duration_since(t0) + Duration::from_millis(70) >= due,
-                "feed {i} early"
-            );
+        let (before, after) = seen.feeds.split_at(first);
+        assert!(after.len() > DEVICE_TARGET as usize + 2, "{}", after.len());
+        for feeds in [before, after] {
+            for (i, (t, _)) in feeds.iter().enumerate() {
+                let due = Duration::from_millis(64) * (i as u32).saturating_sub(DEVICE_TARGET);
+                assert!(
+                    t.duration_since(feeds[0].0) + Duration::from_millis(70) >= due,
+                    "feed {i} early"
+                );
+            }
         }
         // After the press, nothing until the camera's mute is over.
-        let after: Vec<_> = seen.feeds[first..].iter().map(|(t, _)| *t).collect();
-        assert!(!after.is_empty(), "no feeds after the press");
         assert!(after
             .iter()
-            .all(|t| t.duration_since(pressed) >= REOPEN_AFTER_PRESS));
+            .all(|(t, _)| t.duration_since(pressed) >= REOPEN_AFTER_PRESS));
     }
 
     #[test]

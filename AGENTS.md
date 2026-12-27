@@ -99,7 +99,8 @@ fail, not skip, when they can't run. Run the one that covers your change:
 ```sh
 cd bridge
 cargo test --test emulated -- --ignored --nocapture         # ~4 minutes a test
-cargo test --test emulated_scene -- --ignored --nocapture   # AI detection
+cargo test --test emulated_scene -- --ignored --nocapture --skip stock_firmware   # AI detection
+cargo test --test emulated_scene -- --ignored --nocapture stock_firmware   # only for a new stock .pak
 cargo test --test emulated_sd -- --ignored --nocapture      # SD recovery, updates; ~10 minutes a test
 REOLINK_EMU_SOAK_SECS=1200 cargo test --test emulated soak_in_the_emulated_camera -- --ignored --nocapture
 ```

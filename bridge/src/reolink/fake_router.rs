@@ -160,7 +160,7 @@ pub async fn wait_connected(bus: &Bus, connected: bool) {
 #[derive(Default, Debug)]
 pub struct Seen {
     pub opens: Vec<Vec<u8>>,
-    pub feeds: Vec<(std::time::Instant, Vec<u8>)>,
+    pub feeds: Vec<(tokio::time::Instant, Vec<u8>)>,
     pub closes: Vec<Vec<u8>>,
     /// The path SNAPPIC (to `AUTO`) is answered with; None answers -1.
     pub snap_path: Option<String>,
@@ -183,7 +183,8 @@ impl Seen {
                 Some((0, 0u32.to_le_bytes().to_vec()))
             }
             (105, 6004) => {
-                self.feeds.push((std::time::Instant::now(), data.to_vec()));
+                self.feeds
+                    .push((tokio::time::Instant::now(), data.to_vec()));
                 ok
             }
             (105, 6003) => {
