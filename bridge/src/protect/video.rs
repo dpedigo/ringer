@@ -2,7 +2,7 @@
 //! OSD settings it pushes (ChangeVideoSettings / ChangeOsdSettings), the
 //! reply describing them, and the streams we push to its media server.
 
-use crate::camera::{Capabilities, Encoder, Event, VideoSource};
+use crate::camera::{Capabilities, Encoder, Event, VideoCodec, VideoSource};
 use crate::media::{sink, streambuf, testpattern, xflv};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -104,23 +104,18 @@ struct Inner {
     enc: Mutex<HashMap<String, Enc>>,
     /// On-screen text per stream key; absent = none.
     osd: Mutex<HashMap<String, Osd>>,
-    /// The video codec each stream actually carries ("h264"/"h265").
-    codecs: Mutex<HashMap<String, &'static str>>,
+    /// The video codec each stream actually carries.
+    codecs: Mutex<HashMap<String, VideoCodec>>,
     /// The codec Protect last asked for per stream in ChangeVideoSettings.
-    requested_codecs: Mutex<HashMap<String, &'static str>>,
+    requested_codecs: Mutex<HashMap<String, VideoCodec>>,
     /// The camera's main and second encoders, in place of the [`PROFILES`]'.
     encoders: [Option<Encoder>; 2],
     /// Where the objects in the main stream's pictures go ([`Event::Track`]).
     events: Option<UnboundedSender<Event>>,
 }
 
-fn requested_codec(v: &Value) -> Option<&'static str> {
-    let s = v["type"].as_str().or_else(|| v["codec"].as_str())?;
-    match s {
-        "h264" => Some("h264"),
-        "h265" => Some("h265"),
-        _ => None,
-    }
+fn requested_codec(v: &Value) -> Option<VideoCodec> {
+    VideoCodec::from_name(v["type"].as_str().or_else(|| v["codec"].as_str())?)
 }
 
 impl Video {
@@ -145,23 +140,23 @@ impl Video {
 
     /// The video codec stream `key` carries (default h264 until a source says
     /// otherwise).
-    pub fn codec(&self, key: &str) -> &'static str {
+    pub fn codec(&self, key: &str) -> VideoCodec {
         self.0
             .codecs
             .lock()
             .unwrap()
             .get(key)
             .copied()
-            .unwrap_or("h264")
+            .unwrap_or_default()
     }
 
     /// Record the video codec a stream source reported. If Protect asked for
     /// a different codec, warn: the reply always reports the actual codec.
-    pub fn set_codec(&self, key: &str, codec: &'static str) {
+    pub fn set_codec(&self, key: &str, codec: VideoCodec) {
         {
             let mut m = self.0.codecs.lock().unwrap();
-            if m.get(key).copied().unwrap_or("h264") != codec {
-                tracing::info!(key, codec, "video codec");
+            if m.get(key).copied().unwrap_or_default() != codec {
+                tracing::info!(key, codec = codec.name(), "video codec");
                 m.insert(key.to_string(), codec);
             }
         }
@@ -169,8 +164,8 @@ impl Video {
         if let Some(requested) = requested.filter(|r| *r != codec) {
             tracing::warn!(
                 key,
-                requested,
-                actual = codec,
+                requested = requested.name(),
+                actual = codec.name(),
                 "Protect asked for a video codec the source does not carry; replying with the actual codec"
             );
         }
@@ -200,8 +195,8 @@ impl Video {
             if let Some(actual) = actual.filter(|a| *a != requested) {
                 tracing::warn!(
                     key,
-                    requested,
-                    actual,
+                    requested = requested.name(),
+                    actual = actual.name(),
                     "Protect asked for a video codec the source does not carry; replying with the actual codec"
                 );
             }
@@ -274,7 +269,7 @@ impl Video {
     fn vstream(&self, key: &str, running: Option<&Running>) -> Value {
         let p = self.profile(key);
         let e = self.enc(key);
-        let codec = self.codec(key);
+        let codec = self.codec(key).name();
         let (dests, params) = match running {
             Some(Running {
                 dests,
@@ -330,7 +325,7 @@ impl Video {
             "video": {
                 "enableHrd": false, "hdrMode": 0, "lowDelay": false,
                 "videoMode": "default",
-                "videoCodec": self.codec("video1"),
+                "videoCodec": self.codec("video1").name(),
                 "mjpg": {
                     "avSerializer": {
                         "destinations": ["file:///tmp/snap.jpeg", "file:///tmp/snap_av.jpg"],
@@ -411,7 +406,7 @@ impl Running {
         // The direct backend's stream buffer header already knows its encoder.
         if let VideoSource::StreamBuffer { channel, stream } = &src {
             if let Ok(c) = crate::reolink::streambuf::probe_encoder(*channel, *stream) {
-                video.set_codec(key, c.name());
+                video.set_codec(key, c);
             }
         }
         let mut r = Running {

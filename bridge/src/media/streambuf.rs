@@ -14,9 +14,9 @@
 
 use super::hevc::{self, annex_b_nals};
 use super::{audio::AAC_RATES, sink, xflv};
-use crate::camera::Au;
+use crate::camera::{Au, VideoCodec};
 use crate::reolink::aiboxes::tracked;
-use crate::reolink::streambuf::{Frame, FrameKind, Reader, VideoCodec};
+use crate::reolink::streambuf::{Frame, FrameKind, Reader};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
@@ -268,7 +268,7 @@ pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<
         FrameKind::Video { codec, .. } => codec,
         FrameKind::Audio { .. } => bail!("{}: first frame was audio", ctx()),
     };
-    t.set_codec(codec.name());
+    t.set_codec(codec);
     let objects = |frame: &Frame| {
         if let (Some(ai), Some(f)) = (&frame.ai, &t.on_objects) {
             f(tracked(ai));

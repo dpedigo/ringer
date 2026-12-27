@@ -4,10 +4,11 @@
 mod common;
 
 use common::{flv_tags, FeedGuard};
+use ringer::camera::VideoCodec;
 use ringer::media::sink::Target;
 use ringer::media::streambuf as media_streambuf;
 use ringer::media::xflv::StreamInfo;
-use ringer::reolink::streambuf::{VideoCodec, Writer};
+use ringer::reolink::streambuf::Writer;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,7 +49,7 @@ async fn stream_buffer_h265_reaches_media_server() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let seen_codec = Arc::new(Mutex::new(None::<&'static str>));
+    let seen_codec = Arc::new(Mutex::new(None::<VideoCodec>));
     let seen = seen_codec.clone();
     let target = Target {
         host: "127.0.0.1".into(),
@@ -131,5 +132,5 @@ async fn stream_buffer_h265_reaches_media_server() {
         "no H.265 config/key/inter tags in {} bytes of FLV",
         got.len()
     );
-    assert_eq!(*seen_codec.lock().unwrap(), Some("h265"));
+    assert_eq!(*seen_codec.lock().unwrap(), Some(VideoCodec::H265));
 }

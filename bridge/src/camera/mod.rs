@@ -44,11 +44,60 @@ impl BBox {
     }
 }
 
+/// The object types Protect has detections for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ObjectType {
+    Person,
+    Vehicle,
+    Animal,
+    Package,
+}
+
+impl ObjectType {
+    pub const ALL: [ObjectType; 4] = [Self::Person, Self::Vehicle, Self::Animal, Self::Package];
+
+    /// Protect's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Vehicle => "vehicle",
+            Self::Animal => "animal",
+            Self::Package => "package",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<ObjectType> {
+        Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    /// Protect's name for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<VideoCodec> {
+        [Self::H264, Self::H265]
+            .into_iter()
+            .find(|c| c.name() == name)
+    }
+}
+
 /// An object in one picture of the main stream.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tracked {
-    /// As in [`Capabilities::objects`].
-    pub object: &'static str,
+    pub object: ObjectType,
     pub bbox: BBox,
     /// The detector's confidence, 0..100.
     pub score: u32,
@@ -66,8 +115,8 @@ pub enum Event {
     /// the detector can no longer be heard, so nothing stays open in Protect.
     Detect {
         motion: bool,
-        objects: Vec<(&'static str, bool)>,
-        boxes: Vec<(&'static str, BBox)>,
+        objects: Vec<(ObjectType, bool)>,
+        boxes: Vec<(ObjectType, BBox)>,
     },
     /// Every object in the newest picture, sent while the main stream is
     /// read, several times a second. It moves and extends the detections
@@ -90,20 +139,19 @@ pub struct Encoder {
 }
 
 /// What the camera can do beyond what every camera does.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Capabilities {
     /// The camera applies Protect's settings ([`Camera::apply`]).
     pub settings: bool,
     /// Privacy masks the camera can draw: how many rectangles. None = none.
     pub privacy_masks: Option<u32>,
-    /// Object types the camera's detector can report, as [`Event`] names them
-    /// (`person`, `vehicle`, `animal`, `package`). The Protect side
+    /// Object types the camera's detector can report. The Protect side
     /// advertises these (`protect::hello::smart_types`) and ignores events
     /// and settings for any other type.
-    pub objects: Vec<&'static str>,
-    /// The codec the main stream (`video1`) carries at hello time: "h264" or
-    /// "h265". Protect is told H.265 is available only when this is "h265".
-    pub main_codec: &'static str,
+    pub objects: Vec<ObjectType>,
+    /// The codec the main stream (`video1`) carries at hello time.
+    /// Protect is told H.265 is available only when this is H.265.
+    pub main_codec: VideoCodec,
     /// The encoder of the main stream (`video1`); None = a test pattern's.
     pub main: Option<Encoder>,
     /// The encoder of the second stream (`video2` and `video3`).
@@ -112,20 +160,6 @@ pub struct Capabilities {
     /// Protect is told `hasEdgeRecording` and `hotplug.sdCardAttached` only
     /// then, and asks for storage details and downloads.
     pub sd_card: bool,
-}
-
-impl Default for Capabilities {
-    fn default() -> Self {
-        Capabilities {
-            settings: false,
-            privacy_masks: None,
-            objects: Vec::new(),
-            main_codec: "h264",
-            main: None,
-            sub: None,
-            sd_card: false,
-        }
-    }
 }
 
 /// An SD card mounted in the camera, as Protect's storage sync expects it.

@@ -10,7 +10,7 @@
 //! whole life.
 
 use ringer::camera::settings::{Change, Image, IrMode};
-use ringer::camera::{BBox, Camera, Capabilities, Event, TalkSink, VideoSource};
+use ringer::camera::{BBox, Camera, Capabilities, Event, ObjectType, TalkSink, VideoSource};
 use ringer::protect::tls;
 use ringer::Args;
 use serde_json::{json, Value};
@@ -31,7 +31,7 @@ impl Camera for FakeCam {
         Capabilities {
             settings: true,
             privacy_masks: Some(4),
-            objects: vec!["person", "vehicle", "animal"],
+            objects: vec![ObjectType::Person, ObjectType::Vehicle, ObjectType::Animal],
             ..Capabilities::default()
         }
     }
@@ -95,9 +95,9 @@ async fn adopt_session_settings_events_and_reconnect() {
     .unwrap();
     let mut bridge =
         ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    bridge.adopt_port = free_tcp_port().await;
-    bridge.discovery_port = free_udp_port().await;
-    let (adopt_port, discovery_port) = (bridge.adopt_port, bridge.discovery_port);
+    bridge.dev.adopt_port = free_tcp_port().await;
+    bridge.dev.discovery_port = free_udp_port().await;
+    let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);
 
     let protect_side = async {
         // Discovery: the camera answers Protect's scan as ready to adopt.
@@ -199,7 +199,7 @@ async fn adopt_session_settings_events_and_reconnect() {
         let ev = events.lock().unwrap().clone().expect("camera started");
         ev.send(Event::Detect {
             motion: true,
-            objects: vec![("person", true)],
+            objects: vec![(ObjectType::Person, true)],
             boxes: vec![],
         })
         .unwrap();
@@ -226,10 +226,10 @@ async fn adopt_session_settings_events_and_reconnect() {
         // (largest box when a type has several) and the leave snapshot.
         ev.send(Event::Detect {
             motion: false,
-            objects: vec![("person", true)],
+            objects: vec![(ObjectType::Person, true)],
             boxes: vec![
                 (
-                    "person",
+                    ObjectType::Person,
                     BBox {
                         x: 0.1,
                         y: 0.2,
@@ -238,7 +238,7 @@ async fn adopt_session_settings_events_and_reconnect() {
                     },
                 ),
                 (
-                    "person",
+                    ObjectType::Person,
                     BBox {
                         x: 0.5,
                         y: 0.5,

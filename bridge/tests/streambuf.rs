@@ -61,10 +61,10 @@ async fn direct_streams_reach_fake_protect_media_server() {
     let mut pts = 0u64;
     for nal in &nals {
         writer
-            .write_nal(nal, pts, streambuf::VideoCodec::H264)
+            .write_nal(nal, pts, ringer::camera::VideoCodec::H264)
             .unwrap();
         sub_writer
-            .write_nal(nal, pts, streambuf::VideoCodec::H264)
+            .write_nal(nal, pts, ringer::camera::VideoCodec::H264)
             .unwrap();
         pts += 100_000; // microseconds
     }
@@ -82,8 +82,8 @@ async fn direct_streams_reach_fake_protect_media_server() {
                 if stop_w.load(Ordering::Relaxed) {
                     break;
                 }
-                let _ = writer.write_nal(nal, pts, streambuf::VideoCodec::H264);
-                let _ = sub_writer.write_nal(nal, pts, streambuf::VideoCodec::H264);
+                let _ = writer.write_nal(nal, pts, ringer::camera::VideoCodec::H264);
+                let _ = sub_writer.write_nal(nal, pts, ringer::camera::VideoCodec::H264);
                 pts += 100_000;
                 if n.is_multiple_of(2) {
                     // Device writes audio into each video stream buffer with
@@ -124,9 +124,9 @@ async fn direct_streams_reach_fake_protect_media_server() {
     .unwrap();
     let mut bridge =
         ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None).unwrap();
-    bridge.adopt_port = free_tcp_port().await;
-    bridge.discovery_port = free_udp_port().await;
-    let (adopt_port, discovery_port) = (bridge.adopt_port, bridge.discovery_port);
+    bridge.dev.adopt_port = free_tcp_port().await;
+    bridge.dev.discovery_port = free_udp_port().await;
+    let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);
     let media = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let media_port = media.local_addr().unwrap().port();
 

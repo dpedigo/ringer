@@ -1,11 +1,11 @@
 //! The on-camera Reolink backend: the bridge runs on the camera and talks to
 //! its hardware through the message bus (`--reolink-bus`).
 
-use super::{bus, config, ctl, recovery, sd, settings, snap, speaker, store, wifi};
+use super::{bus, config, ctl, recovery, sd, settings, snap, speaker, store, timezone, wifi};
 use crate::camera::settings::{Change, Image};
 use crate::camera::{
-    Camera, Capabilities, Event, RecordStream, Recording, RecordingSettings, SdCard, TalkSink,
-    VideoSource,
+    Camera, Capabilities, Event, ObjectType, RecordStream, Recording, RecordingSettings, SdCard,
+    TalkSink, VideoSource,
 };
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use tokio::sync::watch;
 
 pub struct Device {
     /// The message bus socket (`/dev/ROUT` on the camera).
-    pub bus_path: String,
+    bus_path: String,
     bus: bus::Bus,
     image: Mutex<Image>,
     /// The SD card state from the storage module ([`watch_card`]).
@@ -96,15 +96,6 @@ impl Device {
     }
 }
 
-/// Object types from the camera's supported AI, as the bridge names them
-/// (`face` isn't sent to Protect).
-fn detect_objects(supported_ai: &[&'static str]) -> Vec<&'static str> {
-    ["person", "vehicle", "animal", "package"]
-        .into_iter()
-        .filter(|t| supported_ai.contains(t))
-        .collect()
-}
-
 /// Query `MSG_STG_INFO_GET` and update the cached card state, logging when it
 /// changes.
 async fn refresh_card(bus: &bus::Bus, card: &watch::Sender<Option<SdCard>>) {
@@ -158,7 +149,7 @@ impl Camera for Device {
         // hello can advertise H.265 only when video1 really is H.265.
         let main_codec = super::streambuf::probe_encoder(0, 0)
             .map_err(|e| tracing::debug!("stream buffer main encoder probe: {e:#}"))
-            .map_or("h264", |c| c.name());
+            .unwrap_or_default();
         Capabilities {
             settings: true,
             // Reolink's SetMask takes rectangles (settings.rs).
@@ -166,7 +157,10 @@ impl Camera for Device {
             // `dvr.xml` is the same source `device_info` reads for its
             // supported AI, and unlike the bus it is available synchronously
             // before the first hello.
-            objects: detect_objects(&store::dvr_supported_ai()),
+            objects: store::dvr_supported_ai()
+                .into_iter()
+                .filter_map(ObjectType::from_name)
+                .collect(),
             main_codec,
             main: config::encoder("mainStream"),
             sub: config::encoder("subStream"),
@@ -196,10 +190,7 @@ impl Camera for Device {
             tokio::spawn(wifi::apply_on_start(self.bus.clone(), wifi));
         }
         if let Some(pending) = self.pending_upgrade.clone() {
-            let bus = self.bus.clone();
-            tokio::spawn(async move {
-                recovery::flash_pending(bus, pending).await;
-            });
+            tokio::spawn(recovery::flash_pending(self.bus.clone(), pending));
         }
         tokio::spawn(watch_card(self.bus.clone(), self.card.clone()));
     }
@@ -371,11 +362,11 @@ impl Camera for Device {
             return Ok(Vec::new());
         };
         config::wait_connected(&self.bus).await?;
-        let tz = match sd::timezone_from_bus(&self.bus).await {
+        let tz = match timezone::from_bus(&self.bus).await {
             Ok(tz) => tz,
             Err(e) => {
                 tracing::warn!("camera timezone over the bus: {e:#}; using /etc/localtime");
-                sd::TimeZone::System
+                timezone::TimeZone::System
             }
         };
         let stream = *self.rec_stream.lock().unwrap();
@@ -432,19 +423,6 @@ mod tests {
                 _dir: dir,
             }
         }
-    }
-
-    #[test]
-    fn detect_objects_follow_supported_ai() {
-        assert_eq!(
-            detect_objects(&["person", "vehicle", "animal"]),
-            vec!["person", "vehicle", "animal"]
-        );
-        assert_eq!(
-            detect_objects(&["face", "package", "vehicle"]),
-            vec!["vehicle", "package"]
-        );
-        assert!(detect_objects(&[]).is_empty());
     }
 
     /// Protect asks for several cuts of one event at once. `device` answers a

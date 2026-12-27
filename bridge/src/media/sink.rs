@@ -2,7 +2,7 @@
 //! (ffmpeg test pattern and the Reolink stream buffer): connect, bootstrap, write muxer
 //! output, notice the server closing, and log progress every 10 s.
 
-use crate::camera::Tracked;
+use crate::camera::{Tracked, VideoCodec};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -40,7 +40,7 @@ pub struct Target {
     pub key: String,
     pub info: xflv::StreamInfo,
     /// Called once the source knows which video codec it carries.
-    pub on_codec: Option<std::sync::Arc<dyn Fn(&'static str) + Send + Sync>>,
+    pub on_codec: Option<std::sync::Arc<dyn Fn(VideoCodec) + Send + Sync>>,
     /// Called with the objects in each picture whose source knows them.
     pub on_objects: Option<std::sync::Arc<dyn Fn(Vec<Tracked>) + Send + Sync>>,
     /// Whether the media server has the stream: set while a [`Sink`] is open.
@@ -48,8 +48,8 @@ pub struct Target {
 }
 
 impl Target {
-    /// Tell Protect's video state which codec this source carries ("h264"/"h265").
-    pub fn set_codec(&self, codec: &'static str) {
+    /// Tell Protect's video state which codec this source carries.
+    pub fn set_codec(&self, codec: VideoCodec) {
         if let Some(f) = &self.on_codec {
             f(codec);
         }

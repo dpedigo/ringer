@@ -5,8 +5,9 @@
 //! change several times a second, and what they do to a detection is in the
 //! logged messages to Protect.
 
-use super::streambuf::{AiDetection, AiMetadata, AiObject, Frame, Reader};
-use crate::camera::{BBox, Tracked};
+use super::ai_metadata::{AiDetection, AiMetadata, AiObject};
+use super::streambuf::{Frame, Reader};
+use crate::camera::{BBox, ObjectType, Tracked};
 use crate::clock::now_ms;
 use anyhow::Result;
 use std::time::{Duration, Instant};
@@ -63,10 +64,10 @@ pub fn tracked(ai: &AiMetadata) -> Vec<Tracked> {
         .iter()
         .filter_map(|d| {
             let object = match d.object {
-                AiObject::Person => "person",
-                AiObject::Vehicle => "vehicle",
-                AiObject::Animal => "animal",
-                AiObject::Package => "package",
+                AiObject::Person => ObjectType::Person,
+                AiObject::Vehicle => ObjectType::Vehicle,
+                AiObject::Animal => ObjectType::Animal,
+                AiObject::Package => ObjectType::Package,
                 AiObject::Face | AiObject::Other => return None,
             };
             Some(Tracked {
@@ -129,7 +130,7 @@ mod tests {
         assert_eq!(
             tracked(&meta),
             vec![Tracked {
-                object: "person",
+                object: ObjectType::Person,
                 bbox: BBox {
                     x: 0.25,
                     y: 0.25,

@@ -2,7 +2,7 @@
 //! no events but the ones fired by hand (`--control-port`). What the
 //! bridge runs as for testing, without --reolink-bus.
 
-use crate::camera::{Camera, Capabilities, Event, TalkSink, VideoSource};
+use crate::camera::{Camera, Capabilities, Event, ObjectType, TalkSink, VideoSource};
 use crate::media::testpattern;
 use anyhow::Result;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ impl Generic {
 impl Camera for Generic {
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            objects: vec!["person", "vehicle", "animal", "package"],
+            objects: ObjectType::ALL.to_vec(),
             ..Capabilities::default()
         }
     }

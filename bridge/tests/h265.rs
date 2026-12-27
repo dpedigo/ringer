@@ -4,10 +4,10 @@
 mod common;
 
 use common::flv_tags;
-use ringer::camera::Capabilities;
+use ringer::camera::{Capabilities, VideoCodec};
 use ringer::media::hevc::{self, ParameterSets};
 use ringer::media::xflv::Muxer;
-use ringer::protect::hello::{feature_flags, hello_payload, Device};
+use ringer::protect::hello::{feature_flags, hello_payload, Device, G5_PRO};
 use ringer::protect::video::Video;
 use serde_json::json;
 use std::collections::HashMap;
@@ -149,31 +149,16 @@ fn muxer_emits_unifi_hevc_config_and_frames() {
 
 #[test]
 fn feature_flags_and_video_reply_advertise_h265() {
-    let dev = Device {
-        mac: "AABBCCDDEEFF".into(),
-        name: "cam".into(),
-        model: "UVC G5 Pro".into(),
-        sysid: "0xa598".into(),
-        platform: "sav837gw".into(),
-        fw_version: "5.5.51".into(),
-        fw_build: "5.5.51".into(),
-        doorbell: false,
-        host: None,
-        token: None,
-        ip: None,
-        talkback_port: None,
-        adopt_port: 443,
-        discovery_port: 10001,
-    };
+    let dev = Device::new("AABBCCDDEEFF", "cam", &G5_PRO);
     let caps = Capabilities::default();
-    assert_eq!(caps.main_codec, "h264");
+    assert_eq!(caps.main_codec, VideoCodec::H264);
     let flags = feature_flags(&dev, &caps);
     assert_eq!(flags["videoCodecs"], json!(["h264"]));
     let hello = hello_payload(&dev, &caps);
     assert_eq!(hello["features"]["videoCodecs"], json!(["h264"]));
 
     let h265_caps = Capabilities {
-        main_codec: "h265",
+        main_codec: VideoCodec::H265,
         ..Capabilities::default()
     };
     let flags = feature_flags(&dev, &h265_caps);
@@ -185,7 +170,7 @@ fn feature_flags_and_video_reply_advertise_h265() {
     let payload = video.video_payload(&HashMap::new(), 100);
     assert_eq!(payload["video"]["videoCodec"], "h264");
     assert_eq!(payload["video"]["video1"]["type"], "h264");
-    video.set_codec("video1", "h265");
+    video.set_codec("video1", VideoCodec::H265);
     // Protect asking for h264 does not change the reply: it reports h265.
     video.apply_video_settings("video1", &json!({"type": "h264"}));
     let payload = video.video_payload(&HashMap::new(), 100);

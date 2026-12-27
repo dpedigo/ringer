@@ -6,7 +6,7 @@
 
 use ringer::camera::{Camera, Capabilities, Event, Recording, SdCard, TalkSink, VideoSource};
 use ringer::protect::tls;
-use ringer::reolink::sd::TimeZone;
+use ringer::reolink::timezone::TimeZone;
 use ringer::Args;
 use serde_json::json;
 use std::path::PathBuf;
@@ -488,6 +488,7 @@ async fn sd_hotplug_sends_feature_flags_update() {
 /// `MSG_STG_MOUNT_INFO_NOTIFY` (21106) on request.
 mod fake_router {
     use ringer::reolink::bus::Frame;
+    use ringer::reolink::le::u32_at as word;
     use std::io;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -510,10 +511,6 @@ mod fake_router {
     pub struct State {
         pub queries: AtomicU64,
         pub mounted: AtomicBool,
-    }
-
-    fn word(b: &[u8], at: usize) -> u32 {
-        u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
     }
 
     async fn read_frame(r: &mut OwnedReadHalf) -> io::Result<Frame> {
@@ -761,7 +758,7 @@ async fn timezone_from_stock_router() {
         common::sandbox::Opts::default(),
         |ctx| async move {
             let (bus, _rx) = common::sandbox::start_bus(&ctx.bus).await;
-            let tz = ringer::reolink::sd::timezone_from_bus(&bus)
+            let tz = ringer::reolink::timezone::from_bus(&bus)
                 .await
                 .expect("MSG_APP_TZ_DST_DEF over the bus");
             assert_eq!(

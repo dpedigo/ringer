@@ -12,7 +12,8 @@
 mod common;
 
 use common::{FakeProtect, FeedGuard};
-use ringer::reolink::streambuf::{self, VideoCodec};
+use ringer::camera::VideoCodec;
+use ringer::reolink::streambuf;
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};

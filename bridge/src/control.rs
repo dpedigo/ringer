@@ -1,6 +1,7 @@
 //! Local HTTP control endpoint for testing: ring the doorbell or fire an
 //! event on the live Protect session.
 
+use crate::camera::ObjectType;
 use crate::protect::events::Events;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -39,8 +40,8 @@ pub async fn serve(port: u16, events: Events) {
                     "409 Conflict",
                     "not a doorbell (use --preset g4doorbell)".into(),
                 ),
-                (_, Some(kind @ ("motion" | "person" | "vehicle" | "animal" | "package"))) => {
-                    let obj = (kind != "motion").then(|| kind.to_string());
+                (_, Some(kind)) if kind == "motion" || ObjectType::from_name(kind).is_some() => {
+                    let obj = ObjectType::from_name(kind);
                     let events = events.clone();
                     tokio::spawn(async move { events.fire(obj).await });
                     ("200 OK", format!("{kind} event started"))

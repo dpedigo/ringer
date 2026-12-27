@@ -41,69 +41,55 @@ use std::time::Duration;
 /// `timeoutMs`.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Protect's SD-card requests other than `ChangeNvrSettings` (which the
-/// session keeps, since it updates the state file). The camera work runs in
-/// a task of its own so the session keeps answering Protect; `reply` sends
-/// the answer when Protect expects one. False when `func` isn't one of them.
-pub fn handle<C: Camera>(
-    cam: &Arc<C>,
-    http: &reqwest::Client,
-    func: &str,
-    p: &Value,
+/// UnmountSDRequest.
+pub fn unmount<C: Camera>(cam: Arc<C>) {
+    tokio::spawn(async move {
+        if let Err(e) = cam.unmount_sd().await {
+            tracing::warn!(err = %e, "unmounting SD card failed");
+        }
+    });
+}
+
+/// InitSDRequest and FormatSDRequest.
+pub fn format<C: Camera>(cam: Arc<C>) {
+    tokio::spawn(async move {
+        if let Err(e) = cam.format_sd().await {
+            tracing::warn!(err = %e, "formatting SD card failed");
+        }
+    });
+}
+
+/// GetEdgeRecordingFiles: `reply` with how many recordings the card has of the
+/// time asked for in `p`, then upload them.
+pub fn send_recordings<C: Camera>(
+    cam: Arc<C>,
+    http: reqwest::Client,
+    p: Value,
     reply: impl FnOnce(Value) + Send + 'static,
-) -> bool {
-    let cam = cam.clone();
-    match func {
-        "ListSDRequest" => reply(match cam.sd_card() {
-            Some(card) => storage_slots(&card),
-            None => json!([]),
-        }),
-        "UnmountSDRequest" => {
-            reply(json!({}));
-            tokio::spawn(async move {
-                if let Err(e) = cam.unmount_sd().await {
-                    tracing::warn!(err = %e, "unmounting SD card failed");
-                }
-            });
+) {
+    let begin = p["beginTimestampMs"].as_u64().unwrap_or(0);
+    let end = p["endTimestampMs"].as_u64().unwrap_or(0);
+    let timeout = p["timeoutMs"]
+        .as_u64()
+        .map_or(UPLOAD_TIMEOUT, Duration::from_millis);
+    tokio::spawn(async move {
+        let files = cam.recordings(begin, end).await.unwrap_or_else(|e| {
+            tracing::warn!(err = %e, "reading SD card recordings failed");
+            Vec::new()
+        });
+        tracing::info!(begin, end, count = files.len(), "GetEdgeRecordingFiles");
+        reply(json!({ "count": files.len() }));
+        if files.is_empty() {
+            return;
         }
-        "InitSDRequest" | "FormatSDRequest" => {
-            reply(json!({}));
-            tokio::spawn(async move {
-                if let Err(e) = cam.format_sd().await {
-                    tracing::warn!(err = %e, "formatting SD card failed");
-                }
-            });
+        let Some(base) = p["baseUploadUrl"].as_str() else {
+            tracing::warn!("GetEdgeRecordingFiles without baseUploadUrl");
+            return;
+        };
+        if let Err(e) = upload_recordings(&http, base, &files, timeout).await {
+            tracing::warn!(err = %e, "SD card upload failed");
         }
-        "GetEdgeRecordingFiles" => {
-            let begin = p["beginTimestampMs"].as_u64().unwrap_or(0);
-            let end = p["endTimestampMs"].as_u64().unwrap_or(0);
-            let base = p["baseUploadUrl"].as_str().map(String::from);
-            let timeout = p["timeoutMs"]
-                .as_u64()
-                .map_or(UPLOAD_TIMEOUT, Duration::from_millis);
-            let http = http.clone();
-            tokio::spawn(async move {
-                let files = cam.recordings(begin, end).await.unwrap_or_else(|e| {
-                    tracing::warn!(err = %e, "reading SD card recordings failed");
-                    Vec::new()
-                });
-                tracing::info!(begin, end, count = files.len(), "GetEdgeRecordingFiles");
-                reply(json!({ "count": files.len() }));
-                if files.is_empty() {
-                    return;
-                }
-                let Some(base) = base else {
-                    tracing::warn!("GetEdgeRecordingFiles without baseUploadUrl");
-                    return;
-                };
-                if let Err(e) = upload_recordings(&http, &base, &files, timeout).await {
-                    tracing::warn!(err = %e, "SD card upload failed");
-                }
-            });
-        }
-        _ => return false,
-    }
-    true
+    });
 }
 
 /// `ListSDRequest` reply for one mounted card.

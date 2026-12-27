@@ -2,6 +2,8 @@
 //! Protect's messages. Protect sends them in parts: a field that is `None` was
 //! not named and stays as the camera has it.
 
+use super::ObjectType;
+
 /// A point on the frame, 0..1000 each way from the top left (y down).
 pub type Point = (f64, f64);
 
@@ -101,8 +103,7 @@ pub struct DetectZone {
     pub area: Polygon,
     /// 0..100, higher = more sensitive.
     pub sensitivity: Option<f64>,
-    /// "person", "vehicle", "animal", "package", ...
-    pub objects: Vec<String>,
+    pub objects: Vec<ObjectType>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

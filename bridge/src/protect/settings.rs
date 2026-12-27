@@ -12,7 +12,7 @@ use crate::camera::settings::{
     Change, Corner, DetectZone, Encoding, Image, IrMode, MotionZone, Overlay, Polygon, Sound,
     StreamEncoding,
 };
-use crate::camera::Camera;
+use crate::camera::{Camera, ObjectType};
 use serde_json::{json, Map, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -75,7 +75,7 @@ impl Settings {
     /// Start the applier for `cam`. Call once, when the camera applies settings.
     /// `objects` are the smart-detect types Protect was told
     /// ([`super::hello::smart_types`]); settings for any other are ignored.
-    pub fn spawn<C: Camera>(&self, cam: Arc<C>, objects: Vec<&'static str>) {
+    pub fn spawn<C: Camera>(&self, cam: Arc<C>, objects: Vec<ObjectType>) {
         let (tx, rx) = mpsc::channel(SETTINGS_QUEUE);
         if self.0.tx.set(tx).is_err() {
             return;
@@ -220,7 +220,7 @@ async fn run<C: Camera>(
     settings: Settings,
     mut rx: mpsc::Receiver<(String, Value)>,
     cam: Arc<C>,
-    objects: Vec<&'static str>,
+    objects: Vec<ObjectType>,
 ) {
     while let Some((func, payload)) = rx.recv().await {
         let mut pending = vec![(func, payload)];
@@ -238,7 +238,7 @@ async fn run<C: Camera>(
             .speaker_volume
             .unwrap_or(SPEAKER_VOLUME);
         for (func, payload) in pending {
-            for c in changes_with_objects(&func, &payload, restore, &objects) {
+            for c in changes(&func, &payload, restore, &objects) {
                 // Retried with Protect's next message (it re-sends at connect).
                 if let Err(e) = cam.apply(c).await {
                     tracing::warn!("{func}: {e:#}");
@@ -249,8 +249,10 @@ async fn run<C: Camera>(
 }
 
 /// The changes one (merged) message asks for. `speaker_restore` is the
-/// speaker volume for "speaker on" without a volume.
-pub fn changes(func: &str, p: &Value, speaker_restore: u8) -> Vec<Change> {
+/// speaker volume for "speaker on" without a volume. `objects` are the types
+/// the camera was advertised with: others in `ChangeSmartDetectSettings` are
+/// dropped, zones left with none are ignored, and no zones left is no change.
+pub fn changes(func: &str, p: &Value, speaker_restore: u8, objects: &[ObjectType]) -> Vec<Change> {
     match func {
         "ChangeIspSettings" => [
             image(p).map(Change::Image),
@@ -271,36 +273,18 @@ pub fn changes(func: &str, p: &Value, speaker_restore: u8) -> Vec<Change> {
             .into_iter()
             .collect(),
         "ChangeSmartDetectSettings" => {
-            let (zones, exclude) = detect_zones(p);
+            let (mut zones, exclude) = detect_zones(p);
+            zones.retain_mut(|z| {
+                z.objects.retain(|o| objects.contains(o));
+                !z.objects.is_empty()
+            });
+            if zones.is_empty() {
+                return Vec::new();
+            }
             vec![Change::DetectZones { zones, exclude }]
         }
         _ => Vec::new(),
     }
-}
-
-/// Like [`changes`], with the camera's advertised object types: object types
-/// in `ChangeSmartDetectSettings` that the camera wasn't advertised for are
-/// dropped, and zones left with none are ignored. A message with no
-/// advertised types left produces no change.
-pub fn changes_with_objects(
-    func: &str,
-    p: &Value,
-    speaker_restore: u8,
-    objects: &[&'static str],
-) -> Vec<Change> {
-    let mut out = changes(func, p, speaker_restore);
-    if func == "ChangeSmartDetectSettings" {
-        for c in &mut out {
-            if let Change::DetectZones { zones, .. } = c {
-                for z in zones.iter_mut() {
-                    z.objects.retain(|o| objects.iter().any(|t| *t == o));
-                }
-                zones.retain(|z| !z.objects.is_empty());
-            }
-        }
-        out.retain(|c| !matches!(c, Change::DetectZones { zones, .. } if zones.is_empty()));
-    }
-    out
 }
 
 /// 0/1 or a bool, as a bool.
@@ -473,12 +457,10 @@ pub fn detect_zones(p: &Value) -> (Vec<DetectZone>, Vec<Polygon>) {
             sensitivity: z["sensitivity"].as_f64(),
             objects: z["objectTypes"]
                 .as_array()
-                .map(|t| {
-                    t.iter()
-                        .filter_map(|t| t.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
+                .into_iter()
+                .flatten()
+                .filter_map(|t| ObjectType::from_name(t.as_str()?))
+                .collect(),
         })
         .collect();
     let ex = zones(p, "excludeZones")
@@ -571,7 +553,7 @@ mod tests {
         let p = json!({"masks":{"0":null},"aeMode":"auto","irLedMode":"auto","irLedLevel":215,
             "wdr":1,"brightness":50,"contrast":50,"hue":50,"saturation":50,"sharpness":50,
             "denoise":50,"mirror":0,"flip":0});
-        let c = changes("ChangeIspSettings", &p, 100);
+        let c = changes("ChangeIspSettings", &p, 100, &ObjectType::ALL);
         assert_eq!(
             c,
             vec![
@@ -588,7 +570,13 @@ mod tests {
                 Change::PrivacyMasks(vec![]),
             ]
         );
-        assert!(changes("ChangeIspSettings", &json!({"wdr":1}), 100).is_empty());
+        assert!(changes(
+            "ChangeIspSettings",
+            &json!({"wdr":1}),
+            100,
+            &ObjectType::ALL
+        )
+        .is_empty());
         assert_eq!(
             image(&json!({"irLedMode":"autoFilterOnly"})).unwrap().ir,
             Some(IrMode::FilterOnly)
@@ -708,7 +696,7 @@ mod tests {
             &json!({"zones":{"1":{"coord":[0,0,9,0,9,9],"sensitivity":50,
             "objectTypes":["person"]}},"excludeZones":{}}),
         );
-        assert_eq!(z[0].objects, ["person"]);
+        assert_eq!(z[0].objects, [ObjectType::Person]);
         assert!(ex.is_empty());
     }
 
@@ -719,11 +707,11 @@ mod tests {
                 "1":{"coord":[0,0,9,0,9,9],"sensitivity":50,"objectTypes":["person","animal"]},
                 "2":{"coord":[0,0,9,0,9,9],"sensitivity":70,"objectTypes":["vehicle"]}},
             "excludeZones":{}});
-        let c = changes_with_objects("ChangeSmartDetectSettings", &p, 100, &["person"]);
+        let c = changes("ChangeSmartDetectSettings", &p, 100, &[ObjectType::Person]);
         match &c[..] {
             [Change::DetectZones { zones, .. }] => {
                 assert_eq!(zones.len(), 1);
-                assert_eq!(zones[0].objects, ["person"]);
+                assert_eq!(zones[0].objects, [ObjectType::Person]);
             }
             other => panic!("unexpected changes: {other:?}"),
         }
@@ -731,11 +719,11 @@ mod tests {
             "zones":{"1":{"coord":[0,0,9,0,9,9],"sensitivity":50,
                 "objectTypes":["animal","package"]}},
             "excludeZones":{}});
-        assert!(changes_with_objects(
+        assert!(changes(
             "ChangeSmartDetectSettings",
             &only_unadvertised,
             100,
-            &["person"]
+            &[ObjectType::Person]
         )
         .is_empty());
     }

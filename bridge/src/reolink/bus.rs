@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::le;
 use super::sd::MSG_STG_MOUNT_INFO_NOTIFY;
-use crate::camera::{BBox, Event};
+use crate::camera::{BBox, Event, ObjectType};
 
 const MAGIC: u32 = 0xa5f32c6d;
 /// Our module id: a slot no stock process uses.
@@ -75,11 +75,11 @@ const WANT: [u32; 5] = [
 
 /// Each object type's bit in the AI state, and where its 256-byte buffer is in
 /// `MSG_ENC_AI_STAT_MODIFY`. Faces (bit 20, @784) aren't sent to Protect.
-const AI_TYPES: [(&str, u32, usize); 4] = [
-    ("person", 18, 16),
-    ("vehicle", 19, 272),
-    ("animal", 22, 528),
-    ("package", 24, 1040),
+const AI_TYPES: [(ObjectType, u32, usize); 4] = [
+    (ObjectType::Person, 18, 16),
+    (ObjectType::Vehicle, 19, 272),
+    (ObjectType::Animal, 22, 528),
+    (ObjectType::Package, 24, 1040),
 ];
 /// Layout of one AI buffer (device's `FUN_000279f0`/`FUN_0002b620`): u16
 /// source width @0, u16 source height @2, u32 count @24, up to 16 records of
@@ -116,7 +116,7 @@ fn parse_ai_buffer(buf: &[u8]) -> Vec<BBox> {
 }
 
 /// The boxes in an `MSG_ENC_AI_STAT_MODIFY` payload, per Protect type.
-fn parse_ai_boxes(data: &[u8]) -> Vec<(&'static str, BBox)> {
+fn parse_ai_boxes(data: &[u8]) -> Vec<(ObjectType, BBox)> {
     let mut out = Vec::new();
     for (obj, _, offset) in AI_TYPES {
         let Some(buf) = data.get(offset..offset + AI_BUFFER_LEN) else {
@@ -276,7 +276,7 @@ fn cbw_night(data: &[u8]) -> Option<bool> {
 }
 
 /// Protect object types on/off from an AI state word.
-fn ai_objects(state: u32) -> Vec<(&'static str, bool)> {
+fn ai_objects(state: u32) -> Vec<(ObjectType, bool)> {
     AI_TYPES
         .iter()
         .map(|(obj, bit, _)| (*obj, state & (1 << bit) != 0))
@@ -545,8 +545,8 @@ struct Detections {
     bus: Bus,
     events: UnboundedSender<Event>,
     motion: bool,
-    objects: Vec<(&'static str, bool)>,
-    boxes: Vec<(&'static str, BBox)>,
+    objects: Vec<(ObjectType, bool)>,
+    boxes: Vec<(ObjectType, BBox)>,
     ringing: bool,
 }
 
@@ -789,10 +789,10 @@ mod tests {
         assert_eq!(
             ai_objects(1 << 18),
             vec![
-                ("person", true),
-                ("vehicle", false),
-                ("animal", false),
-                ("package", false)
+                (ObjectType::Person, true),
+                (ObjectType::Vehicle, false),
+                (ObjectType::Animal, false),
+                (ObjectType::Package, false)
             ]
         );
     }
@@ -887,7 +887,7 @@ mod tests {
             parse_ai_boxes(&d),
             vec![
                 (
-                    "person",
+                    ObjectType::Person,
                     BBox {
                         x: 0.1,
                         y: 0.1,
@@ -896,7 +896,7 @@ mod tests {
                     }
                 ),
                 (
-                    "vehicle",
+                    ObjectType::Vehicle,
                     BBox {
                         x: 0.4,
                         y: 0.4,
@@ -905,7 +905,7 @@ mod tests {
                     }
                 ),
                 (
-                    "animal",
+                    ObjectType::Animal,
                     BBox {
                         x: 0.2,
                         y: 0.1,
@@ -914,7 +914,7 @@ mod tests {
                     }
                 ),
                 (
-                    "package",
+                    ObjectType::Package,
                     BBox {
                         x: 0.25,
                         y: 0.25,
@@ -956,7 +956,7 @@ mod tests {
                 motion: false,
                 objects: ai_objects(1 << 18),
                 boxes: vec![(
-                    "person",
+                    ObjectType::Person,
                     BBox {
                         x: 0.1,
                         y: 0.2,

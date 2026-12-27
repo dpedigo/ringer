@@ -14,12 +14,12 @@
 //! own. The console address from `hosts` is saved in the state file, so
 //! `--host` is needed only to adopt with a token.
 
-use super::hello::{console_addr, CONSOLE_PORT};
+use super::hello::{console_addr, Device, CONSOLE_PORT};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
@@ -34,35 +34,13 @@ const DISCOVERY_GROUP: Ipv4Addr = Ipv4Addr::new(233, 89, 188, 1);
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 64 * 1024;
 
-/// What we tell Protect about ourselves in discovery and adoption replies.
-#[derive(Clone, Debug)]
-pub struct Identity {
-    /// 12 upper-case hex digits, no separators.
-    pub mac: String,
-    /// The address to advertise; None: our address toward whoever asks.
-    pub ip: Option<Ipv4Addr>,
-    pub name: String,
-    pub model: String,
-    pub platform: String,
-    pub fw_version: String,
-    pub sysid: u16,
-    /// Where the adoption endpoint listens: [`ADOPT_PORT`], except in tests.
-    pub adopt_port: u16,
-}
-
-impl Identity {
-    fn mac_bytes(&self) -> Result<[u8; 6]> {
-        anyhow::ensure!(self.mac.len() == 12, "MAC must be 12 hex digits");
-        let mut out = [0u8; 6];
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&self.mac[2 * i..2 * i + 2], 16).context("MAC is not hex")?;
-        }
-        Ok(out)
-    }
-
-    fn sysid_hex(&self) -> String {
-        format!("0x{:04x}", self.sysid)
-    }
+/// `dev`'s MAC, which is 12 hex digits.
+fn mac_bytes(dev: &Device) -> Result<[u8; 6]> {
+    let mac = u64::from_str_radix(&dev.mac, 16).context("MAC is not hex")?;
+    let [0, 0, out @ ..] = mac.to_be_bytes() else {
+        anyhow::bail!("MAC must be 12 hex digits");
+    };
+    Ok(out)
 }
 
 /// The console's answer to Adopt: what the camera connects with.
@@ -90,10 +68,30 @@ impl Drop for Listener {
 }
 
 impl Listener {
-    /// Bind UDP `discovery_port` ([`DISCOVERY_PORT`]) and the adoption port,
-    /// and start answering.
-    pub async fn start(id: Identity, discovery_port: u16, pem: &[u8]) -> Result<Listener> {
-        id.mac_bytes()?;
+    /// Answer discovery and the adoption request as `dev`, on its ports.
+    /// Retries the bind while they are in use (a bridge that is restarting,
+    /// its old process not yet gone).
+    pub async fn start(dev: &Device, pem: &[u8]) -> Result<Listener> {
+        let in_use = |e: &anyhow::Error| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse)
+        };
+        let mut tries = 0;
+        loop {
+            match Self::bind(dev.clone(), pem).await {
+                Err(e) if tries < 15 && in_use(&e) => {
+                    tries += 1;
+                    tracing::warn!("{e:#}; retrying in 2 s");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    async fn bind(dev: Device, pem: &[u8]) -> Result<Listener> {
+        mac_bytes(&dev)?;
+        let discovery_port = dev.discovery_port;
         let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, discovery_port))
             .await
             .with_context(|| format!("binding discovery UDP {discovery_port}"))?;
@@ -101,7 +99,7 @@ impl Listener {
         if let Err(e) = udp.join_multicast_v4(DISCOVERY_GROUP, Ipv4Addr::UNSPECIFIED) {
             tracing::debug!("discovery multicast join failed (broadcast still works): {e}");
         }
-        let port = id.adopt_port;
+        let port = dev.adopt_port;
         let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
             .await
             .with_context(|| {
@@ -113,8 +111,8 @@ impl Listener {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_tls(pem)?));
         let (tx, rx) = mpsc::channel(4);
         let started = Instant::now();
-        let disc = tokio::spawn(discovery(udp, discovery_port, id.clone(), started));
-        let http = tokio::spawn(serve(tcp, acceptor, id, tx));
+        let disc = tokio::spawn(discovery(udp, dev.clone(), started));
+        let http = tokio::spawn(serve(tcp, acceptor, dev, tx));
         Ok(Listener {
             rx,
             tasks: [disc, http],
@@ -146,8 +144,11 @@ fn server_tls(pem: &[u8]) -> Result<rustls::ServerConfig> {
         .context("adoption endpoint certificate")
 }
 
-async fn discovery(sock: UdpSocket, port: u16, id: Identity, started: Instant) {
-    tracing::info!(port, "discovery: answering Protect's scans");
+async fn discovery(sock: UdpSocket, id: Device, started: Instant) {
+    tracing::info!(
+        port = id.discovery_port,
+        "discovery: answering Protect's scans"
+    );
     let mut buf = [0u8; 1500];
     loop {
         let (n, from) = match sock.recv_from(&mut buf).await {
@@ -190,15 +191,15 @@ fn tlv(out: &mut Vec<u8>, id: u8, data: &[u8]) {
 
 /// The answer to a scan: header (version 1, command 0, payload length) then
 /// TLVs (1-byte id, 2-byte big-endian length, value).
-fn discovery_reply(id: &Identity, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>> {
-    let mac = id.mac_bytes()?;
+fn discovery_reply(id: &Device, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>> {
+    let mac = mac_bytes(id)?;
     let mut p = Vec::with_capacity(160);
     let mut mac_ip = mac.to_vec();
     mac_ip.extend_from_slice(&ip.octets());
     tlv(&mut p, 47, &mac_ip); // PRIMARY_ADDRESS: MAC + IPv4
     tlv(&mut p, 1, &mac); // HWADDR
     tlv(&mut p, 11, id.name.as_bytes()); // HOSTNAME
-    tlv(&mut p, 12, id.platform.as_bytes()); // PLATFORM
+    tlv(&mut p, 12, id.model.platform.as_bytes()); // PLATFORM
     tlv(&mut p, 14, &[1]); // WMODE: wired
     tlv(&mut p, 13, b""); // ESSID
     tlv(&mut p, 3, id.fw_version.as_bytes()); // FWVERSION
@@ -207,7 +208,7 @@ fn discovery_reply(id: &Identity, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>
     let mut web = 1u16.to_be_bytes().to_vec(); // WEBUI: HTTPS (1), port
     web.extend_from_slice(&id.adopt_port.to_be_bytes());
     tlv(&mut p, 15, &web);
-    tlv(&mut p, 16, &id.sysid.to_le_bytes()); // SYSTEM_ID, little-endian
+    tlv(&mut p, 16, &id.model.sysid.to_le_bytes()); // SYSTEM_ID, little-endian
     tlv(&mut p, 44, &[1]); // DEVICE_DEFAULT_CREDENTIALS: not adopted
     let mut out = vec![1, 0];
     out.extend_from_slice(&(p.len() as u16).to_be_bytes());
@@ -218,7 +219,7 @@ fn discovery_reply(id: &Identity, ip: Ipv4Addr, uptime_s: u32) -> Result<Vec<u8>
 async fn serve(
     tcp: TcpListener,
     acceptor: tokio_rustls::TlsAcceptor,
-    id: Identity,
+    id: Device,
     tx: mpsc::Sender<Adoption>,
 ) {
     tracing::info!(
@@ -239,7 +240,7 @@ async fn serve(
             Ok(std::net::IpAddr::V4(v4)) => Some(v4),
             _ => None,
         };
-        let id = Arc::new(Identity {
+        let id = Arc::new(Device {
             ip: id.ip.or(local),
             ..(*id).clone()
         });
@@ -260,7 +261,7 @@ async fn serve(
 async fn connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     s: &mut S,
     peer: SocketAddr,
-    id: &Identity,
+    id: &Device,
     tx: &mpsc::Sender<Adoption>,
 ) -> Result<()> {
     let (method, path, body) = read_request(s).await?;
@@ -329,7 +330,7 @@ fn route(
     method: &str,
     path: &str,
     body: &[u8],
-    id: &Identity,
+    id: &Device,
 ) -> (&'static str, Option<Value>, Option<Adoption>) {
     let path = path.split('?').next().unwrap_or("");
     match (method, path) {
@@ -337,9 +338,9 @@ fn route(
             Some((a, hostport)) => {
                 let reply = json!({
                     "mac": id.mac,
-                    "model": id.model,
+                    "model": id.model.name,
                     "firmwareVersion": id.fw_version,
-                    "sysid": id.sysid_hex(),
+                    "sysid": id.model.sysid_hex(),
                     "token": a.token,
                     "hosts": [hostport],
                     "services": { "https": id.adopt_port, "wss": CONSOLE_PORT },
@@ -363,9 +364,9 @@ fn route(
                 "status": "ok",
                 "mac": id.mac,
                 "host": id.ip.unwrap_or(Ipv4Addr::UNSPECIFIED).to_string(),
-                "model": id.model,
+                "model": id.model.name,
                 "firmwareVersion": id.fw_version,
-                "sysid": id.sysid_hex(),
+                "sysid": id.model.sysid_hex(),
             })),
             None,
         ),
@@ -400,19 +401,11 @@ fn parse_manage(body: &[u8]) -> Option<(Adoption, String)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::hello;
     use super::*;
 
-    fn id() -> Identity {
-        Identity {
-            mac: "AABBCCDDEE02".into(),
-            ip: None,
-            name: "ringer".into(),
-            model: "UVC G4 Doorbell".into(),
-            platform: "s5l".into(),
-            fw_version: "5.5.51".into(),
-            sysid: 0xa571,
-            adopt_port: ADOPT_PORT,
-        }
+    fn id() -> Device {
+        Device::new("AABBCCDDEE02", "ringer", &hello::G4_DOORBELL)
     }
 
     /// TLV ids in order, with their values.

@@ -21,6 +21,7 @@
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,7 +42,9 @@ pub mod sysinfo;
 
 use camera::Camera;
 use generic::Generic;
-use protect::{adopt, events, hello, session, tls};
+use protect::hello::{self, Model};
+use protect::state::State;
+use protect::{adopt, events, session, tls};
 use reolink::{store, Device};
 
 /// The name Protect sees when neither --name nor the camera supplies one.
@@ -125,7 +128,7 @@ pub struct Args {
     /// IPv4 address reported to Protect. Default: this machine's address on
     /// the route to the console.
     #[arg(short = 'i', long)]
-    pub ip: Option<String>,
+    pub ip: Option<Ipv4Addr>,
     /// Model to present as: g5pro (UVC G5 Pro camera) or g4doorbell (UVC G4
     /// Doorbell: ring button, speaker for two-way talk, package detection).
     /// Sets the model, sysid, platform and firmware below. Default:
@@ -178,101 +181,43 @@ pub struct Args {
     pub log: Option<String>,
 }
 
-struct Preset {
-    model: &'static str,
-    sysid: &'static str,
-    platform: &'static str,
-    fw_version: &'static str,
-    fw_build: &'static str,
-    doorbell: bool,
-}
-
-/// Resolve the preset, or choose it from the camera.
-/// Values: sysid/platform from Protect 7.4.114's service.js; G4 Doorbell
-/// firmware from a real G4 Doorbell as Protect's database lists it.
-fn resolve_preset(a: &Args) -> Result<Preset> {
-    let preset = match &a.preset {
-        Some(p) => {
-            tracing::info!(preset = %p, "preset: --preset");
-            p.clone()
-        }
-        None => {
-            let (p, why) = if a.reolink_bus.is_some() && store::dvr_is_doorbell() {
-                (
-                    "g4doorbell",
-                    "the camera's /mnt/app/dvr.xml has support_doorbell=\"1\"",
-                )
-            } else if a.reolink_bus.is_some() {
-                (
-                    "g5pro",
-                    "the camera's /mnt/app/dvr.xml has no support_doorbell=\"1\"",
-                )
-            } else {
-                ("g5pro", "test pattern (no --reolink-bus)")
-            };
-            tracing::info!(preset = p, why, "preset chosen");
-            p.to_string()
-        }
+/// The model to present as: --preset, else chosen from the camera.
+fn resolve_model(a: &Args) -> Result<&'static Model> {
+    let (preset, why) = match &a.preset {
+        Some(p) => (p.as_str(), "--preset"),
+        None if a.reolink_bus.is_none() => ("g5pro", "test pattern (no --reolink-bus)"),
+        None if store::dvr_is_doorbell() => (
+            "g4doorbell",
+            "the camera's /mnt/app/dvr.xml has support_doorbell=\"1\"",
+        ),
+        None => (
+            "g5pro",
+            "the camera's /mnt/app/dvr.xml has no support_doorbell=\"1\"",
+        ),
     };
-    let (model, sysid, platform, fw, build, doorbell) = match preset.as_str() {
-        "g5pro" => (
-            "UVC G5 Pro",
-            "0xa598",
-            "sav837gw",
-            "5.5.51",
-            "5.5.51",
-            false,
-        ),
-        "g4doorbell" => (
-            "UVC G4 Doorbell",
-            "0xa571",
-            "s5l",
-            "5.5.51",
-            "68d06d8.261110.615",
-            true,
-        ),
+    tracing::info!(preset, why, "preset chosen");
+    match preset {
+        "g5pro" => Ok(&hello::G5_PRO),
+        "g4doorbell" => Ok(&hello::G4_DOORBELL),
         other => anyhow::bail!("unknown --preset {other} (g5pro, g4doorbell)"),
-    };
-    Ok(Preset {
-        model,
-        sysid,
-        platform,
-        fw_version: fw,
-        fw_build: build,
-        doorbell,
-    })
+    }
 }
 
 /// Options resolved once for the running bridge: identity, paths, and the
 /// camera backend to use.
 #[derive(Debug, Clone)]
 pub struct Bridge {
-    pub mac: String,
-    pub host: Option<String>,
-    pub token: Option<String>,
-    pub ip: Option<String>,
-    pub name: String,
-    pub model: String,
-    pub sysid: String,
-    pub platform: String,
-    pub fw_version: String,
-    pub fw_build: String,
-    pub doorbell: bool,
+    /// Who the camera is to Protect.
+    pub dev: hello::Device,
     pub state_path: String,
     pub cert_path: String,
     pub control_port: Option<u16>,
-    pub talkback_port: Option<u16>,
     pub reolink_bus: Option<String>,
     pub ctl_socket: Option<String>,
     pub stationary_secs: u64,
     pub opus_complexity: i32,
     pub wifi: Option<reolink::wifi::Credentials>,
     pub pending_upgrade: Option<reolink::recovery::PendingUpgrade>,
-    /// Where the adoption endpoint listens. Protect only ever calls 443, so
-    /// this is not a flag; a test's fake Protect sets another.
-    pub adopt_port: u16,
-    /// Where discovery listens; as `adopt_port`, for tests.
-    pub discovery_port: u16,
     name_from_camera: bool,
 }
 
@@ -284,22 +229,22 @@ impl Bridge {
         file: config::FileSettings,
         pending_upgrade: Option<reolink::recovery::PendingUpgrade>,
     ) -> Result<Bridge> {
-        let pinned = args
-            .state
-            .as_deref()
-            .and_then(|p| session::State::load(p).mac);
+        let pinned = args.state.as_deref().and_then(|p| State::load(p).mac);
         let mac = resolve_mac(&args, pinned.as_deref())?;
-        let preset = resolve_preset(&args)?;
-        let (name, name_from_camera) = match args.name {
-            Some(n) => (n, false),
-            None => (DEFAULT_NAME.to_string(), true),
+        let model = resolve_model(&args)?;
+        let dev = hello::Device {
+            host: args.host,
+            token: args.token,
+            ip: args.ip,
+            talkback_port: args.talkback_port,
+            ..hello::Device::new(&mac, args.name.as_deref().unwrap_or(DEFAULT_NAME), model)
         };
         let state_path = args
             .state
             .unwrap_or_else(|| default_path(&mac, file.dir.as_deref(), "json"));
         // On a camera, pin the MAC with the adoption it belongs to: later
         // starts use it without reading the network.
-        let mut state = session::State::load(&state_path);
+        let mut state = State::load(&state_path);
         if args.reolink_bus.is_some() && state.mac.as_deref() != Some(mac.as_str()) {
             state.mac = Some(mac.clone());
             state.save();
@@ -319,50 +264,18 @@ impl Bridge {
             }
         };
         Ok(Bridge {
-            mac,
-            host: args.host,
-            token: args.token,
-            ip: args.ip,
-            name,
-            model: preset.model.to_string(),
-            sysid: preset.sysid.to_string(),
-            platform: preset.platform.to_string(),
-            fw_version: preset.fw_version.to_string(),
-            fw_build: preset.fw_build.to_string(),
-            doorbell: preset.doorbell,
+            dev,
             state_path,
             cert_path,
             control_port: args.control_port,
-            talkback_port: args.talkback_port,
             reolink_bus: args.reolink_bus,
             ctl_socket: args.ctl_socket,
             stationary_secs: args.stationary_secs,
             opus_complexity: args.opus_complexity,
             wifi,
             pending_upgrade,
-            adopt_port: adopt::ADOPT_PORT,
-            discovery_port: adopt::DISCOVERY_PORT,
-            name_from_camera,
+            name_from_camera: args.name.is_none(),
         })
-    }
-}
-
-fn device(b: &Bridge) -> hello::Device {
-    hello::Device {
-        mac: b.mac.clone(),
-        name: b.name.clone(),
-        model: b.model.clone(),
-        sysid: b.sysid.clone(),
-        platform: b.platform.clone(),
-        fw_version: b.fw_version.clone(),
-        fw_build: b.fw_build.clone(),
-        doorbell: b.doorbell,
-        host: b.host.clone(),
-        token: b.token.clone(),
-        ip: b.ip.clone(),
-        talkback_port: b.talkback_port,
-        adopt_port: b.adopt_port,
-        discovery_port: b.discovery_port,
     }
 }
 
@@ -420,7 +333,7 @@ fn load_or_create_cert(cert_path: &str, state_path: &str) -> Result<Vec<u8>> {
     match std::fs::read(cert_path) {
         Ok(pem) => Ok(pem),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if session::State::load(state_path).adopted {
+            if State::load(state_path).adopted {
                 anyhow::bail!(
                     "certificate {cert_path} is missing, but {state_path} says the camera is adopted: \
                      Protect pinned the old certificate, and a new one means removing the camera \
@@ -457,7 +370,7 @@ pub async fn start(mut bridge: Bridge) -> Result<()> {
         return run(bridge, cam).await;
     }
     tracing::info!("backend: test pattern (no reolink_bus)");
-    let cam = Generic::new(&bridge.mac);
+    let cam = Generic::new(&bridge.dev.mac);
     run(bridge, cam).await
 }
 
@@ -483,8 +396,8 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
     let caps = cam.capabilities();
     let stationary =
         (bridge.stationary_secs > 0).then(|| Duration::from_secs(bridge.stationary_secs));
-    let objects = hello::smart_types(bridge.doorbell, &caps);
-    let events = events::Events::new(bridge.doorbell, objects.clone());
+    let objects = hello::smart_types(bridge.dev.model.doorbell, &caps);
+    let events = events::Events::new(bridge.dev.model.doorbell, objects.clone());
     let settings = protect::settings::Settings::default();
     let talkback = protect::talkback::Talkback::default();
     // Unbounded but can't build up: `run` never awaits anything but the next
@@ -504,47 +417,19 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
         settings.spawn(cam.clone(), objects);
     }
 
-    // The name is needed before discovery and the hello are built; ask the
-    // camera only when --name wasn't given. Fall back to Ringer when the
-    // camera has no name (or for the test pattern).
+    // Needed before discovery and the hello are built.
     if bridge.name_from_camera {
-        if bridge.reolink_bus.is_some() {
-            let from_cam = cam.camera_name().await;
-            match from_cam
-                .map(|n| n.trim().to_string())
-                .filter(|n| !n.is_empty())
-            {
-                Some(n) => {
-                    tracing::info!(name = %n, "name: camera DEV_NAME");
-                    bridge.name = n;
-                }
-                None => {
-                    tracing::info!(
-                        name = DEFAULT_NAME,
-                        source = "camera DEV_NAME empty or unavailable",
-                        "name chosen"
-                    );
-                }
-            }
-        } else {
-            tracing::info!(
-                name = DEFAULT_NAME,
-                source = "test pattern (no --reolink-bus)",
-                "name chosen"
-            );
+        if let Some(name) = cam.camera_name().await.filter(|n| !n.trim().is_empty()) {
+            bridge.dev.name = name.trim().to_string();
         }
-    } else {
-        tracing::info!(name = %bridge.name, "name: --name");
     }
+    tracing::info!(name = %bridge.dev.name, from_option = !bridge.name_from_camera, "name");
 
     // Events fired by hand, for testing.
     if let Some(port) = bridge.control_port {
         tokio::spawn(control::serve(port, events.clone()));
     }
 
-    let base_dev = device(&bridge);
-    // Reconnect loop: the controller cycles the session; just rejoin. The
-    // state file is re-read each time (a faked firmware update changes it).
     let shared = session::Shared {
         cam,
         pem,
@@ -555,67 +440,70 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
         talkback,
         snapshots: Arc::new(tokio::sync::Semaphore::new(4)),
     };
-    let run = async move {
-        // Discovery + adoption endpoint, while not adopted and no --token.
-        let mut listener: Option<adopt::Listener> = None;
-        let mut adoption: Option<adopt::Adoption> = None;
-        loop {
-            let mut state = session::State::load(&state_path);
-            let mut dev = base_dev.clone();
-            if let Some(v) = &state.fw_version {
-                dev.fw_version = v.clone();
-                dev.fw_build = v.clone();
-            }
-            if dev.host.is_none() {
-                dev.host = state.host.clone();
-            }
-            if state.adopted {
-                listener = None; // adopted: stop answering discovery
-            } else if dev.token.is_none() {
-                let l = match &mut listener {
-                    Some(l) => l,
-                    None => listener.insert(session::start_listener(&dev, &shared.pem).await?),
-                };
-                // A newer Adopt replaces the one we're retrying with.
-                if let Some(a) = l.latest() {
-                    adoption = Some(a);
-                }
-                if adoption.is_none() {
-                    tracing::info!(
-                        "not adopted: find the camera in Protect's device list and click Adopt"
-                    );
-                    adoption = Some(l.next().await?);
-                }
-                let a = adoption.clone().context("adoption")?;
-                if base_dev.host.is_none() && state.host.as_deref() != Some(a.host.as_str()) {
-                    state.host = Some(a.host.clone());
-                    state.save();
-                }
-                if base_dev.host.is_none() {
-                    dev.host = Some(a.host);
-                }
-                dev.token = Some(a.token);
-            }
-            anyhow::ensure!(
-                dev.host.is_some(),
-                "no console address: pass --host, or remove the state file and adopt again"
-            );
-            let r = session::session(&shared, &dev, &mut state, &mut listener).await;
-            match r {
-                Ok(_) => tracing::info!("session ended; reconnecting in 5s"),
-                Err(e) => tracing::warn!("session error: {e:#}; reconnecting in 5s"),
-            }
-            tokio::time::sleep(Duration::from_secs(5)).await;
-        }
-    };
     // Ctrl-C / SIGTERM: close the Protect session cleanly (no "connection
     // reset without closing handshake" in ds), then exit; ffmpeg children are
     // killed on drop.
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        r = run => r,
+        r = serve_protect(&shared, &bridge.dev, &state_path) => r,
         _ = tokio::signal::ctrl_c() => { events.close_session().await; Ok(()) }
         _ = term.recv() => { events.close_session().await; Ok(()) }
+    }
+}
+
+/// Adopt, and keep a session with Protect: it cycles the session; just rejoin.
+/// The state file is re-read each time (a faked firmware update changes it).
+async fn serve_protect<C: Camera>(
+    shared: &session::Shared<C>,
+    base: &hello::Device,
+    state_path: &str,
+) -> Result<()> {
+    // Discovery + adoption endpoint, while not adopted and no --token.
+    let mut listener: Option<adopt::Listener> = None;
+    let mut adoption: Option<adopt::Adoption> = None;
+    loop {
+        let mut state = State::load(state_path);
+        let mut dev = base.clone();
+        if let Some(v) = &state.fw_version {
+            dev.fw_version = v.clone();
+            dev.fw_build = v.clone();
+        }
+        if state.adopted {
+            listener = None; // adopted: stop answering discovery
+        } else if dev.token.is_none() {
+            let l = match &mut listener {
+                Some(l) => l,
+                None => listener.insert(adopt::Listener::start(&dev, &shared.pem).await?),
+            };
+            // A newer Adopt replaces the one we're retrying with.
+            if let Some(a) = l.latest() {
+                adoption = Some(a);
+            }
+            let a = match &adoption {
+                Some(a) => a,
+                None => {
+                    tracing::info!(
+                        "not adopted: find the camera in Protect's device list and click Adopt"
+                    );
+                    adoption.insert(l.next().await?)
+                }
+            };
+            dev.token = Some(a.token.clone());
+            if dev.host.is_none() && state.host.as_ref() != Some(&a.host) {
+                state.host = Some(a.host.clone());
+                state.save();
+            }
+        }
+        dev.host = dev.host.or_else(|| state.host.clone());
+        anyhow::ensure!(
+            dev.host.is_some(),
+            "no console address: pass --host, or remove the state file and adopt again"
+        );
+        match session::session(shared, &dev, &mut state, &mut listener).await {
+            Ok(()) => tracing::info!("session ended; reconnecting in 5s"),
+            Err(e) => tracing::warn!("session error: {e:#}; reconnecting in 5s"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -648,7 +536,8 @@ mod tests {
     #[tokio::test]
     async fn start_rejects_options_without_bus() {
         use clap::Parser;
-        let state = std::env::temp_dir().join(format!("ringer-nobus-{}.json", std::process::id()));
+        let dir = crate::fsutil::TestDir::new("nobus");
+        let state = dir.join("state.json");
         let state = state.to_str().unwrap();
         let base = [
             "ringer",
@@ -670,7 +559,6 @@ mod tests {
         bridge.reolink_bus = None;
         let e = super::start(bridge).await.unwrap_err().to_string();
         assert!(e.contains("--ctl-socket requires --reolink-bus"), "{e}");
-        let _ = std::fs::remove_file(state);
     }
 
     #[test]
@@ -705,15 +593,7 @@ mod tests {
 
     #[test]
     fn cert_is_created_on_first_start_and_refused_once_adopted() {
-        let dir = std::env::temp_dir().join(format!(
-            "ringer-cert-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::fsutil::TestDir::new("cert");
         let cert = dir.join("ringer-AABBCCDDEEFF.pem");
         let state = dir.join("state.json");
         let (c, s) = (cert.to_str().unwrap(), state.to_str().unwrap());
@@ -738,6 +618,5 @@ mod tests {
         assert!(e.contains("pinned"), "{e}");
         assert!(e.contains("adopting it again"), "{e}");
         assert!(!cert.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

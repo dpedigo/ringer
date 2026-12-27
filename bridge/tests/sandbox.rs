@@ -13,7 +13,7 @@ mod common;
 use common::api::{self, Client};
 use common::sandbox::{next_event, start_bus, wait_for, Opts};
 use common::{FakeProtect, MAC, STEP, TOKEN};
-use ringer::camera::{Camera, Event};
+use ringer::camera::{Camera, Event, ObjectType};
 use ringer::protect::{settings as ps, tls as protect_tls};
 use ringer::reolink::bus::Bus;
 use ringer::reolink::settings::{apply, cam_mask_rects, Applied};
@@ -28,7 +28,7 @@ use std::time::Duration;
 /// One Protect message, applied as the bridge applies it.
 async fn apply_msg(bus: &Bus, func: &str, p: &Value) -> anyhow::Result<Applied> {
     let mut out = Applied::default();
-    for ch in ps::changes(func, p, 100) {
+    for ch in ps::changes(func, p, 100, &ObjectType::ALL) {
         let r = apply(bus, &ch).await?;
         out.set.extend(r.set);
         out.failed.extend(r.failed);
@@ -149,7 +149,7 @@ fn assert_read_back(got: &HashMap<&'static str, Value>) {
 }
 
 /// A tracing writer that keeps the formatted log in memory, for checking what
-/// the bridge's bus logger writes.
+/// the bridge logs of the bus.
 #[derive(Clone)]
 struct LogWriter(Arc<Mutex<Vec<u8>>>);
 
@@ -170,13 +170,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
     }
 }
 
-fn all_false() -> Vec<(&'static str, bool)> {
-    vec![
-        ("person", false),
-        ("vehicle", false),
-        ("animal", false),
-        ("package", false),
-    ]
+/// The state of every object type: only `on` detected.
+fn only(on: Option<ObjectType>) -> Vec<(ObjectType, bool)> {
+    ObjectType::ALL.map(|o| (o, Some(o) == on)).to_vec()
 }
 
 /// Every command mapped in `reolink/store.rs` written to the router and read
@@ -381,8 +377,7 @@ async fn wifi_config_over_bus() {
             assert_eq!(v["Wifi"]["password"], "***********");
             assert_eq!(v["Wifi"]["freqPolicy"], 1);
 
-            // Let the bus logger thread drain, then check the frames were
-            // logged with the key redacted.
+            // The frames were logged, with the key redacted.
             let hex_key: String = password.bytes().map(|b| format!("{b:02x}")).collect();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             loop {
@@ -560,7 +555,7 @@ async fn events_from_bus() {
             next_event(&mut rx).await,
             Event::Detect {
                 motion: true,
-                objects: all_false(),
+                objects: only(None),
                 boxes: vec![]
             }
         );
@@ -570,12 +565,7 @@ async fn events_from_bus() {
             next_event(&mut rx).await,
             Event::Detect {
                 motion: true,
-                objects: vec![
-                    ("person", true),
-                    ("vehicle", false),
-                    ("animal", false),
-                    ("package", false),
-                ],
+                objects: only(Some(ObjectType::Person)),
                 boxes: vec![]
             }
         );
@@ -585,7 +575,7 @@ async fn events_from_bus() {
             next_event(&mut rx).await,
             Event::Detect {
                 motion: true,
-                objects: all_false(),
+                objects: only(None),
                 boxes: vec![]
             }
         );
@@ -595,7 +585,7 @@ async fn events_from_bus() {
             next_event(&mut rx).await,
             Event::Detect {
                 motion: false,
-                objects: all_false(),
+                objects: only(None),
                 boxes: vec![]
             }
         );
@@ -626,12 +616,12 @@ fn alarm_state(v: &Value, key: &str) -> i64 {
 
 /// The four types the bridge maps from the bus, as `cgiserver`'s
 /// `GetAiState` reports them (ignoring face and the `support` flags).
-fn cgi_objects(v: &Value) -> Vec<(&'static str, bool)> {
+fn cgi_objects(v: &Value) -> Vec<(ObjectType, bool)> {
     [
-        ("people", "person"),
-        ("vehicle", "vehicle"),
-        ("dog_cat", "animal"),
-        ("package", "package"),
+        ("people", ObjectType::Person),
+        ("vehicle", ObjectType::Vehicle),
+        ("dog_cat", ObjectType::Animal),
+        ("package", ObjectType::Package),
     ]
     .iter()
     .map(|(k, obj)| (*obj, alarm_state(v, k) != 0))
@@ -719,7 +709,7 @@ async fn ai_bits_match_cgiserver() {
                     next_event(&mut rx).await,
                     Event::Detect {
                         motion: false,
-                        objects: all_false(),
+                        objects: only(None),
                         boxes: vec![]
                     }
                 );
@@ -728,31 +718,11 @@ async fn ai_bits_match_cgiserver() {
                 let state = bit.map_or(0, |b| 1u32 << b);
                 ctx.broadcast_state(8011, state);
                 let expected = match bit {
-                    Some(18) => vec![
-                        ("person", true),
-                        ("vehicle", false),
-                        ("animal", false),
-                        ("package", false),
-                    ],
-                    Some(19) => vec![
-                        ("person", false),
-                        ("vehicle", true),
-                        ("animal", false),
-                        ("package", false),
-                    ],
-                    Some(22) => vec![
-                        ("person", false),
-                        ("vehicle", false),
-                        ("animal", true),
-                        ("package", false),
-                    ],
-                    Some(24) => vec![
-                        ("person", false),
-                        ("vehicle", false),
-                        ("animal", false),
-                        ("package", true),
-                    ],
-                    _ => all_false(),
+                    Some(18) => only(Some(ObjectType::Person)),
+                    Some(19) => only(Some(ObjectType::Vehicle)),
+                    Some(22) => only(Some(ObjectType::Animal)),
+                    Some(24) => only(Some(ObjectType::Package)),
+                    _ => only(None),
                 };
                 // Bits 20 (face), 21 and 23 aren't bridge types: nonzero state
                 // with no known type leaves the previous (cleared) state alone.
@@ -788,7 +758,7 @@ async fn ai_bits_match_cgiserver() {
                 ev,
                 Event::Detect {
                     motion: true,
-                    objects: all_false(),
+                    objects: only(None),
                     boxes: vec![]
                 }
             );
@@ -801,7 +771,7 @@ async fn ai_bits_match_cgiserver() {
                 ev,
                 Event::Detect {
                     motion: false,
-                    objects: all_false(),
+                    objects: only(None),
                     boxes: vec![]
                 }
             );
@@ -946,8 +916,8 @@ async fn firmware_upgrade_through_bridge_socket() {
             let mut bridge =
                 ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
                     .unwrap();
-            bridge.adopt_port = common::free_tcp_port().await;
-            bridge.discovery_port = common::free_udp_port().await;
+            bridge.dev.adopt_port = common::free_tcp_port().await;
+            bridge.dev.discovery_port = common::free_udp_port().await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -1035,8 +1005,8 @@ async fn store_get_through_bridge_socket() {
             let mut bridge =
                 ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
                     .unwrap();
-            bridge.adopt_port = common::free_tcp_port().await;
-            bridge.discovery_port = common::free_udp_port().await;
+            bridge.dev.adopt_port = common::free_tcp_port().await;
+            bridge.dev.discovery_port = common::free_udp_port().await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;
@@ -1139,8 +1109,8 @@ async fn reolink_camera_events_reach_fake_protect() {
             let mut bridge =
                 ringer::Bridge::resolve(args, ringer::config::FileSettings::default(), None)
                     .unwrap();
-            bridge.adopt_port = common::free_tcp_port().await;
-            bridge.discovery_port = common::free_udp_port().await;
+            bridge.dev.adopt_port = common::free_tcp_port().await;
+            bridge.dev.discovery_port = common::free_udp_port().await;
 
             let protect_side = async {
                 let mut c = common::step("the camera's connection", protect.accept()).await;

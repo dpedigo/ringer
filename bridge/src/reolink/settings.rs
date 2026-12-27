@@ -27,6 +27,7 @@ use super::{chime, config};
 use crate::camera::settings::{
     Change, Corner, DetectZone, Encoding, Image, IrMode, MotionZone, Overlay, Polygon, Sound,
 };
+use crate::camera::ObjectType;
 
 /// Reolink's name length limit (GetDevName/GetOsd `maxLen`).
 const NAME_MAX: usize = 31;
@@ -96,7 +97,7 @@ pub async fn apply(bus: &Bus, change: &Change) -> Result<Applied> {
             }
             let animal = zones
                 .iter()
-                .any(|z| z.objects.iter().any(|o| o == "animal"));
+                .any(|z| z.objects.contains(&ObjectType::Animal));
             let cur = config::detect_type(bus).await?;
             let want = if animal {
                 cur | AI_ANIMAL_BIT
@@ -641,10 +642,10 @@ pub struct AiWant {
 const AI_ANIMAL_BIT: u32 = 1 << 22;
 
 /// Reolink ai_type -> object type. Package is left alone.
-const AI_MAP: [(&str, &str); 3] = [
-    ("people", "person"),
-    ("vehicle", "vehicle"),
-    ("dog_cat", "animal"),
+const AI_MAP: [(&str, ObjectType); 3] = [
+    ("people", ObjectType::Person),
+    ("vehicle", ObjectType::Vehicle),
+    ("dog_cat", ObjectType::Animal),
 ];
 
 /// Per AI type: the union of the zones listing its object type minus every

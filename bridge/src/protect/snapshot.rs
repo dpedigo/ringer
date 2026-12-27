@@ -11,8 +11,12 @@
 
 use super::events::Events;
 use crate::camera::Camera;
+use anyhow::Result;
 use jpeg_decoder::{Decoder, PixelFormat};
+use serde_json::Value;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 
 /// Largest picture the decoder is asked for: bounds the memory a cut takes.
 const MAX_DECODE: (u32, u32) = (640, 480);
@@ -81,17 +85,92 @@ fn box_square(b: [u32; 4], (fw, fh): (u32, u32)) -> Rect {
     (x0, y0, side, side)
 }
 
+/// How long a snapshot upload to Protect may take.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upload the picture a GetRequest (payload `p`) asks for, in a task of its
+/// own that holds one of `uploads`' permits.
+pub fn serve<C: Camera>(
+    cam: &Arc<C>,
+    http: &reqwest::Client,
+    events: &Events,
+    uploads: &Arc<Semaphore>,
+    p: &Value,
+) {
+    let Some(uri) = p["uri"].as_str().map(String::from) else {
+        return;
+    };
+    let what = p["what"].as_str().unwrap_or("").to_string();
+    let Ok(permit) = uploads.clone().try_acquire_owned() else {
+        tracing::warn!(%what, "snapshot request dropped: uploads already in flight");
+        return;
+    };
+    let thumbnail = of_detection(&what)
+        .then(|| events.thumbnail(p["filename"].as_str().unwrap_or("")))
+        .flatten();
+    let last_box = thumbnail
+        .as_ref()
+        .map_or_else(|| events.last_box(), |t| Some(t.coord));
+    let kept = thumbnail.and_then(|t| t.jpeg);
+    let (cam, http, fields) = (cam.clone(), http.clone(), p["formFields"].clone());
+    tokio::spawn(async move {
+        let _permit = permit;
+        let frame = match (kept, source_size(&what, last_box)) {
+            (Some(jpeg), _) => Some(jpeg),
+            (None, Some((w, h))) => cam.snapshot_sized(w, h).await.map(Arc::new),
+            (None, None) => cam.snapshot().await.map(Arc::new),
+        };
+        let Some(frame) = frame else {
+            tracing::info!(%what, "no frame for the snapshot; not sent");
+            return;
+        };
+        let jpeg = snapshot_for(&what, frame, last_box).await;
+        match upload(&http, &uri, jpeg, &fields).await {
+            Ok(()) => tracing::info!(%what, "uploaded snapshot"),
+            Err(e) => tracing::warn!(%what, err = %e, "snapshot upload failed"),
+        }
+    });
+}
+
+/// Upload a JPEG to a controller snapshot URI (multipart, field "payload").
+async fn upload(
+    client: &reqwest::Client,
+    uri: &str,
+    jpeg: Vec<u8>,
+    form_fields: &Value,
+) -> Result<()> {
+    let part = reqwest::multipart::Part::bytes(jpeg)
+        .file_name("snap.jpg")
+        .mime_str("image/jpeg")?;
+    let mut form = reqwest::multipart::Form::new().part("payload", part);
+    if let Some(obj) = form_fields.as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                form = form.text(k.clone(), s.to_string());
+            }
+        }
+    }
+    client
+        .post(uri)
+        .multipart(form)
+        .timeout(UPLOAD_TIMEOUT)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
 /// The source JPEG size to ask the camera for a GetRequest `what`, or None for
 /// the full frame (`snapshot` and anything else that isn't cut): the cut's
 /// output size, so the camera can pick its smallest stream that covers it (a
 /// 640x480 sub stream for both current cut sizes on the bench camera).
-pub fn source_size(what: &str, last_box: Option<[u32; 4]>) -> Option<(u32, u32)> {
+fn source_size(what: &str, last_box: Option<[u32; 4]>) -> Option<(u32, u32)> {
     Cut::for_what(what, last_box).map(|cut| cut.out_size())
 }
 
 /// Whether `what` is a detection's thumbnail, which the picture kept from
 /// that detection answers ([`keep_pictures`]).
-pub fn of_detection(what: &str) -> bool {
+fn of_detection(what: &str) -> bool {
     what.starts_with("smartDetect") || what.starts_with("motionSnapshot")
 }
 
@@ -157,7 +236,7 @@ fn shrink(jpeg: Vec<u8>) -> anyhow::Result<Vec<u8>> {
 
 /// JPEG for a GetRequest `what`, cut from `frame`. `last_box` is the last
 /// detection's best box. A frame that can't be cut is sent whole.
-pub async fn snapshot_for(
+async fn snapshot_for(
     what: &str,
     frame: impl Into<Arc<Vec<u8>>>,
     last_box: Option<[u32; 4]>,
