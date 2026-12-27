@@ -10,7 +10,8 @@
 //! whole life.
 
 use ringer::camera::settings::{Change, Image, IrMode};
-use ringer::camera::{BBox, Camera, Capabilities, Event, ObjectType, TalkSink, VideoSource};
+use ringer::camera::{BBox, Camera, Capabilities, Event, ObjectType, TalkSink};
+use ringer::media::sink::Target;
 use ringer::protect::tls;
 use ringer::Args;
 use serde_json::{json, Value};
@@ -38,8 +39,8 @@ impl Camera for FakeCam {
     fn start(&self, events: UnboundedSender<Event>) {
         *self.events.lock().unwrap() = Some(events);
     }
-    fn video(&self, _key: &str) -> VideoSource {
-        VideoSource::TestPattern
+    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("a fake camera has no video")
     }
     async fn snapshot(&self) -> Option<Vec<u8>> {
         None

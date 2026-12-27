@@ -3,7 +3,7 @@
 
 use super::snapshot::{ffmpeg, tmp_path};
 use super::{sink, xflv};
-use crate::protect::video::{profile, Enc, Osd};
+use crate::camera::Osd;
 use anyhow::{Context, Result};
 use std::process::Stdio;
 use tokio::io::AsyncReadExt;
@@ -12,13 +12,13 @@ use tokio::process::Command;
 /// drawtext text-file content for an OSD (None = nothing to draw). Written to
 /// a file so the filter graph needs no escaping; only drawtext's expansion
 /// syntax applies: `%%` is a literal %, `\:` a colon inside %{localtime:...}.
-pub fn osd_text(o: &Osd) -> Option<String> {
+fn osd_text(o: &Osd) -> Option<String> {
     let mut parts = Vec::new();
     if !o.tag.is_empty() {
         parts.push(o.tag.replace('%', "%%"));
     }
-    if o.date {
-        parts.push(format!("%{{localtime:{}}}", o.fmt.replace(':', "\\:")));
+    if let Some(fmt) = &o.date {
+        parts.push(format!("%{{localtime:{}}}", fmt.replace(':', "\\:")));
     }
     (!parts.is_empty()).then(|| parts.join("  "))
 }
@@ -31,11 +31,17 @@ pub fn snapshot_path(mac: &str) -> std::path::PathBuf {
 /// ffmpeg command producing plain FLV (H.264 + 48 kHz mono AAC) on stdout from
 /// a test pattern + tone; for video1 also a JPEG a second at
 /// [`snapshot_path`].
-fn ffmpeg_cmd(mac: &str, key: &str, e: &Enc, osd: &Osd) -> Command {
-    let (w, h) = (profile(key).width, profile(key).height);
+fn ffmpeg_cmd(t: &sink::Target, mac: &str) -> Command {
+    let key = t.key.as_str();
+    let xflv::StreamInfo {
+        width: w,
+        height: h,
+        fps,
+        ..
+    } = t.info;
     let mut c = ffmpeg();
     c.arg("-y");
-    let src = format!("testsrc2=size={w}x{h}:rate={}", e.fps);
+    let src = format!("testsrc2=size={w}x{h}:rate={fps}");
     c.args(["-re", "-f", "lavfi", "-i", &src]);
     c.args([
         "-re",
@@ -46,7 +52,7 @@ fn ffmpeg_cmd(mac: &str, key: &str, e: &Enc, osd: &Osd) -> Command {
     ]);
     // OSD from ChangeOsdSettings, drawn top-left like a UniFi camera.
     let mut vf = "null".to_string();
-    if let Some(text) = osd_text(osd) {
+    if let Some(text) = osd_text(&t.osd) {
         let file = tmp_path(mac, &format!("-{key}.osd"));
         if std::fs::write(&file, text).is_ok() {
             vf = format!(
@@ -63,8 +69,8 @@ fn ffmpeg_cmd(mac: &str, key: &str, e: &Enc, osd: &Osd) -> Command {
         format!("[0:v]{vf}[v]")
     };
     c.args(["-filter_complex", &graph, "-map", "[v]", "-map", "1:a"]);
-    let g = (e.fps * e.idr_secs).to_string();
-    let b = e.bitrate.to_string();
+    let g = (fps * t.idr_secs).to_string();
+    let b = t.info.video_bps.to_string();
     // As a real camera: no B-frames, fixed IDR interval, BT.709.
     c.args([
         "-c:v",
@@ -113,13 +119,10 @@ fn ffmpeg_cmd(mac: &str, key: &str, e: &Enc, osd: &Osd) -> Command {
 }
 
 /// One push of a stream to Protect: ffmpeg -> extended FLV -> TCP. Returns
-/// when either side ends. `e` must be the settings `t.info` was made from, so
-/// the metadata matches what ffmpeg encodes.
-pub async fn stream_once(t: &sink::Target, mac: &str, e: &Enc, osd: &Osd) -> Result<()> {
+/// when either side ends.
+pub async fn stream_once(t: &sink::Target, mac: &str) -> Result<()> {
     let key = t.key.as_str();
-    let mut child = ffmpeg_cmd(mac, key, e, osd)
-        .spawn()
-        .context("spawning ffmpeg")?;
+    let mut child = ffmpeg_cmd(t, mac).spawn().context("spawning ffmpeg")?;
     let mut src = child.stdout.take().context("ffmpeg stdout")?;
     let mut mux = xflv::Muxer::new();
     let mut sink = sink::Sink::connect(t, &mux).await?;
@@ -156,8 +159,7 @@ mod tests {
     fn osd_text_escapes() {
         let o = Osd {
             tag: "Front 100%".into(),
-            date: true,
-            fmt: "%Y-%m-%d %H:%M".into(),
+            date: Some("%Y-%m-%d %H:%M".into()),
         };
         assert_eq!(
             osd_text(&o).unwrap(),
@@ -173,12 +175,28 @@ mod tests {
         let mac = format!("AABBCC{:06X}", std::process::id() & 0xff_ffff);
         let path = snapshot_path(&mac);
         let _ = std::fs::remove_file(&path);
-        let osd = Osd {
-            tag: "Front".into(),
-            ..Osd::default()
+        let target = sink::Target {
+            host: String::new(),
+            port: 0,
+            key: "video1".into(),
+            info: xflv::StreamInfo {
+                name: "test".into(),
+                stream_id: 0,
+                width: 1920,
+                height: 1080,
+                fps: 15,
+                video_bps: 2_800_000,
+                audio_bps: 64_000,
+            },
+            idr_secs: 5,
+            osd: Osd {
+                tag: "Front".into(),
+                date: None,
+            },
+            on_codec: None,
+            connected: Default::default(),
         };
-        let enc = crate::protect::video::default_enc("video1");
-        let mut child = ffmpeg_cmd(&mac, "video1", &enc, &osd).spawn().unwrap();
+        let mut child = ffmpeg_cmd(&target, &mac).spawn().unwrap();
         let mut out = child.stdout.take().unwrap();
         let mut flv = [0u8; 3];
         out.read_exact(&mut flv).await.unwrap();

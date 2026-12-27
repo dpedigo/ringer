@@ -134,7 +134,7 @@ impl AiBuffer {
     }
 
     /// The record's box on Protect's 0..1000 scale (same rounding as
-    /// `protect::events`).
+    /// `protect::event_msg`).
     fn protect_box(&self, r: &AiRecord) -> [u32; 4] {
         let w = self.width as f32;
         let h = self.height as f32;

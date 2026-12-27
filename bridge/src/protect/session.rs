@@ -80,7 +80,7 @@ pub async fn session<C: Camera>(
     let (ctrl_tx, ctrl_rx) = mpsc::channel(ws::CONTROL_QUEUE);
     let (evt_tx, evt_rx) = mpsc::channel(ws::EVENT_QUEUE);
     let ctrl = Ctrl(ctrl_tx);
-    let session_tx = events::SessionTx::new(evt_tx, ctrl.clone());
+    let session_tx = ws::SessionTx::new(evt_tx, ctrl.clone());
     ctrl.message("ubnt_avclient_hello", hello_payload(&dev, &caps))?;
 
     let last_rx = Arc::new(Mutex::new(Instant::now()));
@@ -307,10 +307,8 @@ impl<C: Camera> Session<'_, C> {
             "ResetIspSettings" => req.reply(isp_payload()),
             "ChangeVideoSettings" => self.change_video(&req),
             "ChangeOsdSettings" => {
-                // Redraw: only the test pattern can show it (copied stream-buffer
-                // video can't be drawn on; a Reolink would use its own OSD API).
                 for key in self.shared.video.apply_osd_settings(&req.payload) {
-                    video::restart_stream(&key, &mut self.streams);
+                    self.restart_stream(&key);
                 }
                 echo(&req)
             }
@@ -378,8 +376,7 @@ impl<C: Camera> Session<'_, C> {
         for (key, v) in req.payload["video"].as_object().into_iter().flatten() {
             let changed = video.apply_video_settings(key, v);
             match video::video_cmd(v) {
-                // Restart a running stream so the encoder picks it up.
-                VideoCmd::Settings if changed => video::restart_stream(key, &mut self.streams),
+                VideoCmd::Settings if changed => self.restart_stream(key),
                 VideoCmd::Settings => {}
                 VideoCmd::Stop => {
                     if self.streams.remove(key).is_some() {
@@ -402,10 +399,20 @@ impl<C: Camera> Session<'_, C> {
             self.streams.remove(key);
             tracing::info!(key, "Protect asked for the stream again; reconnecting it");
         }
-        let source = self.shared.cam.video(key);
+        let cam = self.shared.cam.clone();
         let video = self.shared.video.clone();
-        if let Some(r) = Running::start(video, source, &self.dev.mac, key, dests, name) {
+        if let Some(r) = Running::start(video, cam, key, dests, name) {
             self.streams.insert(key.to_string(), r);
+        }
+    }
+
+    /// Start `key` over with its new settings, if it's running and the camera
+    /// doesn't apply them itself.
+    fn restart_stream(&self, key: &str) {
+        if !self.caps.settings {
+            if let Some(running) = self.streams.get(key) {
+                running.restart();
+            }
         }
     }
 

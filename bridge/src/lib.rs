@@ -404,7 +404,7 @@ pub async fn run<C: Camera>(mut bridge: Bridge, cam: C) -> Result<()> {
     // event, and dropping one (a ring, a detector state) would be wrong.
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(events.clone().run(rx, stationary));
-    let video = protect::video::Video::new(tx.clone(), &caps);
+    let video = protect::video::Video::new(&caps);
     cam.start(tx);
     tokio::spawn(protect::snapshot::keep_pictures(
         cam.clone(),

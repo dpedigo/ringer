@@ -8,6 +8,7 @@
 
 pub mod settings;
 
+use crate::media::sink::Target;
 use anyhow::Result;
 use settings::{Change, Image};
 use std::future::Future;
@@ -105,7 +106,7 @@ pub struct Tracked {
 
 /// What the camera's detector and buttons report. Send it as it changes;
 /// the Protect side turns it into Protect's events (tracks, motion spans,
-/// the parked-vehicle filter, rings) in `protect::events`.
+/// the parked-vehicle filter, rings) in `protect::live`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// The detector's whole state: motion, each object type on or off, and
@@ -210,13 +211,13 @@ pub struct Recording {
     pub end_ms: u64,
 }
 
-/// Where one of Protect's streams (`video1`..`video3`) comes from.
-#[derive(Debug, Clone, PartialEq)]
-pub enum VideoSource {
-    /// H.264 (and AAC audio) from the Reolink shared-memory stream buffer.
-    StreamBuffer { channel: u32, stream: u32 },
-    /// A generated test pattern and tone, drawing the OSD Protect sets.
-    TestPattern,
+/// On-screen text for one stream.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Osd {
+    pub tag: String,
+    /// The strftime format to show the date in, e.g. "%Y-%m-%d  %r"; None = no
+    /// date.
+    pub date: Option<String>,
 }
 
 /// One talk session's audio, from the first datagram to [`TalkSink::end`].
@@ -246,8 +247,16 @@ pub trait Camera: Send + Sync + 'static {
     /// to run through the bridge's own bus connection). No-op by default.
     fn serve_control(&self, _path: &str) {}
 
-    /// The source of stream `key` (`video1` high, `video2`, `video3` low).
-    fn video(&self, key: &str) -> VideoSource;
+    /// Send stream `to.key` (`video1` high, `video2`, `video3` low) with its
+    /// audio until it fails; it's then called again. Cancelled when Protect
+    /// stops the stream and, unless [`Capabilities::settings`], to start over
+    /// with new encoder settings or on-screen text.
+    fn stream(&self, to: &Target) -> impl Future<Output = Result<()>> + Send;
+
+    /// The codec stream `key` carries, if that's known before it's sent.
+    fn codec(&self, _key: &str) -> Option<VideoCodec> {
+        None
+    }
 
     /// A full-size JPEG of `video1` now, if the camera can give one.
     fn snapshot(&self) -> impl Future<Output = Option<Vec<u8>>> + Send;

@@ -10,7 +10,7 @@
 //!
 //! `device` writes encoded frames to this buffer and the other stock processes
 //! read them. A reader registers in a slot, follows the writer and yields
-//! [`Frame`]s (`media::streambuf` sends them to Protect). The writer side
+//! [`Frame`]s ([`super::stream`] sends them to Protect). The writer side
 //! (`streambuf_writer.rs`) is built for tests only.
 //!
 //! Video payloads are Annex B access units (with SPS/PPS prepended to
@@ -38,7 +38,7 @@
 //! before the video frame's. Its writer in `device` is `Na_thread_avencoder`
 //! (`FUN_0009c1ec`), slots from `FUN_0009be94`, metadata `FUN_000b3984`.
 //! [`Frame::ai`] moves and extends Protect's detections (`aiboxes`,
-//! `protect::events`).
+//! `protect::live`).
 
 use super::ai_metadata::{self, AiMetadata};
 use super::le;

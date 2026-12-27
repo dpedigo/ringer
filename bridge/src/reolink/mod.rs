@@ -26,6 +26,7 @@ pub mod snap;
 pub mod speaker;
 pub mod startup;
 pub mod store;
+pub mod stream;
 pub mod streambuf;
 pub mod timezone;
 pub mod upgrade;

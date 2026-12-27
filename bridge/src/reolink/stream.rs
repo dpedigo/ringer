@@ -1,25 +1,25 @@
-//! Reolink shared-memory stream-buffer video and audio source.
+//! Video and audio from the shared-memory stream buffers to Protect.
 //!
-//! Reads Annex B video and ADTS AAC audio frames from
-//! `crate::reolink::streambuf::Reader`, converts the video to AVC
-//! length-prefixed access units and the audio to raw AAC access units, derives
-//! the avcC (SPS/PPS) and AudioSpecificConfig from the frames, and feeds
-//! `xflv::Muxer` + `sink::Sink`. If the buffer cannot be opened or no keyframe
-//! arrives within a few seconds it returns an error and the stream task
-//! retries.
+//! Reads Annex B video and ADTS AAC audio frames from [`Reader`], converts the
+//! video to AVC length-prefixed access units and the audio to raw AAC access
+//! units, derives the avcC (SPS/PPS) and AudioSpecificConfig from the frames,
+//! and feeds [`xflv::Muxer`] and [`sink::Sink`]. If the buffer cannot be opened
+//! or no keyframe arrives within a few seconds it returns an error and the
+//! stream task retries.
 //!
 //! The camera's `device` interleaves audio frames into each video stream
 //! buffer with format index 4 (`'5'`), codec char `'0'`: a 16 kHz mono AAC-LC
 //! ADTS frame (verified in the emulated camera).
 
-use super::hevc::{self, annex_b_nals};
-use super::{audio::AAC_RATES, sink, xflv};
-use crate::camera::{Au, VideoCodec};
-use crate::reolink::aiboxes::tracked;
-use crate::reolink::streambuf::{Frame, FrameKind, Reader};
+use super::aiboxes::tracked;
+use super::streambuf::{Frame, FrameKind, Reader};
+use crate::camera::{Au, Event, VideoCodec};
+use crate::media::hevc::{self, annex_b_nals};
+use crate::media::{audio::AAC_RATES, sink, xflv};
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
 
 /// How long to wait for a keyframe after opening the buffer (Protect's high
 /// stream IDR interval defaults to 5 s).
@@ -254,10 +254,15 @@ impl AudioFeed {
     }
 }
 
-/// Read video and audio from the Reolink stream buffer and push extended FLV to
-/// `t`. Returns an error if the buffer cannot be opened or no keyframe arrives;
-/// the caller retries.
-pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<()> {
+/// Read video and audio from the stream buffer and push extended FLV to `t`, and
+/// the objects in its pictures to `events`. Returns an error if the buffer
+/// cannot be opened or no keyframe arrives; the caller retries.
+pub async fn stream_once(
+    channel: u32,
+    stream: u32,
+    t: &sink::Target,
+    events: Option<&UnboundedSender<Event>>,
+) -> Result<()> {
     let ctx = || format!("stream buffer ch{channel} stream{stream}");
     let key = t.key.as_str();
     let opened = tokio::task::spawn_blocking(move || wait_for_keyframe(channel, stream))
@@ -270,8 +275,8 @@ pub async fn stream_once(channel: u32, stream: u32, t: &sink::Target) -> Result<
     };
     t.set_codec(codec);
     let objects = |frame: &Frame| {
-        if let (Some(ai), Some(f)) = (&frame.ai, &t.on_objects) {
-            f(tracked(ai));
+        if let (Some(ai), Some(tx)) = (&frame.ai, events) {
+            let _ = tx.send(Event::Track(tracked(ai)));
         }
     };
     objects(&first);

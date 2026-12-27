@@ -12,6 +12,7 @@ use futures_util::stream::SplitSink;
 use futures_util::SinkExt;
 use serde_json::Value;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +53,61 @@ impl Ctrl {
     /// Queue a message that isn't a reply.
     pub fn message(&self, func: &str, payload: Value) -> Result<()> {
         self.send(frame(&envelope(func, 0, payload)))
+    }
+}
+
+/// The live session's outbound queue. Control messages (replies, pongs,
+/// close) are kept; camera events have their own bounded queue and are
+/// dropped (with a counter) when it fills, so a controller that stops reading
+/// can't grow the bridge's memory.
+#[derive(Clone)]
+pub struct SessionTx {
+    events: mpsc::Sender<Message>,
+    control: Ctrl,
+    dropped: Arc<AtomicU64>,
+}
+
+impl SessionTx {
+    pub fn new(events: mpsc::Sender<Message>, control: Ctrl) -> Self {
+        SessionTx {
+            events,
+            control,
+            dropped: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Queue a camera event; false if the session is gone. When the queue is
+    /// full the event is dropped and counted.
+    pub fn send_event(&self, m: Message) -> bool {
+        match self.events.try_send(m) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_multiple_of(100) {
+                    tracing::warn!(
+                        dropped = n,
+                        "controller not reading: dropping camera events"
+                    );
+                }
+                true
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Queue a clean WebSocket close.
+    pub fn close(&self) -> Result<()> {
+        self.control.send(Message::Close(None))
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn test_pair(capacity: usize) -> (Self, mpsc::Receiver<Message>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (SessionTx::new(tx.clone(), Ctrl(tx)), rx)
     }
 }
 

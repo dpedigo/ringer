@@ -1,8 +1,8 @@
-//! The TCP push to Protect's media server, shared by both stream sources
-//! (ffmpeg test pattern and the Reolink stream buffer): connect, bootstrap, write muxer
-//! output, notice the server closing, and log progress every 10 s.
+//! The TCP push to Protect's media server, shared by the cameras' streams:
+//! connect, bootstrap, write muxer output, notice the server closing, and log
+//! progress every 10 s.
 
-use crate::camera::{Tracked, VideoCodec};
+use crate::camera::{Osd, VideoCodec};
 use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,10 +39,11 @@ pub struct Target {
     pub port: u16,
     pub key: String,
     pub info: xflv::StreamInfo,
+    /// Keyframe interval in seconds.
+    pub idr_secs: u32,
+    pub osd: Osd,
     /// Called once the source knows which video codec it carries.
     pub on_codec: Option<std::sync::Arc<dyn Fn(VideoCodec) + Send + Sync>>,
-    /// Called with the objects in each picture whose source knows them.
-    pub on_objects: Option<std::sync::Arc<dyn Fn(Vec<Tracked>) + Send + Sync>>,
     /// Whether the media server has the stream: set while a [`Sink`] is open.
     pub connected: Arc<AtomicBool>,
 }

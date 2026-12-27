@@ -4,7 +4,8 @@
 //! answers `ListSDRequest` and `ChangeNvrSettings` and advertises the edge
 //! recording flags only with a card attached.
 
-use ringer::camera::{Camera, Capabilities, Event, Recording, SdCard, TalkSink, VideoSource};
+use ringer::camera::{Camera, Capabilities, Event, Recording, SdCard, TalkSink};
+use ringer::media::sink::Target;
 use ringer::protect::tls;
 use ringer::reolink::bus::fake_router;
 use ringer::reolink::le;
@@ -33,8 +34,8 @@ impl Camera for FakeCam {
         }
     }
     fn start(&self, _events: UnboundedSender<Event>) {}
-    fn video(&self, _key: &str) -> VideoSource {
-        VideoSource::TestPattern
+    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("a fake camera has no video")
     }
     async fn snapshot(&self) -> Option<Vec<u8>> {
         None
@@ -396,8 +397,8 @@ impl Camera for ToggleCam {
         }
     }
     fn start(&self, _events: UnboundedSender<Event>) {}
-    fn video(&self, _key: &str) -> VideoSource {
-        VideoSource::TestPattern
+    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("a fake camera has no video")
     }
     async fn snapshot(&self) -> Option<Vec<u8>> {
         None

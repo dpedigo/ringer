@@ -3,14 +3,18 @@
 
 use super::config::EncRange;
 use super::fields::private_mask;
-use super::{bus, config, ctl, info, recovery, sd, settings, snap, speaker, store, timezone, wifi};
+use super::{
+    bus, config, ctl, info, recovery, sd, settings, snap, speaker, store, stream, streambuf,
+    timezone, wifi,
+};
 use crate::camera::settings::{Change, Image};
 use crate::camera::{
     Camera, Capabilities, Event, ObjectType, RecordStream, Recording, RecordingSettings, SdCard,
-    TalkSink, VideoSource,
+    TalkSink, VideoCodec,
 };
+use crate::media::sink::Target;
 use anyhow::Result;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -19,6 +23,8 @@ pub struct Device {
     /// The message bus socket (`/dev/ROUT` on the camera).
     bus_path: String,
     bus: bus::Bus,
+    /// Where events go, once started.
+    events: OnceLock<UnboundedSender<Event>>,
     image: Mutex<Image>,
     /// The SD card state from the storage module ([`watch_card`]).
     card: watch::Sender<Option<SdCard>>,
@@ -36,6 +42,15 @@ pub struct Device {
     /// A firmware recovery PAK taken from the SD card before config parse,
     /// staged in the background once this Device's bus is connected.
     pending_upgrade: Option<recovery::PendingUpgrade>,
+}
+
+/// The stream buffers' channel: the camera has one.
+const CHANNEL: u32 = 0;
+
+/// The stream buffer `key` comes from: main (0) for `video1`, sub (1) for the
+/// others.
+fn stream_index(key: &str) -> u32 {
+    u32::from(key != "video1")
 }
 
 /// How long a snapshot answers further requests.
@@ -73,6 +88,7 @@ impl Device {
         Device {
             bus_path,
             bus: bus::Bus::default(),
+            events: OnceLock::new(),
             image: Mutex::new(Image::default()),
             card: watch::channel(None).0,
             last_snap: Arc::default(),
@@ -147,11 +163,6 @@ async fn watch_card(bus: bus::Bus, card: watch::Sender<Option<SdCard>>) {
 
 impl Camera for Device {
     fn capabilities(&self) -> Capabilities {
-        // The stream buffer header carries the main stream's encoder, so the
-        // hello can advertise H.265 only when video1 really is H.265.
-        let main_codec = super::streambuf::probe_encoder(0, 0)
-            .map_err(|e| tracing::debug!("stream buffer main encoder probe: {e:#}"))
-            .unwrap_or_default();
         Capabilities {
             settings: true,
             // Reolink's SetMask takes rectangles (settings.rs).
@@ -163,7 +174,7 @@ impl Camera for Device {
                 .into_iter()
                 .filter_map(ObjectType::from_name)
                 .collect(),
-            main_codec,
+            main_codec: self.codec("video1").unwrap_or_default(),
             main: Some(EncRange::MAIN.encoder()),
             sub: Some(EncRange::SUB.encoder()),
             sd_card: self.sd_card().is_some(),
@@ -171,6 +182,7 @@ impl Camera for Device {
     }
 
     fn start(&self, events: UnboundedSender<Event>) {
+        let _ = self.events.set(events.clone());
         tokio::spawn(self.bus.clone().run(self.bus_path.clone(), events));
         let bus = self.bus.clone();
         tokio::spawn(async move {
@@ -231,9 +243,15 @@ impl Camera for Device {
         });
     }
 
-    fn video(&self, key: &str) -> VideoSource {
-        let stream = if key == "video1" { 0 } else { 1 };
-        VideoSource::StreamBuffer { channel: 0, stream }
+    async fn stream(&self, to: &Target) -> Result<()> {
+        stream::stream_once(CHANNEL, stream_index(&to.key), to, self.events.get()).await
+    }
+
+    /// The stream buffer's header names its encoder.
+    fn codec(&self, key: &str) -> Option<VideoCodec> {
+        streambuf::probe_encoder(CHANNEL, stream_index(key))
+            .map_err(|e| tracing::debug!(key, "stream buffer encoder probe: {e:#}"))
+            .ok()
     }
 
     /// Taken when Protect asks, and for a detection's thumbnail

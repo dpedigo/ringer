@@ -105,12 +105,13 @@ pub fn serve<C: Camera>(
         tracing::warn!(%what, "snapshot request dropped: uploads already in flight");
         return;
     };
+    let pictures = events.pictures();
     let thumbnail = of_detection(&what)
-        .then(|| events.thumbnail(p["filename"].as_str().unwrap_or("")))
+        .then(|| pictures.thumbnail(p["filename"].as_str().unwrap_or("")))
         .flatten();
     let last_box = thumbnail
         .as_ref()
-        .map_or_else(|| events.last_box(), |t| Some(t.coord));
+        .map_or_else(|| pictures.last_box(), |t| Some(t.coord));
     let kept = thumbnail.and_then(|t| t.jpeg);
     let (cam, http, fields) = (cam.clone(), http.clone(), p["formFields"].clone());
     tokio::spawn(async move {
@@ -197,18 +198,16 @@ async fn behind_the_video<T: Send + 'static>(
     rx.await.ok()
 }
 
-/// Take the pictures [`Events`] wants of the objects in view. Protect asks
-/// for a detection's thumbnails right after its leave message (within 50 ms,
-/// Protect 7.4.114), when the object has gone.
+/// Take the pictures [`super::pictures`] wants of the objects in view.
 pub async fn keep_pictures<C: Camera>(cam: Arc<C>, events: Events) {
     loop {
-        let wanted = events.wanted().await;
+        let wanted = events.pictures().wanted().await;
         let Some(jpeg) = cam.snapshot_sized(FULL_FOV.0, FULL_FOV.1).await else {
             tracing::debug!("no picture of the detection");
             continue;
         };
         match behind_the_video(move || shrink(jpeg)).await {
-            Some(Ok(jpeg)) => events.keep(wanted, jpeg),
+            Some(Ok(jpeg)) => events.pictures().keep(wanted, jpeg),
             Some(Err(e)) => tracing::debug!("the detection's picture: {e:#}; not kept"),
             None => {}
         }

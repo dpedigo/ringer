@@ -1,4 +1,4 @@
-//! H.265 from the Reolink stream buffer through `media::streambuf` to a fake
+//! H.265 from the Reolink stream buffer through `reolink::stream` to a fake
 //! media server: UniFi codec-id-8 config tag and key/inter frames.
 
 mod common;
@@ -6,9 +6,8 @@ mod common;
 use common::{flv_tags, FeedGuard};
 use ringer::camera::VideoCodec;
 use ringer::media::sink::Target;
-use ringer::media::streambuf as media_streambuf;
 use ringer::media::xflv::StreamInfo;
-use ringer::reolink::streambuf::Writer;
+use ringer::reolink::{stream, streambuf::Writer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,13 +63,14 @@ async fn stream_buffer_h265_reaches_media_server() {
             video_bps: 2_000_000,
             audio_bps: 64_000,
         },
+        idr_secs: 5,
+        osd: Default::default(),
         on_codec: Some(Arc::new(move |c| {
             *seen.lock().unwrap() = Some(c);
         })),
-        on_objects: None,
         connected: Default::default(),
     };
-    let task = tokio::spawn(async move { media_streambuf::stream_once(channel, 0, &target).await });
+    let task = tokio::spawn(async move { stream::stream_once(channel, 0, &target, None).await });
 
     let (mut sock, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
         .await
