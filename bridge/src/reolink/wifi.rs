@@ -17,7 +17,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use super::bus::Bus;
-use super::{config, store};
+use super::{config, le, store};
 
 pub const MSG_CFG_WIFI_SET: u32 = 2144;
 pub const MSG_CFG_WIFI_NOTIFY: u32 = 2148;
@@ -76,29 +76,15 @@ impl fmt::Debug for Credentials {
 }
 
 fn field(data: &[u8], off: usize) -> Result<&[u8]> {
-    data.get(off..off + FIELD_LEN)
-        .context("Wi-Fi config shorter than its fields")
-}
-
-fn field_str(data: &[u8], off: usize) -> Result<&[u8]> {
-    let b = field(data, off)?;
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    Ok(&b[..end])
-}
-
-fn put_field(data: &mut [u8], off: usize, s: &str) -> Result<()> {
-    let dst = data
-        .get_mut(off..off + FIELD_LEN)
+    let field = data
+        .get(off..off + FIELD_LEN)
         .context("Wi-Fi config shorter than its fields")?;
-    ensure!(s.len() < FIELD_LEN, "field too long");
-    dst.fill(0);
-    dst[..s.len()].copy_from_slice(s.as_bytes());
-    Ok(())
+    Ok(le::until_nul(field))
 }
 
 pub fn decode(data: &[u8]) -> Result<(String, String)> {
-    let ssid = field_str(data, SSID_OFF)?;
-    let key = field_str(data, PASSWORD_OFF)?;
+    let ssid = field(data, SSID_OFF)?;
+    let key = field(data, PASSWORD_OFF)?;
     Ok((
         String::from_utf8_lossy(ssid).into_owned(),
         String::from_utf8_lossy(key).into_owned(),
@@ -106,16 +92,16 @@ pub fn decode(data: &[u8]) -> Result<(String, String)> {
 }
 
 pub fn matches(data: &[u8], creds: &Credentials) -> Result<bool> {
-    Ok(field_str(data, SSID_OFF)? == creds.ssid.as_bytes()
-        && field_str(data, PASSWORD_OFF)? == creds.password.as_bytes())
+    Ok(field(data, SSID_OFF)? == creds.ssid.as_bytes()
+        && field(data, PASSWORD_OFF)? == creds.password.as_bytes())
 }
 
 /// Write `creds`' SSID and key into a config struct, leaving everything else
 /// (freqPolicy, country, AP config, station IP settings) as read.
 pub fn encode(data: &mut [u8], creds: &Credentials) -> Result<()> {
     creds.validate()?;
-    put_field(data, SSID_OFF, &creds.ssid)?;
-    put_field(data, PASSWORD_OFF, &creds.password)
+    le::put_str(data, SSID_OFF, FIELD_LEN, creds.ssid.as_bytes())?;
+    le::put_str(data, PASSWORD_OFF, FIELD_LEN, creds.password.as_bytes())
 }
 
 /// `data` for the frame logger, the key fields overwritten with `*`: the whole

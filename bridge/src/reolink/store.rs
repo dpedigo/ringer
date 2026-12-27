@@ -99,11 +99,9 @@ pub fn notifies() -> impl Iterator<Item = u32> {
 pub async fn read(bus: &Bus, f: &Family) -> Result<Vec<u8>> {
     let data = match f.get {
         Some(get) => {
-            let a = bus
-                .request(AUTO, get, 0u32.to_le_bytes().to_vec(), TIMEOUT)
-                .await?;
-            ensure!(a.ret == 0, "bus: {} GET failed ({})", f.name, a.ret);
-            a.data
+            let what = format!("{} GET", f.name);
+            let channel = 0u32.to_le_bytes().to_vec();
+            bus.call(AUTO, get, &what, channel, TIMEOUT).await?
         }
         None => bus
             .last_notify(f.notify)
@@ -127,12 +125,12 @@ pub async fn write(bus: &Bus, f: &Family, data: Vec<u8>) -> Result<Vec<u8>> {
         f.name,
         f.len
     );
-    let a = bus.request(AUTO, f.set, data, TIMEOUT).await?;
-    ensure!(a.ret == 0, "bus: {} SET failed ({})", f.name, a.ret);
-    if !a.data.is_empty() {
-        bus.notified(f.notify, &a.data);
+    let what = format!("{} SET", f.name);
+    let kept = bus.call(AUTO, f.set, &what, data, TIMEOUT).await?;
+    if !kept.is_empty() {
+        bus.notified(f.notify, &kept);
     }
-    Ok(a.data)
+    Ok(kept)
 }
 
 /// Change a family's struct, writing it only if `change` changed it. Returns

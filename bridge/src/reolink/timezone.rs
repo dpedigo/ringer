@@ -10,7 +10,7 @@
 use super::bus::Bus;
 use super::{le, store};
 use crate::clock::{civil_from_days, days_from_civil};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::time::Duration;
 
 /// `MSG_APP_TZ_DST_DEF`: the config store's current timezone/DST (60 bytes);
@@ -162,14 +162,12 @@ impl TimeZone {
 /// `MSG_APP_TZ_DST_DEF` (12) to module `AUTO`: the config store's timezone
 /// and DST settings. The bus logs the full request/reply.
 pub async fn from_bus(bus: &Bus) -> Result<TimeZone> {
-    let ack = bus
-        .request(store::AUTO, MSG_APP_TZ_DST_DEF, Vec::new(), TIMEOUT)
+    let what = "MSG_APP_TZ_DST_DEF";
+    let data = bus
+        .call(store::AUTO, MSG_APP_TZ_DST_DEF, what, Vec::new(), TIMEOUT)
         .await?;
-    if ack.ret != 0 {
-        bail!("MSG_APP_TZ_DST_DEF failed: ret {}", ack.ret);
-    }
-    let tz = TimeZone::from_bus_payload(&ack.data)?;
-    tracing::debug!(?tz, len = ack.data.len(), "MSG_APP_TZ_DST_DEF");
+    let tz = TimeZone::from_bus_payload(&data)?;
+    tracing::debug!(?tz, len = data.len(), "MSG_APP_TZ_DST_DEF");
     Ok(tz)
 }
 

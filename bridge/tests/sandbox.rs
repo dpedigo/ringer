@@ -16,13 +16,14 @@ use common::{FakeProtect, MAC, STEP, TOKEN};
 use ringer::camera::{Camera, Event, ObjectType};
 use ringer::protect::settings as ps;
 use ringer::reolink::bus::Bus;
+use ringer::reolink::ctl::BridgeArgs;
 use ringer::reolink::fields::private_mask::{self, Orientation};
 use ringer::reolink::fields::update;
 use ringer::reolink::settings::{apply, Applied};
 use ringer::reolink::{config, info, le, store, view, Device};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -804,6 +805,34 @@ async fn firmware_upgrade_over_bus() {
     .await;
 }
 
+/// Run `f` with a bridge that is connected to a fake Protect, on the bus at
+/// `bus_path` and listening on `ctl`; `f` gets its bus connection.
+async fn with_bridge(dir: &Path, bus_path: &str, ctl: &Path, f: impl AsyncFnOnce(Bus)) {
+    let protect = FakeProtect::bind().await;
+    let console = protect.console();
+    let cam = Device::new(bus_path.to_string());
+    let bus = cam.bus().clone();
+    let mut extra = vec!["--host", &console, "--token", TOKEN];
+    extra.extend(["--reolink-bus", bus_path]);
+    extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
+    let bridge = common::bridge(dir, "g4doorbell", &extra).await;
+
+    let protect_side = async {
+        let mut c = common::step("the camera's connection", protect.accept()).await;
+        let _hello = c.recv("ubnt_avclient_hello").await;
+        wait_for("the Reolink bus client to register", STEP, || {
+            bus.connected()
+        })
+        .await;
+        wait_for("the bridge control socket", STEP, || ctl.exists()).await;
+        f(bus.clone()).await;
+    };
+    tokio::select! {
+        r = ringer::run(bridge, cam) => panic!("the bridge stopped: {r:?}"),
+        _ = protect_side => {}
+    }
+}
+
 /// The running bridge owns the router's one plain-client slot (module 144),
 /// so `ringer upgrade` goes through the bridge's local control socket and
 /// the bridge's own bus connection performs the upgrade. The bridge must still
@@ -826,33 +855,18 @@ async fn firmware_upgrade_through_bridge_socket() {
             let ctl = dir.join("ctl.sock");
             let link = dir.join("DB_566128M5MP_W.7106_2609241883.pak");
             std::os::unix::fs::symlink(&pak, &link).unwrap();
-            let protect = FakeProtect::bind().await;
-            let console = protect.console();
             let bus_path = ctx.bus.clone();
-            let cam = Device::new(bus_path.clone());
-            let bus = cam.bus().clone();
-            let mut extra = vec!["--host", &console, "--token", TOKEN];
-            extra.extend(["--reolink-bus", &bus_path]);
-            extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
-            let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
-
-            let protect_side = async {
-                let mut c = common::step("the camera's connection", protect.accept()).await;
-                let _hello = c.recv("ubnt_avclient_hello").await;
-                wait_for("the Reolink bus client to register", STEP, || {
-                    bus.connected()
-                })
-                .await;
-                wait_for("the bridge control socket", STEP, || ctl.exists()).await;
-
+            with_bridge(&dir, &bus_path, &ctl, async |bus: Bus| {
                 // `upgrade` makes /dev/UPGRADE_PIP before it registers on the
                 // router; until then the router answers -10002 (no module).
                 let deadline = tokio::time::Instant::now() + STEP;
                 loop {
                     let r = ringer::reolink::upgrade::cli(ringer::reolink::upgrade::UpgradeArgs {
                         file: link.clone(),
-                        ctl_socket: ctl.to_string_lossy().into_owned(),
-                        reolink_bus: bus_path.clone(),
+                        bridge: BridgeArgs {
+                            bus: bus_path.clone(),
+                            ctl_socket: ctl.to_string_lossy().into_owned(),
+                        },
                     })
                     .await;
                     match r {
@@ -866,12 +880,8 @@ async fn firmware_upgrade_through_bridge_socket() {
                     }
                 }
                 assert!(bus.connected(), "bridge lost its bus registration");
-            };
-
-            tokio::select! {
-                r = ringer::run(bridge, cam) => panic!("the bridge stopped: {r:?}"),
-                _ = protect_side => {}
-            }
+            })
+            .await;
         },
     )
     .await;
@@ -887,25 +897,8 @@ async fn store_get_through_bridge_socket() {
         |ctx| async move {
             let dir = common::fresh_dir("/mnt/tmp/store-get-e2e".into());
             let ctl = dir.join("ctl.sock");
-            let protect = FakeProtect::bind().await;
-            let console = protect.console();
             let bus_path = ctx.bus.clone();
-            let cam = Device::new(bus_path.clone());
-            let bus = cam.bus().clone();
-            let mut extra = vec!["--host", &console, "--token", TOKEN];
-            extra.extend(["--reolink-bus", &bus_path]);
-            extra.extend(["--ctl-socket", ctl.to_str().unwrap()]);
-            let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
-
-            let protect_side = async {
-                let mut c = common::step("the camera's connection", protect.accept()).await;
-                let _hello = c.recv("ubnt_avclient_hello").await;
-                wait_for("the Reolink bus client to register", STEP, || {
-                    bus.connected()
-                })
-                .await;
-                wait_for("the bridge control socket", STEP, || ctl.exists()).await;
-
+            with_bridge(&dir, &bus_path, &ctl, async |bus: Bus| {
                 let mut conn = bus.connection_watch();
                 let before = *conn.borrow_and_update();
                 let keys = ["Isp", "DevName"];
@@ -950,12 +943,8 @@ async fn store_get_through_bridge_socket() {
                     before,
                     "bridge re-registered during store-get"
                 );
-            };
-
-            tokio::select! {
-                r = ringer::run(bridge, cam) => panic!("the bridge stopped: {r:?}"),
-                _ = protect_side => {}
-            }
+            })
+            .await;
         },
     )
     .await;

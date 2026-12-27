@@ -22,20 +22,14 @@ const PATH_LEN: usize = 128;
 /// `cgiserver`'s wait for the answer.
 const TIMEOUT: Duration = Duration::from_millis(28_000);
 
-/// The SNAPPIC request: channel 0, a JPEG (type 0) at the stream's own size
-/// (width and height 0), quality 100, as `cgiserver` sends for `cmd=Snap`
-/// without a size.
-pub fn request() -> Vec<u8> {
-    request_sized(0, 0)
-}
-
-/// The SNAPPIC request for a JPEG at least `width` x `height`: channel 0,
-/// stream 0, quality 100. `device` ignores the stream field when both width
-/// and height are nonzero and its media adapter picks the smallest configured
-/// stream encoder whose area covers the request (on the bench camera the
-/// 640x480 sub stream for Protect's 640x360 and 360x360 cuts; the main stream
-/// only for requests larger than its third stream).
-pub fn request_sized(width: u32, height: u32) -> Vec<u8> {
+/// The SNAPPIC request for a JPEG (type 0) of channel 0, quality 100. `width`
+/// and `height` 0 ask for the stream's own size, as `cgiserver` does for
+/// `cmd=Snap` without a size; otherwise it is at least that size: `device`
+/// ignores the stream field when both are nonzero and its media adapter picks
+/// the smallest configured stream encoder whose area covers the request (on the
+/// bench camera the 640x480 sub stream for Protect's 640x360 and 360x360 cuts;
+/// the main stream only for requests larger than its third stream).
+pub fn request(width: u32, height: u32) -> Vec<u8> {
     le::words(&[0, 0, width, height, 100], REQUEST_LEN)
 }
 
@@ -85,38 +79,33 @@ fn reply(data: &[u8]) -> Result<(String, u32)> {
         "bus: SNAPPIC answer is {} bytes, expected {REPLY_LEN}",
         data.len()
     );
-    let p = &data[..PATH_LEN];
-    let end = p.iter().position(|&b| b == 0).unwrap_or(PATH_LEN);
-    let path = std::str::from_utf8(&p[..end]).context("bus: SNAPPIC path isn't UTF-8")?;
+    let path = le::until_nul(&data[..PATH_LEN]);
+    let path = std::str::from_utf8(path).context("bus: SNAPPIC path isn't UTF-8")?;
     ensure!(!path.is_empty(), "bus: SNAPPIC answer has no path");
     Ok((path.to_string(), le::u32_at(data, PATH_LEN)))
 }
 
 /// `MSG_SNAP_DEL`'s payload: the path in 128 NUL-padded bytes.
-fn del(path: &str) -> Vec<u8> {
+fn del(path: &str) -> Result<Vec<u8>> {
     let mut d = vec![0u8; PATH_LEN];
-    let n = path.len().min(PATH_LEN - 1);
-    d[..n].copy_from_slice(&path.as_bytes()[..n]);
-    d
+    le::put_str(&mut d, 0, PATH_LEN, path.as_bytes())?;
+    Ok(d)
 }
 
-pub async fn snap(bus: &Bus) -> Result<Vec<u8>> {
-    snap_sized(bus, 0, 0).await
-}
-
-/// The JPEG may be a different size; the caller crops/scales it.
-pub async fn snap_sized(bus: &Bus, width: u32, height: u32) -> Result<Vec<u8>> {
+/// A JPEG of the size [`request`] says. It may be a different one; the caller
+/// crops/scales it.
+pub async fn snap(bus: &Bus, width: u32, height: u32) -> Result<Vec<u8>> {
     let started = Instant::now();
-    let request = request_sized(width, height);
     let a = bus
-        .request(AUTO, MSG_SNAP_SNAPPIC, request, TIMEOUT)
+        .request(AUTO, MSG_SNAP_SNAPPIC, request(width, height), TIMEOUT)
         .await?;
     let reply_ms = started.elapsed().as_millis() as u64;
     ensure!(a.ret >= 0, "bus: SNAPPIC failed ({})", a.ret);
     let (path, declared) = reply(&a.data)?;
     let jpeg = tokio::fs::read(&path).await;
     // Release it whether or not it read: `device` deletes it once released.
-    if let Err(e) = bus.post(AUTO, MSG_SNAP_DEL, del(&path)) {
+    let released = del(&path).and_then(|d| bus.post(AUTO, MSG_SNAP_DEL, d));
+    if let Err(e) = released {
         tracing::debug!("bus: SNAP_DEL {path}: {e:#}");
     }
     let jpeg = jpeg.with_context(|| format!("bus: reading the snapshot {path}"))?;
@@ -150,8 +139,8 @@ mod tests {
             r[16] = 100;
             r
         };
-        assert_eq!(request(), sized(0, 0));
-        assert_eq!(request_sized(640, 360), sized(640, 360));
+        assert_eq!(request(0, 0), sized(0, 0));
+        assert_eq!(request(640, 360), sized(640, 360));
     }
 
     #[test]
@@ -175,7 +164,7 @@ mod tests {
         assert_eq!(reply(&d).unwrap(), ("/mnt/tmp/a.jpg".into(), 1234));
         assert!(reply(&d[..100]).is_err());
         assert!(reply(&[0u8; 144]).is_err());
-        assert_eq!(del("/x").len(), 128);
+        assert_eq!(del("/x").unwrap().len(), 128);
     }
 
     /// The bus snapshot against a fake `device`: the request it gets, the
@@ -193,30 +182,27 @@ mod tests {
         let bus = Bus::default();
         let _router = device(&bus, &sock, seen.clone()).await;
 
-        let jpeg = snap(&bus).await.unwrap();
+        let jpeg = snap(&bus, 0, 0).await.unwrap();
         assert_eq!(jpeg, [0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]);
         // Let the fake `device` process the DEL (it deletes the file) before
         // writing the next one.
         tokio::time::sleep(Duration::from_millis(100)).await;
         std::fs::write(&jpeg_path, [0xff, 0xd8, 4, 5, 6, 0xff, 0xd9]).unwrap();
-        let sized = snap_sized(&bus, 640, 360).await.unwrap();
+        let sized = snap(&bus, 640, 360).await.unwrap();
         assert_eq!(sized, [0xff, 0xd8, 4, 5, 6, 0xff, 0xd9]);
         tokio::time::sleep(Duration::from_millis(100)).await;
         {
             let s = seen.lock().unwrap();
-            assert_eq!(s.snaps, vec![request(), request_sized(640, 360)]);
+            assert_eq!(s.snaps, vec![request(0, 0), request(640, 360)]);
             assert_eq!(
                 s.snap_dels,
-                vec![
-                    del(&jpeg_path.to_string_lossy()),
-                    del(&jpeg_path.to_string_lossy())
-                ]
+                vec![del(&jpeg_path.to_string_lossy()).unwrap(); 2]
             );
         }
 
         // device refuses: an error, and nothing to release.
         seen.lock().unwrap().snap_path = None;
-        assert!(snap(&bus).await.is_err());
-        assert!(snap_sized(&bus, 640, 360).await.is_err());
+        assert!(snap(&bus, 0, 0).await.is_err());
+        assert!(snap(&bus, 640, 360).await.is_err());
     }
 }

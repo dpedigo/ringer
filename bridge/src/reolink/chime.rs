@@ -296,18 +296,16 @@ impl ChimeCommand {
 /// otherwise over our own bus connection.
 pub async fn cli(args: ChimeArgs) -> Result<()> {
     let request = format!("chime {}", args.command.to_line());
-    let done = ctl::request(&args.bridge.ctl_socket, &request, |l| {
+    let reached = args.bridge.reach(&request, |l| {
         if let Some(text) = l.strip_prefix("out ") {
             println!("{text}");
         }
         (l == "ok").then_some(())
-    })
-    .await?;
-    if done.is_some() {
-        return Ok(());
+    });
+    match reached.await? {
+        ctl::Reached::Bridge(()) => Ok(()),
+        ctl::Reached::Bus(bus) => execute(&bus, &args.command, |l| println!("{l}")).await,
     }
-    let bus = config::connect(&args.bridge.bus, config::BUS_WAIT).await?;
-    execute(&bus, &args.command, |l| println!("{l}")).await
 }
 
 /// Carry out one command, passing what it prints to `say` line by line.
@@ -360,7 +358,7 @@ pub async fn execute(bus: &Bus, cmd: &ChimeCommand, mut say: impl FnMut(String))
             if let Some(n) = name {
                 d.name = n.clone().into_bytes();
             }
-            call(bus, MSG_SET_DEV, d.encode(c.id)).await?;
+            call(bus, MSG_SET_DEV, d.encode(c.id)?).await?;
             // Read back; GET also copies the name into the config store.
             let now = device(bus, c.id).await?;
             say(format!(
@@ -562,14 +560,14 @@ impl Dev {
         Ok(Dev {
             volume: le::u32_at(b, 0),
             led: le::u32_at(b, 4),
-            name: b[8..].iter().copied().take_while(|c| *c != 0).collect(),
+            name: le::until_nul(&b[8..]).to_vec(),
         })
     }
 
-    fn encode(&self, id: u32) -> Vec<u8> {
+    fn encode(&self, id: u32) -> Result<Vec<u8>> {
         let mut b = le::words(&[id, self.volume, self.led], 12 + NAME_LEN);
-        b[12..12 + self.name.len()].copy_from_slice(&self.name);
-        b
+        le::put_str(&mut b, 12, NAME_LEN, &self.name)?;
+        Ok(b)
     }
 
     fn show(&self) -> String {

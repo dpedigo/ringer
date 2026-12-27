@@ -426,6 +426,24 @@ impl Bus {
             .with_context(|| format!("bus: lost the connection waiting for {msg}"))
     }
 
+    /// [`Bus::request`] what must be answered with `ret` 0: the answer's data,
+    /// or an error that names the request, `what`.
+    pub async fn call(
+        &self,
+        to: u32,
+        msg: u32,
+        what: &str,
+        data: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let ack = self
+            .request(to, msg, data, timeout)
+            .await
+            .with_context(|| what.to_string())?;
+        anyhow::ensure!(ack.ret == 0, "bus: {what} failed ({})", ack.ret);
+        Ok(ack.data)
+    }
+
     pub fn post(&self, to: u32, msg: u32, data: Vec<u8>) -> Result<()> {
         self.enqueue(Outgoing {
             to,

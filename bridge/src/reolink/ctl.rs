@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde_json::Value;
 use std::future::Future;
 use std::path::Path;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{unix::OwnedWriteHalf, UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -24,7 +25,9 @@ use super::config::{self, wait_connected};
 use super::upgrade;
 use super::view;
 
-pub const DEFAULT_CTL_SOCKET: &str = "/mnt/tmp/ringer/ctl.sock";
+const DEFAULT_CTL_SOCKET: &str = "/mnt/tmp/ringer/ctl.sock";
+/// How long a bus connection of our own may take to register.
+const OWN_BUS_WAIT: Duration = Duration::from_secs(10);
 
 // How a command reaches the camera (not a doc comment: clap would show it as
 // the command's help).
@@ -37,6 +40,30 @@ pub struct BridgeArgs {
     /// The running bridge's local control socket
     #[arg(long, default_value = DEFAULT_CTL_SOCKET)]
     pub ctl_socket: String,
+}
+
+/// How a command got to the camera.
+pub enum Reached<T> {
+    /// The running bridge carried it out: what its answer gave.
+    Bridge(T),
+    /// No bridge is running: a bus connection of our own, to do it over.
+    Bus(Bus),
+}
+
+impl BridgeArgs {
+    /// Have a running bridge carry out `line` ([`request`]), or connect to the
+    /// bus.
+    pub async fn reach<T>(
+        &self,
+        line: &str,
+        on_line: impl FnMut(&str) -> Option<T>,
+    ) -> Result<Reached<T>> {
+        if let Some(done) = request(&self.ctl_socket, line, on_line).await? {
+            return Ok(Reached::Bridge(done));
+        }
+        let bus = config::connect(&self.bus, OWN_BUS_WAIT).await?;
+        Ok(Reached::Bus(bus))
+    }
 }
 
 /// `ringer store-get [--bus /dev/ROUT] [--ctl-socket ...] KEY...`: read
@@ -52,37 +79,29 @@ pub struct StoreGetArgs {
 /// Read `keys` through a running bridge's control socket if one answers,
 /// otherwise over our own bus connection.
 pub async fn store_get(args: StoreGetArgs) -> Result<Vec<Value>> {
-    let mut direct = None;
+    let mut own: Option<Bus> = None;
     let mut values = Vec::with_capacity(args.keys.len());
     for key in &args.keys {
-        if let Some(v) = get_via_ctl(&args.bridge.ctl_socket, key).await? {
-            values.push(v);
-            continue;
-        }
-        if direct.is_none() {
-            direct = Some(config::connect(&args.bridge.bus, config::BUS_WAIT).await?);
-        }
-        let bus = direct.as_ref().unwrap();
-        values.push(view::get(bus, key).await?);
+        let v = match &own {
+            Some(bus) => view::get(bus, key).await?,
+            None => {
+                let line = format!("store-get {key}");
+                match args.bridge.reach(&line, |l| Some(l.to_string())).await? {
+                    Reached::Bridge(json) => serde_json::from_str(&json)
+                        .with_context(|| format!("the bridge answered invalid JSON: {json}"))?,
+                    Reached::Bus(bus) => view::get(own.insert(bus), key).await?,
+                }
+            }
+        };
+        values.push(v);
     }
     Ok(values)
 }
 
-async fn get_via_ctl(socket: &str, key: &str) -> Result<Option<Value>> {
-    let Some(text) = request(socket, &format!("store-get {key}"), |l| Some(l.to_string())).await?
-    else {
-        return Ok(None);
-    };
-    let v = serde_json::from_str(&text)
-        .with_context(|| format!("control socket {socket} returned invalid JSON: {text}"))?;
-    Ok(Some(v))
-}
-
 /// Send one request line to a running bridge and pass each reply line to
 /// `on_line` until it returns a result; an `error` line is passed on too, then
-/// fails the request. Ok(None) if no bridge is listening, so the caller can
-/// use the bus.
-pub async fn request<T>(
+/// fails the request. Ok(None) if no bridge is listening.
+async fn request<T>(
     socket: &str,
     line: &str,
     mut on_line: impl FnMut(&str) -> Option<T>,

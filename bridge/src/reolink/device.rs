@@ -60,11 +60,23 @@ const SNAP_SIZED_RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct SnapCache {
-    full: Option<(Instant, Vec<u8>)>,
-    /// The last sized JPEG, its actual pixel size, and when it was taken.
-    sized: Option<(Instant, Vec<u8>, (u32, u32))>,
+    full: Option<Snap>,
+    sized: Option<Snap>,
     /// When a sized request failed; cuts use full snapshots for a while.
     sized_failed_at: Option<Instant>,
+}
+
+struct Snap {
+    at: Instant,
+    jpeg: Vec<u8>,
+    /// Its pixels.
+    size: (u32, u32),
+}
+
+impl Snap {
+    fn fresh(&self) -> bool {
+        self.at.elapsed() < SNAP_REUSE
+    }
 }
 
 /// Drop the cached JPEGs once they're too old to share: a full one is a
@@ -72,13 +84,9 @@ struct SnapCache {
 fn expire(cache: Arc<tokio::sync::Mutex<SnapCache>>) {
     tokio::spawn(async move {
         tokio::time::sleep(SNAP_REUSE).await;
-        let mut c = cache.lock().await;
-        let old = |at: &Instant| at.elapsed() >= SNAP_REUSE;
-        if c.full.as_ref().is_some_and(|(at, _)| old(at)) {
-            c.full = None;
-        }
-        if c.sized.as_ref().is_some_and(|(at, ..)| old(at)) {
-            c.sized = None;
+        let c = &mut *cache.lock().await;
+        for last in [&mut c.full, &mut c.sized] {
+            last.take_if(|s| !s.fresh());
         }
     });
 }
@@ -111,6 +119,30 @@ impl Device {
 
     pub fn set_pending_upgrade(&mut self, pending: recovery::PendingUpgrade) {
         self.pending_upgrade = Some(pending);
+    }
+
+    /// `last` if it's fresh and covers `width` x `height`, else a new snapshot,
+    /// kept there.
+    async fn snap(&self, last: &mut Option<Snap>, width: u32, height: u32) -> Result<Vec<u8>> {
+        let covers = |s: &&Snap| s.fresh() && s.size.0 >= width && s.size.1 >= height;
+        if let Some(s) = last.as_ref().filter(covers) {
+            return Ok(s.jpeg.clone());
+        }
+        let jpeg = snap::snap(&self.bus, width, height).await?;
+        *last = Some(Snap {
+            at: Instant::now(),
+            jpeg: jpeg.clone(),
+            size: snap::jpeg_size(&jpeg).unwrap_or((width, height)),
+        });
+        expire(self.last_snap.clone());
+        Ok(jpeg)
+    }
+
+    async fn full_snap(&self, last: &mut Option<Snap>) -> Option<Vec<u8>> {
+        self.snap(last, 0, 0)
+            .await
+            .map_err(|e| tracing::warn!("reolink snapshot: {e:#}"))
+            .ok()
     }
 }
 
@@ -258,56 +290,29 @@ impl Camera for Device {
     /// request, which pauses its bus task (0.14-0.41 s on the bench camera),
     /// the button's messages included, so there's no polling.
     async fn snapshot(&self) -> Option<Vec<u8>> {
-        let mut last = self.last_snap.lock().await;
-        if let Some((at, jpeg)) = &last.full {
-            if at.elapsed() < SNAP_REUSE {
-                return Some(jpeg.clone());
-            }
-        }
-        let jpeg = snap::snap(&self.bus)
-            .await
-            .map_err(|e| tracing::warn!("reolink snapshot: {e:#}"))
-            .ok()?;
-        last.full = Some((Instant::now(), jpeg.clone()));
-        expire(self.last_snap.clone());
-        Some(jpeg)
+        self.full_snap(&mut self.last_snap.lock().await.full).await
     }
 
     /// A sized snapshot from `device`, shared by cuts whose source it covers;
     /// falls back to the full snapshot if the camera refuses a size (the
     /// emulated `device` does, `ret -831`).
     async fn snapshot_sized(&self, width: u32, height: u32) -> Option<Vec<u8>> {
-        let mut last = self.last_snap.lock().await;
-        if last
+        let last = &mut *self.last_snap.lock().await;
+        let refused = last
             .sized_failed_at
-            .is_some_and(|at| at.elapsed() < SNAP_SIZED_RETRY)
-        {
-            drop(last);
-            return self.snapshot().await;
-        }
-        if let Some((at, jpeg, (w, h))) = &last.sized {
-            if at.elapsed() < SNAP_REUSE && *w >= width && *h >= height {
-                return Some(jpeg.clone());
-            }
-        }
-        match snap::snap_sized(&self.bus, width, height).await {
-            Ok(jpeg) => {
-                let dims = snap::jpeg_size(&jpeg).unwrap_or((width, height));
-                last.sized = Some((Instant::now(), jpeg.clone(), dims));
-                expire(self.last_snap.clone());
-                Some(jpeg)
-            }
-            Err(e) => {
-                tracing::debug!(
+            .is_some_and(|at| at.elapsed() < SNAP_SIZED_RETRY);
+        if !refused {
+            match self.snap(&mut last.sized, width, height).await {
+                Ok(jpeg) => return Some(jpeg),
+                Err(e) => tracing::debug!(
                     width,
                     height,
                     "reolink sized snapshot: {e:#}; using full snapshots for now"
-                );
-                last.sized_failed_at = Some(Instant::now());
-                drop(last);
-                self.snapshot().await
+                ),
             }
+            last.sized_failed_at = Some(Instant::now());
         }
+        self.full_snap(&mut last.full).await
     }
 
     async fn reboot(&self) -> Result<()> {
@@ -513,7 +518,7 @@ mod tests {
         let snaps = seen.lock().unwrap().snaps.clone();
         assert_eq!(snaps.len(), 1, "one bus snapshot");
         assert!(
-            snaps[0] == snap::request_sized(360, 360) || snaps[0] == snap::request_sized(640, 360),
+            snaps[0] == snap::request(360, 360) || snaps[0] == snap::request(640, 360),
             "unexpected sized request"
         );
     }
@@ -529,8 +534,8 @@ mod tests {
         assert_eq!(got, jpeg);
         let snaps = seen.lock().unwrap().snaps.clone();
         assert_eq!(snaps.len(), 2);
-        assert_eq!(snaps[0], snap::request_sized(640, 360));
-        assert_eq!(snaps[1], snap::request());
+        assert_eq!(snaps[0], snap::request(640, 360));
+        assert_eq!(snaps[1], snap::request(0, 0));
         // Within the cooldown, cuts reuse the full snapshot instead of
         // trying a sized request again.
         let again = cam.snapshot_sized(360, 360).await.unwrap();

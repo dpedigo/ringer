@@ -45,7 +45,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use super::bus::Bus;
-use super::ctl::{self, DEFAULT_CTL_SOCKET};
+use super::ctl::{BridgeArgs, Reached};
 use super::le;
 use super::store::AUTO;
 
@@ -68,13 +68,8 @@ const CHUNK: usize = 64 * 1024;
 pub struct UpgradeArgs {
     /// The .pak firmware image to flash
     pub file: PathBuf,
-    /// The running bridge's local control socket
-    #[arg(long, default_value = DEFAULT_CTL_SOCKET)]
-    pub ctl_socket: String,
-    /// The camera's internal message bus socket (used only if no bridge is
-    /// listening on --ctl-socket)
-    #[arg(long, default_value = "/dev/ROUT")]
-    pub reolink_bus: String,
+    #[command(flatten)]
+    pub bridge: BridgeArgs,
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -93,27 +88,18 @@ fn absolute(path: &Path) -> Result<PathBuf> {
 pub async fn cli(args: UpgradeArgs) -> Result<()> {
     check_pak_magic(&args.file)?;
     let path = absolute(&args.file)?;
-    if try_ctl(&args.ctl_socket, &path).await? {
-        return Ok(());
-    }
-    let bus = super::config::connect(&args.reolink_bus, BUS_WAIT).await?;
-    stage(&bus, &path).await?;
-    Ok(())
-}
-
-/// Ask a running bridge to do the upgrade over its control socket. Returns
-/// Ok(false) if no bridge is listening there, so the caller can use the bus.
-async fn try_ctl(socket: &str, path: &Path) -> Result<bool> {
-    let done = ctl::request(socket, &format!("upgrade {}", path.display()), |l| {
+    let request = format!("upgrade {}", path.display());
+    let reached = args.bridge.reach(&request, |l| {
         println!("{l}");
         (l == "ok").then_some(())
-    })
-    .await?;
-    Ok(done.is_some())
+    });
+    match reached.await? {
+        Reached::Bridge(()) => Ok(()),
+        Reached::Bus(bus) => stage(&bus, &path).await,
+    }
 }
 
-/// Wait for the bus; longer than a config call, as `upgrade` from the
-/// command line connects a fresh client.
+/// Wait for the bus, longer than a config call.
 pub(super) async fn wait_connected(bus: &Bus) -> Result<()> {
     super::config::wait_connected_for(bus, BUS_WAIT).await
 }
@@ -188,49 +174,35 @@ where
     let file_name = staged.as_str();
     tracing::info!(file = %path.display(), staged = file_name, "staging firmware");
     let mut check = vec![0u8; 132];
-    let name_bytes = file_name.as_bytes();
-    let n = name_bytes.len().min(127);
-    check[4..4 + n].copy_from_slice(&name_bytes[..n]);
-    let ack = bus
-        .request(AUTO, MSG_UPDATE_CHECK_VER, check, TIMEOUT)
-        .await
-        .context("MSG_UPDATE_CHECK_VER")?;
-    ensure_ack(&ack, "MSG_UPDATE_CHECK_VER")?;
-    let code = le::get(&ack.data, 0).context("MSG_UPDATE_CHECK_VER: short answer")?;
+    le::put_str(&mut check, 4, 128, file_name.as_bytes())?;
+    let what = "MSG_UPDATE_CHECK_VER";
+    let answer = bus
+        .call(AUTO, MSG_UPDATE_CHECK_VER, what, check, TIMEOUT)
+        .await?;
+    let code = le::get(&answer, 0).context("MSG_UPDATE_CHECK_VER: short answer")?;
     match code {
         2 => {}
         0 => bail!("upgrade: {file_name} is the installed version"),
         other => bail!("upgrade: version check failed (code {other})"),
     }
 
-    let ack = bus
-        .request(AUTO, MSG_UPDATE_PREPARE, Vec::new(), TIMEOUT)
-        .await
-        .context("MSG_UPDATE_PREPARE")?;
-    ensure_ack(&ack, "MSG_UPDATE_PREPARE")?;
+    let what = "MSG_UPDATE_PREPARE";
+    bus.call(AUTO, MSG_UPDATE_PREPARE, what, Vec::new(), TIMEOUT)
+        .await?;
 
     progress(0, total, 0);
     upload(path, file_name, total, &mut progress).await?;
 
     let start = le::words(&[0, 0, 0, 2, 1], UPDATE_START_LEN);
-    let ack = bus
-        .request(AUTO, MSG_UPDATE_START, start, TIMEOUT)
-        .await
-        .context("MSG_UPDATE_START")?;
-    ensure_ack(&ack, "MSG_UPDATE_START")?;
-    if let Ok(code) = le::get(&ack.data, 0) {
+    let answer = bus
+        .call(AUTO, MSG_UPDATE_START, "MSG_UPDATE_START", start, TIMEOUT)
+        .await?;
+    if let Ok(code) = le::get(&answer, 0) {
         if code != 0 {
             bail!("upgrade: start failed (code {code})");
         }
     }
     tracing::info!("upgrade started; the camera will reboot");
-    Ok(())
-}
-
-fn ensure_ack(ack: &super::bus::Ack, what: &str) -> Result<()> {
-    if ack.ret != 0 {
-        bail!("upgrade: {what} failed (ret {})", ack.ret);
-    }
     Ok(())
 }
 

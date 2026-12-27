@@ -25,7 +25,7 @@ use crate::reolink::bus::Bus;
 use crate::reolink::le;
 use crate::reolink::store;
 use crate::reolink::timezone::TimeZone;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use std::time::Duration;
 
@@ -96,11 +96,10 @@ pub async fn set_record_mode(bus: &Bus, mode: RecordMode) -> Result<()> {
 /// The stock API sends one storage, number 0, with fs type 1 (an IPC's).
 pub async fn format_card(bus: &Bus) -> Result<()> {
     let d = le::words(&[1, 0, 1], 72);
-    let a = bus
-        .request(STG, MSG_STG_FORMAT, d, Duration::from_secs(60))
-        .await?;
-    ensure!(a.ret == 0, "MSG_STG_FORMAT failed ({})", a.ret);
-    Ok(())
+    let timeout = Duration::from_secs(60);
+    bus.call(STG, MSG_STG_FORMAT, "MSG_STG_FORMAT", d, timeout)
+        .await
+        .map(drop)
 }
 
 /// Unmount the mounted SD card from the bridge process (lazy, so recorder's
@@ -206,14 +205,12 @@ fn parse_stg_info(data: &[u8]) -> Result<Option<(u64, u64)>> {
 /// The mounted SD card's state over the bus (`MSG_STG_INFO_GET` to module
 /// `STG_`). `/proc/mounts` supplies only the mount point and sysfs the serial.
 pub async fn card_info_bus(bus: &Bus) -> Result<Option<SdCard>> {
-    let ack = bus
-        .request(STG, MSG_STG_INFO_GET, Vec::new(), TIMEOUT)
+    let what = "MSG_STG_INFO_GET";
+    let info = bus
+        .call(STG, MSG_STG_INFO_GET, what, Vec::new(), TIMEOUT)
         .await?;
-    if ack.ret != 0 {
-        bail!("MSG_STG_INFO_GET failed: ret {}", ack.ret);
-    }
-    let Some((size, used)) = parse_stg_info(&ack.data)? else {
-        tracing::debug!(len = ack.data.len(), "MSG_STG_INFO_GET: no mounted card");
+    let Some((size, used)) = parse_stg_info(&info)? else {
+        tracing::debug!(len = info.len(), "MSG_STG_INFO_GET: no mounted card");
         return Ok(None);
     };
     let (mount_point, device) =
@@ -225,7 +222,7 @@ pub async fn card_info_bus(bus: &Bus) -> Result<Option<SdCard>> {
         used,
     };
     tracing::debug!(
-        len = ack.data.len(),
+        len = info.len(),
         mount = %card.mount_point,
         size = card.size,
         used = card.used,

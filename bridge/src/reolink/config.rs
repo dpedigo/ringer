@@ -13,7 +13,7 @@ use super::store;
 use crate::camera::Encoder;
 
 /// How long a bus config call waits for the bus to register.
-pub const BUS_WAIT: Duration = Duration::from_secs(5);
+const BUS_WAIT: Duration = Duration::from_secs(5);
 
 pub async fn wait_connected(bus: &Bus) -> Result<()> {
     wait_connected_for(bus, BUS_WAIT).await

@@ -4,7 +4,11 @@
 #![allow(dead_code)]
 
 use futures_util::{SinkExt, StreamExt};
+use ringer::camera::settings::Change;
+use ringer::camera::{Camera, Capabilities, Event, RecordStream, Recording, SdCard, TalkSink};
+use ringer::media::sink::Target;
 use ringer::protect::tls;
+use ringer::reolink::timezone::TimeZone;
 use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -241,6 +245,63 @@ pub fn fresh_dir(dir: PathBuf) -> PathBuf {
 /// An empty directory for the test `name`.
 pub fn test_dir(name: &str) -> PathBuf {
     fresh_dir(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name))
+}
+
+/// A camera without a camera: it has `caps`, records the settings it is asked
+/// to apply, and the test fires its events.
+#[derive(Default)]
+pub struct FakeCam {
+    pub caps: Capabilities,
+    pub applied: Option<mpsc::UnboundedSender<Change>>,
+    /// Where its events go, once started.
+    pub events: Arc<Mutex<Option<mpsc::UnboundedSender<Event>>>>,
+    /// Its SD card's directory and timezone.
+    pub card: Option<(PathBuf, TimeZone)>,
+}
+
+impl Camera for FakeCam {
+    fn capabilities(&self) -> Capabilities {
+        self.caps.clone()
+    }
+    fn start(&self, events: mpsc::UnboundedSender<Event>) {
+        *self.events.lock().unwrap() = Some(events);
+    }
+    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
+        anyhow::bail!("a fake camera has no video")
+    }
+    async fn snapshot(&self) -> Option<Vec<u8>> {
+        None
+    }
+    async fn reboot(&self) -> anyhow::Result<()> {
+        anyhow::bail!("a fake camera doesn't reboot")
+    }
+    fn talk(&self) -> Option<Box<dyn TalkSink>> {
+        None
+    }
+    async fn apply(&self, change: Change) -> anyhow::Result<()> {
+        if let Some(applied) = &self.applied {
+            applied.send(change).ok();
+        }
+        Ok(())
+    }
+    fn sd_card(&self) -> Option<SdCard> {
+        let (card, _) = self.card.as_ref()?;
+        Some(SdCard {
+            mount_point: card.to_string_lossy().into_owned(),
+            serial: "TESTSERIAL".into(),
+            size: 64 * 1024 * 1024 * 1024,
+            used: 1024 * 1024,
+        })
+    }
+    async fn recordings(&self, begin_ms: u64, end_ms: u64) -> anyhow::Result<Vec<Recording>> {
+        let Some((card, tz)) = &self.card else {
+            return Ok(Vec::new());
+        };
+        let main = RecordStream::Main;
+        Ok(ringer::reolink::sd::recordings_in(
+            card, begin_ms, end_ms, tz, main,
+        ))
+    }
 }
 
 /// The bridge with its state in `dir`, listening on free ports; `extra` are

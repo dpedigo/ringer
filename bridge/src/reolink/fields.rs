@@ -253,10 +253,7 @@ impl Stored for Name {
         Ok(Name(le::cstr(b, off, Self::LEN)))
     }
     fn store(&self, b: &mut [u8], off: usize) -> Result<()> {
-        let dst = b.get_mut(off..off + Self::LEN).context("past the end")?;
-        dst.fill(0);
-        dst[..self.0.len()].copy_from_slice(self.0.as_bytes());
-        Ok(())
+        le::put_str(b, off, Self::LEN, self.0.as_bytes())
     }
 }
 

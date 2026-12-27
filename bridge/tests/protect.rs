@@ -10,52 +10,15 @@
 //! whole life.
 
 use ringer::camera::settings::{Change, Image, IrMode};
-use ringer::camera::{BBox, Camera, Capabilities, Event, ObjectType, TalkSink};
-use ringer::media::sink::Target;
+use ringer::camera::{BBox, Capabilities, Event, ObjectType};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-
-/// A camera that applies settings by recording them, and whose events the
-/// test fires.
-struct FakeCam {
-    applied: UnboundedSender<Change>,
-    events: Arc<Mutex<Option<UnboundedSender<Event>>>>,
-}
-
-impl Camera for FakeCam {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            privacy_masks: Some(4),
-            objects: vec![ObjectType::Person, ObjectType::Vehicle, ObjectType::Animal],
-            ..Capabilities::default()
-        }
-    }
-    fn start(&self, events: UnboundedSender<Event>) {
-        *self.events.lock().unwrap() = Some(events);
-    }
-    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera has no video")
-    }
-    async fn snapshot(&self) -> Option<Vec<u8>> {
-        None
-    }
-    async fn reboot(&self) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera doesn't reboot")
-    }
-    fn talk(&self) -> Option<Box<dyn TalkSink>> {
-        None
-    }
-    async fn apply(&self, change: Change) -> anyhow::Result<()> {
-        self.applied.send(change).ok();
-        Ok(())
-    }
-}
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 mod common;
 
-use common::{adopt, discover, scan, step, FakeProtect, MAC, TOKEN};
+use common::{adopt, discover, scan, step, FakeCam, FakeProtect, MAC, TOKEN};
 
 async fn applied(rx: &mut UnboundedReceiver<Change>, what: &str) -> Change {
     step(what, rx.recv()).await.expect("applier running")
@@ -71,8 +34,14 @@ async fn adopt_session_settings_events_and_reconnect() {
     let (applied_tx, mut applied_rx) = mpsc::unbounded_channel();
     let events = Arc::new(Mutex::new(None));
     let cam = FakeCam {
-        applied: applied_tx,
+        caps: Capabilities {
+            privacy_masks: Some(4),
+            objects: vec![ObjectType::Person, ObjectType::Vehicle, ObjectType::Animal],
+            ..Capabilities::default()
+        },
+        applied: Some(applied_tx),
         events: events.clone(),
+        card: None,
     };
     let bridge = common::bridge(&dir, "g4doorbell", &[]).await;
     let (adopt_port, discovery_port) = (bridge.dev.adopt_port, bridge.dev.discovery_port);

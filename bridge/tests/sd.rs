@@ -4,64 +4,20 @@
 //! answers `ListSDRequest` and `ChangeNvrSettings` and advertises the edge
 //! recording flags only with a card attached.
 
-use ringer::camera::{Camera, Capabilities, Event, Recording, SdCard, TalkSink};
-use ringer::media::sink::Target;
+use ringer::camera::{Capabilities, Recording};
 use ringer::protect::tls;
 use ringer::reolink::bus::fake_router;
 use ringer::reolink::le;
 use ringer::reolink::timezone::TimeZone;
 use serde_json::json;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::UnboundedSender;
 
 mod common;
 
-struct FakeCam {
-    card: PathBuf,
-}
-
-impl Camera for FakeCam {
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            sd_card: true,
-            ..Capabilities::default()
-        }
-    }
-    fn start(&self, _events: UnboundedSender<Event>) {}
-    async fn stream(&self, _to: &Target) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera has no video")
-    }
-    async fn snapshot(&self) -> Option<Vec<u8>> {
-        None
-    }
-    async fn reboot(&self) -> anyhow::Result<()> {
-        anyhow::bail!("a fake camera doesn't reboot")
-    }
-    fn talk(&self) -> Option<Box<dyn TalkSink>> {
-        None
-    }
-    fn sd_card(&self) -> Option<SdCard> {
-        Some(SdCard {
-            mount_point: self.card.to_string_lossy().into_owned(),
-            serial: "TESTSERIAL".into(),
-            size: 64 * 1024 * 1024 * 1024,
-            used: 1024 * 1024,
-        })
-    }
-    async fn recordings(&self, begin_ms: u64, end_ms: u64) -> anyhow::Result<Vec<Recording>> {
-        Ok(ringer::reolink::sd::recordings_in(
-            &self.card,
-            begin_ms,
-            end_ms,
-            &test_tz(),
-            ringer::camera::RecordStream::Main,
-        ))
-    }
-}
+use common::FakeCam;
 
 /// The camera's default timezone payload: 28800 (POSIX +08:00 = UTC-8), no DST.
 fn test_tz() -> TimeZone {
@@ -122,7 +78,14 @@ async fn sd_card_storage_and_download() {
 
     let protect = common::FakeProtect::bind().await;
     let console = protect.console();
-    let cam = FakeCam { card: card.clone() };
+    let cam = FakeCam {
+        caps: Capabilities {
+            sd_card: true,
+            ..Capabilities::default()
+        },
+        card: Some((card.clone(), test_tz())),
+        ..FakeCam::default()
+    };
     let extra = ["--host", &console, "--token", common::TOKEN];
     let bridge = common::bridge(&dir, "g4doorbell", &extra).await;
 
