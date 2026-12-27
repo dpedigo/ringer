@@ -69,12 +69,6 @@ fn nal_types_irap_and_length_prefixed_framing() {
     au.extend_from_slice(&idr);
     let units = hevc::split_length_prefixed(&au, 4);
     assert_eq!(units, vec![&vps[..], &idr[..]]);
-    assert!(hevc::au_has_irap(&au, 4));
-    let trail = [1u8 << 1, 0x01, 0x9a];
-    let mut non_key = Vec::new();
-    non_key.extend_from_slice(&(trail.len() as u32).to_be_bytes());
-    non_key.extend_from_slice(&trail);
-    assert!(!hevc::au_has_irap(&non_key, 4));
     let mut sets = ParameterSets::default();
     assert!(sets.set(&vps));
     assert!(!sets.set(&vps), "unchanged");
@@ -87,7 +81,8 @@ fn nal_types_irap_and_length_prefixed_framing() {
 fn muxer_emits_unifi_hevc_config_and_frames() {
     let sets = sample_sets();
     let mut m = Muxer::new();
-    let hdr = m.hevc_sequence_header(&sets);
+    let mut hdr = Vec::new();
+    m.hevc_sequence_header(&sets.unifi_config().unwrap(), &mut hdr);
     let ts = flv_tags(&hdr);
     assert!(ts.iter().any(|(k, _)| *k == TAG_OPUS), "Opus header");
     let cfg = ts
@@ -98,19 +93,13 @@ fn muxer_emits_unifi_hevc_config_and_frames() {
     assert_eq!(&cfg[..2], &[0x68, 0x01]);
     assert_eq!(&cfg[2..], &sets.unifi_config().unwrap()[2..]);
 
-    // A keyframe with parameter sets and AUD in band, plus an IDR slice (19).
-    // Pass keyframe=false: the IRAP NAL must still mark it as a keyframe.
-    let vps = sets.vps.clone().unwrap();
-    let sps = sets.sps.clone().unwrap();
-    let pps = sets.pps.clone().unwrap();
-    let aud = [0x46u8, 0x01, 0x50];
+    let mut feed = |nal: &[u8], ts, keyframe| {
+        let mut out = Vec::new();
+        m.feed_access_unit(VideoCodec::H265, &[nal], ts, keyframe, &mut out);
+        (out, m.stats.keyframes)
+    };
     let idr = [0x26u8, 0x01, 0xaf, 0x08, 0x80];
-    let mut au = Vec::new();
-    for nal in [&vps[..], &sps[..], &pps[..], &aud[..], &idr[..]] {
-        au.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-        au.extend_from_slice(nal);
-    }
-    let out = m.feed_hevc_access_unit(&au, 0, false);
+    let (out, keyframes) = feed(&idr, 0, true);
     let ts = flv_tags(&out);
     assert_eq!(
         ts.iter().filter(|(k, _)| *k == TAG_SCRIPT).count(),
@@ -119,32 +108,18 @@ fn muxer_emits_unifi_hevc_config_and_frames() {
     );
     let body = &ts.last().unwrap().1;
     assert_eq!(&body[..5], &[0x18, 1, 0, 0, 0], "key frame, codec 8");
-    let units = hevc::split_length_prefixed(&body[5..], 4);
-    assert_eq!(units, vec![&idr[..]], "VPS/SPS/PPS/AUD stripped");
-    assert_eq!(m.stats.keyframes, 1);
+    assert_eq!(hevc::split_length_prefixed(&body[5..], 4), vec![&idr[..]]);
+    assert_eq!(keyframes, 1);
 
     // An inter frame (Trail N, type 1) is frame type 2, no sync tags.
     let trail = [0x02u8, 0x01, 0x9a];
-    let mut p = Vec::new();
-    p.extend_from_slice(&(trail.len() as u32).to_be_bytes());
-    p.extend_from_slice(&trail);
-    let out = m.feed_hevc_access_unit(&p, 66, false);
+    let (out, keyframes) = feed(&trail, 66, false);
     let ts = flv_tags(&out);
     assert!(!ts.iter().any(|(k, _)| *k == TAG_SCRIPT));
     let body = &ts.last().unwrap().1;
     assert_eq!(&body[..5], &[0x28, 1, 0, 0, 0], "inter frame, codec 8");
     assert_eq!(hevc::split_length_prefixed(&body[5..], 4), vec![&trail[..]]);
-    assert_eq!(m.stats.keyframes, 1);
-
-    // An IRAP type 21 (CRA) with keyframe=false also counts as a keyframe.
-    let cra = [0x2au8, 0x01, 0xaf];
-    let mut c = Vec::new();
-    c.extend_from_slice(&(cra.len() as u32).to_be_bytes());
-    c.extend_from_slice(&cra);
-    let out = m.feed_hevc_access_unit(&c, 132, false);
-    assert_eq!(m.stats.keyframes, 2);
-    let ts = flv_tags(&out);
-    assert_eq!(ts.last().unwrap().1[0], 0x18);
+    assert_eq!(keyframes, 1);
 }
 
 #[test]

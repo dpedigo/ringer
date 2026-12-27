@@ -1,11 +1,11 @@
 //! Video and audio from the shared-memory stream buffers to Protect.
 //!
 //! Reads Annex B video and ADTS AAC audio frames from [`Reader`], converts the
-//! video to AVC length-prefixed access units and the audio to raw AAC access
-//! units, derives the avcC (SPS/PPS) and AudioSpecificConfig from the frames,
-//! and feeds [`xflv::Muxer`] and [`sink::Sink`]. If the buffer cannot be opened
-//! or no keyframe arrives within a few seconds it returns an error and the
-//! stream task retries.
+//! video to NAL units and the audio to raw AAC access units, derives the avcC
+//! (SPS/PPS) and AudioSpecificConfig from the frames, and feeds
+//! [`xflv::Muxer`] and [`sink::Sink`]. If the buffer cannot be opened or no
+//! keyframe arrives within a few seconds it returns an error and the stream
+//! task retries.
 //!
 //! The camera's `device` interleaves audio frames into each video stream
 //! buffer with format index 4 (`'5'`), codec char `'0'`: a 16 kHz mono AAC-LC
@@ -17,31 +17,17 @@ use crate::camera::{Au, Event, VideoCodec};
 use crate::media::hevc::{self, annex_b_nals};
 use crate::media::{audio::AAC_RATES, sink, xflv};
 use anyhow::{bail, Context, Result};
-use futures_util::StreamExt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// How long to wait for a keyframe after opening the buffer (Protect's high
 /// stream IDR interval defaults to 5 s).
 const KEYFRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn wait_for_keyframe(channel: u32, stream: u32) -> Result<(Reader, Frame, Vec<u8>)> {
-    let mut reader = Reader::open(channel, stream)?;
-    let info = reader.info_buffer();
-    let deadline = Instant::now() + KEYFRAME_TIMEOUT;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            bail!("no keyframe within {} s", KEYFRAME_TIMEOUT.as_secs());
-        }
-        let Some(frame) = reader.next_frame_timeout(remaining)? else {
-            bail!("no keyframe within {} s", KEYFRAME_TIMEOUT.as_secs());
-        };
-        if let FrameKind::Video { keyframe: true, .. } = frame.kind {
-            return Ok((reader, frame, info));
-        }
-    }
-}
+/// Audio waits for the next picture, to go out in one send with it: on the
+/// doorbell's Wi-Fi a send takes over 1 ms of its one core, however small.
+/// With this many audio frames (64 ms each) waiting they go without one.
+const AUDIO_WAITS: u32 = 2;
 
 fn make_avcc(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     if sps.len() < 4 || pps.is_empty() {
@@ -55,6 +41,13 @@ fn make_avcc(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     v.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     v.extend_from_slice(pps);
     Some(v)
+}
+
+/// What [`xflv::Muxer::feed_access_unit`] takes of a frame.
+struct Picture<'a> {
+    nals: Vec<&'a [u8]>,
+    ts_ms: u32,
+    keyframe: bool,
 }
 
 struct VideoFeed {
@@ -96,35 +89,26 @@ impl VideoFeed {
         }
     }
 
-    /// The sequence header, if there is one that wasn't sent yet.
-    fn new_header(&mut self, mux: &mut xflv::Muxer) -> Option<Vec<u8>> {
+    /// Append the sequence header, if there is one that wasn't sent yet. False
+    /// if there is none at all.
+    fn new_header(&mut self, mux: &mut xflv::Muxer, out: &mut Vec<u8>) -> bool {
         let cfg = match self.codec {
             VideoCodec::H264 => self.avcc.clone(),
             VideoCodec::H265 => self.sets.unifi_config(),
-        }?;
-        if self.sent.as_ref() == Some(&cfg) {
-            return None;
-        }
-        let tag = match self.codec {
-            VideoCodec::H264 => mux.avc_sequence_header(&cfg),
-            VideoCodec::H265 => mux.hevc_sequence_header(&self.sets),
         };
-        self.sent = Some(cfg);
-        Some(tag)
-    }
-
-    /// The tags for an access unit from [`VideoFeed::prepare`].
-    fn tags(&self, mux: &mut xflv::Muxer, au: &[u8], ts: u32, keyframe: bool) -> Vec<u8> {
-        match self.codec {
-            VideoCodec::H264 => mux.feed_access_unit(au, ts, keyframe),
-            VideoCodec::H265 => mux.feed_hevc_access_unit(au, ts, keyframe),
+        if let Some(cfg) = cfg.filter(|cfg| self.sent.as_ref() != Some(cfg)) {
+            match self.codec {
+                VideoCodec::H264 => mux.avc_sequence_header(&cfg, out),
+                VideoCodec::H265 => mux.hevc_sequence_header(&cfg, out),
+            }
+            self.sent = Some(cfg);
         }
+        self.sent.is_some()
     }
 
-    /// Convert one stream-buffer frame to a length-prefixed access unit:
-    /// `(au, timestamp_ms, keyframe)`. Returns None for audio or frames with
+    /// The picture in one stream-buffer frame. None for audio or frames with
     /// no VCL NALs.
-    fn prepare(&mut self, frame: &Frame) -> Result<Option<(Vec<u8>, u32, bool)>> {
+    fn prepare<'a>(&mut self, frame: &'a Frame) -> Result<Option<Picture<'a>>> {
         let FrameKind::Video { codec, keyframe } = frame.kind else {
             return Ok(None);
         };
@@ -134,30 +118,19 @@ impl VideoFeed {
                 self.codec
             );
         }
-        let nals = annex_b_nals(&frame.data);
-        if nals.is_empty() {
-            return Ok(None);
-        }
+        let mut nals = annex_b_nals(&frame.data);
         self.update_params(&nals);
         let has_key = match self.codec {
             VideoCodec::H264 => nals.iter().any(|n| n[0] & 0x1f == 5),
             VideoCodec::H265 => nals.iter().any(|n| hevc::is_irap(n)),
         };
         let key = keyframe || has_key;
-        let mut au = Vec::new();
-        for nal in &nals {
-            // Parameter sets/AUD travel in the sequence header, not frames.
-            let param = match self.codec {
-                VideoCodec::H264 => matches!(nal[0] & 0x1f, 7..=9),
-                VideoCodec::H265 => hevc::is_parameter_set(nal) || hevc::is_aud(nal),
-            };
-            if param {
-                continue;
-            }
-            au.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            au.extend_from_slice(nal);
-        }
-        if au.is_empty() {
+        // Parameter sets/AUD travel in the sequence header, not frames.
+        nals.retain(|nal| match self.codec {
+            VideoCodec::H264 => !xflv::is_avc_param(nal),
+            VideoCodec::H265 => !hevc::is_parameter_set(nal) && !hevc::is_aud(nal),
+        });
+        if nals.is_empty() {
             return Ok(None);
         }
         let ready = match self.codec {
@@ -176,7 +149,11 @@ impl VideoFeed {
         // The stock stream buffer stores encoder PTS in microseconds (the
         // stock rtsp code divides it by 1000 to compare against 1000 ms).
         let ts_ms = (frame.pts / 1000) as u32;
-        Ok(Some((au, ts_ms, key)))
+        Ok(Some(Picture {
+            nals,
+            ts_ms,
+            keyframe: key,
+        }))
     }
 }
 
@@ -265,10 +242,15 @@ pub async fn stream_once(
 ) -> Result<()> {
     let ctx = || format!("stream buffer ch{channel} stream{stream}");
     let key = t.key.as_str();
-    let opened = tokio::task::spawn_blocking(move || wait_for_keyframe(channel, stream))
-        .await
-        .context("stream buffer reader task")?;
-    let (reader, first, info) = opened.with_context(ctx)?;
+    let mut reader = Reader::open(channel, stream).with_context(ctx)?;
+    let first = match tokio::time::timeout(KEYFRAME_TIMEOUT, reader.next_frame()).await {
+        Ok(frame) => frame?,
+        Err(_) => bail!(
+            "{}: no keyframe within {} s",
+            ctx(),
+            KEYFRAME_TIMEOUT.as_secs()
+        ),
+    };
     let codec = match first.kind {
         FrameKind::Video { codec, .. } => codec,
         FrameKind::Audio { .. } => bail!("{}: first frame was audio", ctx()),
@@ -280,65 +262,68 @@ pub async fn stream_once(
         }
     };
     objects(&first);
-    let mut feed = VideoFeed::new(codec, &info);
-    let (au, ts, keyframe) = feed
+    let mut feed = VideoFeed::new(codec, &reader.info_buffer()?);
+    let pic = feed
         .prepare(&first)
         .with_context(ctx)?
         .with_context(|| format!("{}: keyframe had no video", ctx()))?;
-    // Each copy of the keyframe is dropped once used: this function runs as
-    // long as the stream does.
-    drop((first, info));
 
     let mut mux = xflv::Muxer::new();
     let mut sink = sink::Sink::connect(t, &mux).await?;
-    let header = feed
-        .new_header(&mut mux)
-        .context("stream buffer has no parameter sets")?;
-    sink.write(&header).await?;
-    let out = feed.tags(&mut mux, &au, ts, keyframe);
-    drop(au);
-    sink.write(&out).await?;
-    drop(out);
+    // What to send next.
+    let mut out = Vec::new();
+    if !feed.new_header(&mut mux, &mut out) {
+        bail!("stream buffer has no parameter sets");
+    }
+    mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
+    reader.recycle(first);
+    sink.send(&mut out).await?;
     tracing::info!(key, channel, stream, codec = ?codec, "stream buffer media connected");
 
     let mut audio = AudioFeed::new();
-    let mut frames = Box::pin(reader.into_stream());
+    let mut audio_waiting = 0;
     loop {
-        // Behind, the next frame is always ready, and this loop would keep the
-        // only thread for seconds at a time: pings, events and the bus wait.
-        tokio::task::yield_now().await;
         tokio::select! {
-            item = frames.next() => {
-                let Some(item) = item else { bail!("stream buffer reader ended"); };
-                let frame = item?;
-                match frame.kind {
+            frame = reader.next_frame() => {
+                let frame = frame?;
+                let ready = match frame.kind {
                     FrameKind::Audio { format } => {
                         for (au, ts_ms, new_cfg) in audio.prepare(format, &frame.data) {
                             if let Some((asc, rate, channels)) = new_cfg {
-                                let out = mux.aac_sequence_header(&asc);
-                                sink.write(&out).await?;
+                                mux.aac_sequence_header(&asc, &mut out);
                                 mux.enable_transcoder(&asc, rate, channels);
                             }
                             mux.push_aac(key, &au);
-                            let out = mux.feed_audio_frame(&au, ts_ms);
-                            sink.write(&out).await?;
+                            mux.feed_audio_frame(&au, ts_ms, &mut out);
                         }
+                        audio_waiting += 1;
+                        audio_waiting >= AUDIO_WAITS
                     }
                     FrameKind::Video { .. } => {
                         objects(&frame);
-                        let Some((au, ts, keyframe)) = feed.prepare(&frame)? else { continue; };
-                        let header = if keyframe { feed.new_header(&mut mux) } else { None };
-                        let mut out = feed.tags(&mut mux, &au, ts, keyframe);
-                        if let Some(h) = header {
-                            out.splice(..0, h);
+                        let pic = feed.prepare(&frame)?;
+                        if let Some(pic) = &pic {
+                            if pic.keyframe {
+                                feed.new_header(&mut mux, &mut out);
+                            }
+                            mux.feed_access_unit(codec, &pic.nals, pic.ts_ms, pic.keyframe, &mut out);
                         }
-                        sink.write(&out).await?;
+                        pic.is_some()
                     }
+                };
+                reader.recycle(frame);
+                if !ready {
+                    continue;
                 }
+                sink.send(&mut out).await?;
+                audio_waiting = 0;
             }
             r = sink.watch_server(&mux) => r?,
         }
         sink.report(&mux);
+        // Behind, the next frame is always ready, and this loop would keep the
+        // only thread for seconds at a time: pings, events and the bus wait.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -366,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn converts_frames_to_avc_access_units() {
+    fn takes_the_picture_out_of_a_frame() {
         let sps = [0x67u8, 0x42, 0xc0, 0x1e];
         let pps = [0x68u8, 0xce, 0x3c, 0x80];
         let idr = [0x65u8, 0x88, 0x84, 0x01];
@@ -386,11 +371,45 @@ mod tests {
             data: payload,
         };
         let mut feed = VideoFeed::new(VideoCodec::H264, &[]);
-        let (au, ts, key) = feed.prepare(&frame).unwrap().unwrap();
-        assert_eq!((ts, key), (2000, true));
-        assert_eq!(&au[..4], &(idr.len() as u32).to_be_bytes());
-        assert_eq!(&au[4..], &idr);
+        let pic = feed.prepare(&frame).unwrap().unwrap();
+        assert_eq!((pic.ts_ms, pic.keyframe), (2000, true));
+        assert_eq!(pic.nals, [&idr[..]], "SPS and PPS go in the header");
         assert!(feed.avcc.is_some());
+    }
+
+    /// H.265 parameter sets and AUD in a frame go in the header, and an IRAP
+    /// NAL makes it a keyframe when the stream buffer doesn't say so.
+    #[test]
+    fn h265_params_are_stripped_and_an_irap_is_a_keyframe() {
+        let frame = |nals: &[&[u8]]| Frame {
+            kind: FrameKind::Video {
+                codec: VideoCodec::H265,
+                keyframe: false,
+            },
+            pts: 0,
+            time: 0,
+            ai: None,
+            data: nals
+                .iter()
+                .flat_map(|n| [&[0, 0, 0, 1], *n].concat())
+                .collect(),
+        };
+        let vps = [0x40u8, 0x01, 0x0c];
+        let sps = [0x42u8, 0x01, 0x01];
+        let pps = [0x44u8, 0x01, 0xc1];
+        let aud = [0x46u8, 0x01, 0x50];
+        let idr = [0x26u8, 0x01, 0xaf, 0x08, 0x80];
+        let cra = [0x2au8, 0x01, 0xaf];
+        let trail = [0x02u8, 0x01, 0x9a];
+        let mut feed = VideoFeed::new(VideoCodec::H265, &[]);
+        let first = frame(&[&vps, &sps, &pps, &aud, &idr]);
+        let pic = feed.prepare(&first).unwrap().unwrap();
+        assert_eq!((pic.nals, pic.keyframe), (vec![&idr[..]], true));
+        for (nal, is_key) in [(cra, true), (trail, false)] {
+            let f = frame(&[&nal]);
+            let pic = feed.prepare(&f).unwrap().unwrap();
+            assert_eq!((pic.nals, pic.keyframe), (vec![&nal[..]], is_key));
+        }
     }
 
     #[test]

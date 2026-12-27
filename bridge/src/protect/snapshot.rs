@@ -188,7 +188,7 @@ async fn behind_the_video<T: Send + 'static>(
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let one = ONE.lock().await;
     let (tx, rx) = tokio::sync::oneshot::channel();
-    // Not tokio's pool: its threads go on to read video at the same priority.
+    // Not tokio's pool: its threads would keep the low priority for other work.
     std::thread::spawn(move || {
         let _one = one;
         // Linux sets the calling thread's priority only.

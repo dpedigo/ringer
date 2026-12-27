@@ -113,6 +113,13 @@ impl Sink {
         Ok(())
     }
 
+    /// Write `out` and empty it, keeping its buffer for the next frame.
+    pub async fn send(&mut self, out: &mut Vec<u8>) -> Result<()> {
+        self.write(out).await?;
+        out.clear();
+        Ok(())
+    }
+
     /// Wait for the server to send something. Protect sends nothing useful on
     /// this socket, so this only returns to report that it closed (Err).
     pub async fn watch_server(&mut self, mux: &xflv::Muxer) -> Result<()> {

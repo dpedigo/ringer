@@ -21,6 +21,7 @@
 //!     in the AVC sequence header).
 
 use super::hevc;
+use crate::camera::VideoCodec;
 use crate::clock::now_ms;
 use std::sync::{Mutex, OnceLock};
 
@@ -105,39 +106,44 @@ fn script_body(name: &str, obj: Amf) -> Vec<u8> {
 }
 
 /// Append one FLV tag (header, body, PreviousTagSize) followed by its
-/// extended-FLV 16-byte block (clock rate, ticks).
-fn write_tag(out: &mut Vec<u8>, kind: u8, ts_ms: u32, body: &[u8], clock: u64, ticks: u64) {
-    let size = body.len() as u32;
-    out.reserve(31 + body.len());
-    out.push(kind);
-    out.extend_from_slice(&size.to_be_bytes()[1..]);
-    out.extend_from_slice(&ts_ms.to_be_bytes()[1..]);
-    out.push((ts_ms >> 24) as u8);
-    out.extend_from_slice(&[0, 0, 0]);
-    out.extend_from_slice(body);
+/// extended-FLV 16-byte block (clock rate, ticks). `body` appends the body.
+fn write_tag_with(
+    out: &mut Vec<u8>,
+    kind: u8,
+    ts_ms: u32,
+    clock: u64,
+    ticks: u64,
+    body: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = out.len();
+    let [ts_high, ts @ ..] = ts_ms.to_be_bytes();
+    out.extend_from_slice(&[kind, 0, 0, 0]); // the size, set below
+    out.extend_from_slice(&ts);
+    out.extend_from_slice(&[ts_high, 0, 0, 0]);
+    body(out);
+    let size = (out.len() - start - 11) as u32;
+    out[start + 1..start + 4].copy_from_slice(&size.to_be_bytes()[1..]);
     out.extend_from_slice(&(11 + size).to_be_bytes());
     out.extend_from_slice(&(clock as u32).to_be_bytes());
     out.extend_from_slice(&[0; 8]);
     out.extend_from_slice(&(ticks as u32).to_be_bytes());
 }
 
+fn write_tag(out: &mut Vec<u8>, kind: u8, ts_ms: u32, body: &[u8], clock: u64, ticks: u64) {
+    out.reserve(31 + body.len());
+    write_tag_with(out, kind, ts_ms, clock, ticks, |out| {
+        out.extend_from_slice(body)
+    });
+}
+
 /// SPS, PPS and AUD travel in the sequence header, not frames.
-fn is_avc_param(nal: &[u8]) -> bool {
+pub fn is_avc_param(nal: &[u8]) -> bool {
     nal.first().is_some_and(|b| matches!(b & 0x1f, 7..=9))
 }
 
-/// As [`is_avc_param`], with VPS.
-fn is_hevc_param(nal: &[u8]) -> bool {
-    hevc::is_parameter_set(nal) || hevc::is_aud(nal)
-}
-
-/// The NAL units of a video tag body with `n`-byte length prefixes: each with
-/// its prefix, and whether it is a `param`.
-fn nal_units(
-    body: &[u8],
-    n: usize,
-    param: fn(&[u8]) -> bool,
-) -> impl Iterator<Item = (&[u8], bool)> {
+/// The NAL units of an AVC video tag body with `n`-byte length prefixes, each
+/// with its prefix, and whether it is a parameter set or AUD.
+fn nal_units(body: &[u8], n: usize) -> impl Iterator<Item = (&[u8], bool)> {
     let mut pos = 5;
     std::iter::from_fn(move || {
         if pos + n > body.len() {
@@ -147,20 +153,20 @@ fn nal_units(
             .iter()
             .fold(0usize, |a, b| (a << 8) | *b as usize);
         let end = (pos + n + len).min(body.len());
-        let unit = (&body[pos..end], param(&body[pos + n..end]));
+        let unit = (&body[pos..end], is_avc_param(&body[pos + n..end]));
         pos = end;
         Some(unit)
     })
 }
 
-/// The body without its `param` NAL units; None when there are none to drop
-/// (most frames), so those go out without a copy or allocation.
-fn strip_nals(body: &[u8], n: usize, param: fn(&[u8]) -> bool) -> Option<Vec<u8>> {
-    if !nal_units(body, n, param).any(|(_, p)| p) {
+/// The body without its parameter sets and AUD; None when there are none to
+/// drop (most frames), so those go out without a copy or allocation.
+fn strip_params(body: &[u8], n: usize) -> Option<Vec<u8>> {
+    if !nal_units(body, n).any(|(_, p)| p) {
         return None;
     }
     let mut kept = body[..5].to_vec();
-    for (unit, _) in nal_units(body, n, param).filter(|(_, p)| !p) {
+    for (unit, _) in nal_units(body, n).filter(|(_, p)| !p) {
         kept.extend_from_slice(unit);
     }
     (kept.len() > 5).then_some(kept)
@@ -242,8 +248,6 @@ pub struct Muxer {
     // `feed`, the host-paced ffmpeg path). `au_start` fixes wall-time zero.
     clock: MediaClock,
     au_start: Option<std::time::Instant>,
-    // Access-unit path only: the FLV video body being built, kept to reuse its buffer.
-    scratch: Vec<u8>,
     // Access-unit path only: warned that the source is multi-slice (once).
     multi_slice_warned: bool,
     pub stats: Stats,
@@ -336,7 +340,6 @@ impl Muxer {
             audio_base_ts: None,
             audio: None,
             clock: MediaClock::default(),
-            scratch: Vec::new(),
             au_start: None,
             multi_slice_warned: false,
             stats: Stats::default(),
@@ -465,14 +468,11 @@ impl Muxer {
 
     /// Emit one FLV media tag (audio/video body, with its codec header byte(s))
     /// as extended-FLV bytes: silent-Opus fill, keyframe sync, SPS/PPS strip,
-    /// the tag + block. Shared by the ffmpeg FLV path (`feed`) and the
-    /// access-unit path (`feed_access_unit`).
+    /// the tag + block. For the ffmpeg FLV path (`feed`) and sequence headers.
     fn process_media_tag(&mut self, kind: u8, ts: u32, body: &[u8], out: &mut Vec<u8>) {
         let is_avc = kind == TAG_VIDEO && body.len() >= 5 && body[0] & 0x0f == 7;
-        // UniFi's HEVC-in-FLV uses codec id 8, frame type 6 for the config tag
-        // (whose packet-type byte is 1, not 0), and frame type 1/2 for pictures.
-        let is_hevc = kind == TAG_VIDEO && body.len() >= 5 && body[0] & 0x0f == 8;
-        let hevc_config = is_hevc && body[0] >> 4 == hevc::FRAME_SEQUENCE_HEADER;
+        // UniFi's HEVC-in-FLV config tag: frame type 6, codec id 8.
+        let hevc_config = kind == TAG_VIDEO && body.first() == Some(&0x68);
         let codec_hdr = (is_avc && body[1] == 0)
             || hevc_config
             || (kind == TAG_AUDIO && body.len() >= 2 && body[0] >> 4 == 10 && body[1] == 0);
@@ -480,31 +480,18 @@ impl Muxer {
             self.nalu_len = (body[9] & 0x03) as usize + 1; // from avcC
         }
         let stripped = if is_avc && body[1] == 1 {
-            strip_nals(body, self.nalu_len, is_avc_param)
-        } else if is_hevc && !hevc_config {
-            strip_nals(body, 4, is_hevc_param)
+            strip_params(body, self.nalu_len)
         } else {
             None
         };
         let body = stripped.as_deref().unwrap_or(body);
-        if self.first_ts.is_none() && !codec_hdr {
-            self.first_ts = Some(ts);
-        }
-        let rel = self
-            .first_ts
-            .map(|f| ts.saturating_sub(f) as u64)
-            .unwrap_or(0);
-        if self.first_ts.is_none() {
+        let rel = if codec_hdr && self.first_ts.is_none() {
             self.opus_header(out);
+            0
         } else {
-            self.opus_fill(rel, out);
-        }
-        let keyframe = (is_avc && body[0] >> 4 == 1 && body[1] == 1)
-            || (is_hevc && !hevc_config && body[0] >> 4 == 1);
-        if keyframe {
-            self.sync_tags(rel, out);
-            self.stats.keyframes += 1;
-        }
+            let keyframe = is_avc && body[0] >> 4 == 1 && body[1] == 1;
+            self.begin_frame(ts, keyframe, out)
+        };
         let clock = if kind == TAG_VIDEO {
             VIDEO_CLOCK
         } else {
@@ -514,51 +501,46 @@ impl Muxer {
         self.stats.tags += 1;
     }
 
-    /// The AVC sequence header (avcC: SPS/PPS), sent once before any frame.
-    /// From the stream buffer we synthesize it instead of getting it from
-    /// ffmpeg.
-    pub fn avc_sequence_header(&mut self, avcc: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut body = Vec::with_capacity(5 + avcc.len());
-        body.push(0x17); // keyframe << 4 | h264(7)
-        body.extend_from_slice(&[0, 0, 0, 0]); // AVC seq header, composition time 0
-        body.extend_from_slice(avcc);
-        self.process_media_tag(TAG_VIDEO, 0, &body, &mut out);
-        out
+    /// What goes ahead of a frame at `ts`: the Opus slots up to it, and before
+    /// a keyframe the sync tags. Returns its time since the first frame.
+    fn begin_frame(&mut self, ts: u32, keyframe: bool, out: &mut Vec<u8>) -> u64 {
+        let first = *self.first_ts.get_or_insert(ts);
+        let rel = u64::from(ts.saturating_sub(first));
+        self.opus_fill(rel, out);
+        if keyframe {
+            self.sync_tags(rel, out);
+            self.stats.keyframes += 1;
+        }
+        rel
     }
 
-    /// The H.265 sequence header (UniFi's codec-id-8 config tag: `0x68 0x01`
-    /// then 2-byte length-prefixed VPS/SPS/PPS). Empty if any set is missing.
-    pub fn hevc_sequence_header(&mut self, sets: &hevc::ParameterSets) -> Vec<u8> {
-        let Some(body) = sets.unifi_config() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        self.process_media_tag(TAG_VIDEO, 0, &body, &mut out);
-        out
+    /// Append the AVC sequence header (avcC: SPS/PPS), sent once before any
+    /// frame. From the stream buffer we synthesize it instead of getting it
+    /// from ffmpeg.
+    pub fn avc_sequence_header(&mut self, avcc: &[u8], out: &mut Vec<u8>) {
+        // keyframe << 4 | h264(7), AVC seq header, composition time 0
+        let body = [&[0x17, 0, 0, 0, 0], avcc].concat();
+        self.process_media_tag(TAG_VIDEO, 0, &body, out);
     }
 
-    /// Feed one H.264 access unit (AVC length-prefixed NALs) at `ts_ms` on the
-    /// source clock. Wraps it in an FLV video body and routes it through the
-    /// same path as the ffmpeg feed (which also fills the live-view Opus slots).
-    pub fn feed_access_unit(&mut self, au: &[u8], ts_ms: u32, keyframe: bool) -> Vec<u8> {
-        self.feed_video_access_unit(au, ts_ms, keyframe, false)
+    /// Append the H.265 sequence header (UniFi's codec-id-8 config tag, from
+    /// [`hevc::ParameterSets::unifi_config`]).
+    pub fn hevc_sequence_header(&mut self, config: &[u8], out: &mut Vec<u8>) {
+        self.process_media_tag(TAG_VIDEO, 0, config, out);
     }
 
-    /// Feed one H.265 access unit (4-byte length-prefixed NALs) as UniFi
-    /// Protect's HEVC-in-FLV (codec id 8). Keyframes are frame type 1; an IRAP
-    /// NAL (types 16..=21) also marks the frame as a keyframe.
-    pub fn feed_hevc_access_unit(&mut self, au: &[u8], ts_ms: u32, keyframe: bool) -> Vec<u8> {
-        self.feed_video_access_unit(au, ts_ms, keyframe, true)
-    }
-
-    fn feed_video_access_unit(
+    /// Append one access unit at `ts_ms` on the source clock: the Opus slots
+    /// and sync tags due before it, and an FLV video tag with `nals`, which are
+    /// without start codes, parameter sets and AUD. H.265 goes as UniFi
+    /// Protect's HEVC-in-FLV (codec id 8).
+    pub fn feed_access_unit(
         &mut self,
-        au: &[u8],
+        codec: VideoCodec,
+        nals: &[&[u8]],
         ts_ms: u32,
         keyframe: bool,
-        hevc: bool,
-    ) -> Vec<u8> {
+        out: &mut Vec<u8>,
+    ) {
         // Slew the camera's source timestamp toward wall time, so its crystal's
         // offset can't drift the trailer past Protect's drop threshold over a
         // long session. The whole tag (video + the Opus/sync derived from its
@@ -569,100 +551,69 @@ impl Muxer {
             .elapsed()
             .as_secs_f64();
         let corrected = (self.clock.stamp(ts_ms, wall) * 1000.0).max(0.0) as u32;
-        let keyframe = if hevc {
-            keyframe || hevc::au_has_irap(au, 4)
-        } else {
-            keyframe
-        };
-        // Output: this frame plus a few small Opus/sync tags ahead of it.
-        let mut out = Vec::with_capacity(au.len() + 1024);
-        let mut body = std::mem::take(&mut self.scratch); // reused, no per-frame alloc
-        if !hevc && !self.multi_slice_warned && self.slice_count(au) > 1 {
+        if codec == VideoCodec::H264 && !self.multi_slice_warned && slice_count(nals) > 1 {
             self.multi_slice_warned = true;
             tracing::warn!(
-                slices = self.slice_count(au),
+                slices = slice_count(nals),
                 "multi-slice H.264 source: Protect live view only decodes the first \
                  slice (rest smears); recordings are fine. Set the encoder to one slice per frame"
             );
         }
-        body.clear();
-        body.push(match (hevc, keyframe) {
-            (false, true) => 0x17, // frametype << 4 | h264
-            (false, false) => 0x27,
-            (true, true) => 0x18, // frametype << 4 | UniFi HEVC (8)
-            (true, false) => 0x28,
+        let rel = self.begin_frame(corrected, keyframe, out);
+        let codec_id = match codec {
+            VideoCodec::H264 => 7,
+            VideoCodec::H265 => hevc::CODEC_ID_HEVC,
+        };
+        let frame_type = if keyframe { 1 } else { 2 };
+        // The tag's 31 bytes, the body's 5, and a length before each NAL unit.
+        out.reserve(36 + nals.iter().map(|n| 4 + n.len()).sum::<usize>());
+        let ticks = self.ticks(rel, VIDEO_CLOCK);
+        write_tag_with(out, TAG_VIDEO, rel as u32, VIDEO_CLOCK, ticks, |out| {
+            // NALU, composition time 0
+            out.extend_from_slice(&[frame_type << 4 | codec_id, 1, 0, 0, 0]);
+            for nal in nals {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
         });
-        body.extend_from_slice(&[1, 0, 0, 0]); // NALU, composition time 0
-        body.extend_from_slice(au);
-        self.process_media_tag(TAG_VIDEO, corrected, &body, &mut out);
-        self.scratch = body;
-        out
-    }
-
-    fn slice_count(&self, au: &[u8]) -> usize {
-        let n = self.nalu_len;
-        let (mut count, mut pos) = (0, 0);
-        while pos + n < au.len() {
-            let len = au[pos..pos + n]
-                .iter()
-                .fold(0usize, |a, b| (a << 8) | *b as usize);
-            count += matches!(au[pos + n] & 0x1f, 1 | 5) as usize;
-            pos += n + len;
-        }
-        count
+        self.stats.tags += 1;
     }
 
     /// The AAC sequence header (AudioSpecificConfig), sent once before any audio
     /// frame. Carries the source's real sample rate / channels — Protect reads
     /// decode parameters from here, not from onMetaData.
-    pub fn aac_sequence_header(&mut self, asc: &[u8]) -> Vec<u8> {
+    pub fn aac_sequence_header(&mut self, asc: &[u8], out: &mut Vec<u8>) {
         self.aac_header_sent = true;
-        let mut out = Vec::new();
-        let mut body = Vec::with_capacity(2 + asc.len());
-        body.extend_from_slice(&[0xAF, 0x00]); // AAC, sequence header
-        body.extend_from_slice(asc);
-        write_tag(
-            &mut out,
-            TAG_AUDIO,
-            0,
-            &body,
-            AUDIO_CLOCK,
-            self.ticks(0, AUDIO_CLOCK),
-        );
-        out
+        self.aac_tag(0, 0, asc, out);
     }
 
-    /// Feed one raw AAC access unit at `ts_ms` on the source audio clock. This
+    /// `kind`: 0 = sequence header, 1 = raw frame.
+    fn aac_tag(&self, kind: u8, rel: u32, data: &[u8], out: &mut Vec<u8>) {
+        let ticks = self.ticks(u64::from(rel), AUDIO_CLOCK);
+        write_tag_with(out, TAG_AUDIO, rel, AUDIO_CLOCK, ticks, |out| {
+            out.extend_from_slice(&[0xAF, kind]);
+            out.extend_from_slice(data);
+        });
+    }
+
+    /// Append one raw AAC access unit at `ts_ms` on the source audio clock. This
     /// is the recorded-audio stream; live view gets the transcoded Opus instead.
     /// Timed naively (source media time), like the ffmpeg path's audio: the
     /// MediaClock slew guards the live video path, and recordings tolerate the
     /// small residual A/V skew.
-    pub fn feed_audio_frame(&mut self, au: &[u8], ts_ms: u32) -> Vec<u8> {
+    pub fn feed_audio_frame(&mut self, au: &[u8], ts_ms: u32, out: &mut Vec<u8>) {
         if !self.aac_header_sent {
-            return Vec::new(); // no sequence header yet: Protect can't decode
+            return; // no sequence header yet: Protect can't decode
         }
-        let rel = match self.audio_base_ts {
-            Some(base) => ts_ms.saturating_sub(base),
-            None => {
-                self.audio_base_ts = Some(ts_ms);
-                0
-            }
-        };
-        let mut out = Vec::new();
-        let mut body = Vec::with_capacity(2 + au.len());
-        body.extend_from_slice(&[0xAF, 0x01]); // AAC, raw frame
-        body.extend_from_slice(au);
-        write_tag(
-            &mut out,
-            TAG_AUDIO,
-            rel,
-            &body,
-            AUDIO_CLOCK,
-            self.ticks(rel as u64, AUDIO_CLOCK),
-        );
+        let base = *self.audio_base_ts.get_or_insert(ts_ms);
+        self.aac_tag(1, ts_ms.saturating_sub(base), au, out);
         self.stats.tags += 1;
-        out
     }
+}
+
+/// The H.264 picture slices among `nals`.
+fn slice_count(nals: &[&[u8]]) -> usize {
+    nals.iter().filter(|n| matches!(n[0] & 0x1f, 1 | 5)).count()
 }
 
 #[cfg(test)]
@@ -712,16 +663,17 @@ mod tests {
 
     #[test]
     fn counts_slices_per_access_unit() {
-        let m = Muxer::new();
         // SEI, then two IDR slices.
-        let au = [
-            0, 0, 0, 2, 0x06, 0xaa, // SEI
-            0, 0, 0, 2, 0x65, 0x88, // IDR slice 0
-            0, 0, 0, 2, 0x65, 0x11, // IDR slice 1
-        ];
-        assert_eq!(m.slice_count(&au), 2);
-        assert_eq!(m.slice_count(&au[6..12]), 1);
-        assert_eq!(m.slice_count(&au[..6]), 0);
+        let nals: [&[u8]; 3] = [&[0x06, 0xaa], &[0x65, 0x88], &[0x65, 0x11]];
+        assert_eq!(slice_count(&nals), 2);
+        assert_eq!(slice_count(&nals[1..2]), 1);
+        assert_eq!(slice_count(&nals[..1]), 0);
+    }
+
+    fn feed(m: &mut Muxer, nal: &[u8], ts_ms: u32, keyframe: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        m.feed_access_unit(VideoCodec::H264, &[nal], ts_ms, keyframe, &mut out);
+        out
     }
 
     #[test]
@@ -741,14 +693,17 @@ mod tests {
         let avcc = [
             0x01, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x03, 0x67, 0x64, 0x00, 0x01, 0xff,
         ];
-        let hdr = m.avc_sequence_header(&avcc);
+        let mut hdr = Vec::new();
+        m.avc_sequence_header(&avcc, &mut hdr);
         // First tag out also carries the silent-Opus header (as the ffmpeg path
         // does), then the AVC sequence header video tag.
         assert_eq!(tag_types(&hdr), vec![TAG_OPUS, TAG_VIDEO]);
 
-        // Keyframe access unit: 4-byte length prefix + an IDR NAL (type 5).
-        let idr = [0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84];
-        let out = m.feed_access_unit(&idr, 0, true);
+        // Keyframe access unit: an IDR NAL (type 5), which gets a 4-byte length
+        // prefix.
+        let out = feed(&mut m, &[0x65, 0x88, 0x84], 0, true);
+        let body = [0x17, 1, 0, 0, 0, 0, 0, 0, 3, 0x65, 0x88, 0x84];
+        assert_eq!(&out[out.len() - 20 - body.len()..][..body.len()], &body);
         let types = tag_types(&out);
         // A keyframe triggers: silent-Opus header, the onMpma + onClockSync sync
         // scripts, then the video tag.
@@ -762,8 +717,7 @@ mod tests {
         assert_eq!(m.stats.keyframes, 1);
 
         // A following inter frame: a video tag, no new keyframe/sync.
-        let p = [0x00, 0x00, 0x00, 0x02, 0x41, 0x9a];
-        let out2 = m.feed_access_unit(&p, 66, false);
+        let out2 = feed(&mut m, &[0x41, 0x9a], 66, false);
         let t2 = tag_types(&out2);
         assert!(
             t2.contains(&TAG_VIDEO) && !t2.contains(&TAG_SCRIPT),
@@ -805,14 +759,12 @@ mod tests {
             video_bps: 2_000_000,
             audio_bps: 64_000,
         });
-        let idr = [0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84];
-        let t0 = last_video_trailer_s(&m.feed_access_unit(&idr, 0, true)).unwrap();
+        let t0 = last_video_trailer_s(&feed(&mut m, &[0x65, 0x88, 0x84], 0, true)).unwrap();
         // A 10 s source-timestamp jump (> MediaClock::MAX_STEP_MS): the clock
         // re-anchors, so the emitted trailer barely moves. Were the raw source
         // ts used, the trailer would leap ~10 s — proving feed_access_unit
         // routes through MediaClock, not the naive media time.
-        let p = [0x00, 0x00, 0x00, 0x02, 0x41, 0x9a];
-        let t1 = last_video_trailer_s(&m.feed_access_unit(&p, 10_000, false)).unwrap();
+        let t1 = last_video_trailer_s(&feed(&mut m, &[0x41, 0x9a], 10_000, false)).unwrap();
         assert!((t1 - t0).abs() < 1.0, "re-anchored: t0={t0} t1={t1}");
     }
 
@@ -820,16 +772,20 @@ mod tests {
     fn aac_audio_passthrough() {
         let mut m = Muxer::new();
         // AAC frame before the sequence header: dropped (Protect can't decode).
-        assert!(m.feed_audio_frame(&[0xde, 0xad], 0).is_empty());
+        let mut out = Vec::new();
+        m.feed_audio_frame(&[0xde, 0xad], 0, &mut out);
+        assert!(out.is_empty());
         // AudioSpecificConfig for 16 kHz mono AAC-LC (object 2, freq idx 8, 1 ch).
         let asc = [0x14, 0x08];
-        let hdr = m.aac_sequence_header(&asc);
+        let mut hdr = Vec::new();
+        m.aac_sequence_header(&asc, &mut hdr);
         assert_eq!(tag_types(&hdr), vec![TAG_AUDIO]);
         // body = AF 00 <asc>; it sits right after the 11-byte tag header.
         assert_eq!(&hdr[11..11 + 2 + asc.len()], &[0xAF, 0x00, 0x14, 0x08]);
         // A raw frame now emits one audio tag (AF 01 <au>).
         let au = [0x21, 0x10, 0x05];
-        let f = m.feed_audio_frame(&au, 20);
+        let mut f = Vec::new();
+        m.feed_audio_frame(&au, 20, &mut f);
         assert_eq!(tag_types(&f), vec![TAG_AUDIO]);
         assert_eq!(&f[11..11 + 2 + au.len()], &[0xAF, 0x01, 0x21, 0x10, 0x05]);
     }

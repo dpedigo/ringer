@@ -281,7 +281,7 @@ impl Writer {
             }
         };
         if is_info {
-            let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN);
+            let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
             let len = unsafe { rd_u32(self.header.ptr, OFF_INFO_LEN) } as usize;
             let need = 4 + nal.len();
             if len + need > INFO_CAPACITY {
@@ -344,7 +344,7 @@ impl Writer {
         keyframe: Option<(u32, u64)>,
         clear_info: bool,
     ) -> Result<()> {
-        let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN);
+        let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
         let start_pos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
         let start_cycle = unsafe { rd_u32(self.header.ptr, OFF_WRITE_CYCLE) };
         self.clear_overwritten(bytes.len());
@@ -383,7 +383,7 @@ impl Writer {
             let chunk = src.len().min(self.data_size - pos);
             copy_into_ring(self.data.ptr, self.data_size, pos, &src[..chunk]);
             {
-                let _pos = lock_wr(self.header.ptr, OFF_LOCK_POS);
+                let _pos = lock_wr(self.header.ptr, OFF_LOCK_POS).unwrap();
                 let mut new_pos = pos + chunk;
                 if new_pos >= self.data_size {
                     new_pos -= self.data_size;
@@ -521,7 +521,7 @@ impl Writer {
     /// that know the SPS geometry.  Four u32 fields at `hdr+0xb4c`; the first is
     /// the stock "valid" flag forced to 1 by `set_video_info`.
     pub fn set_video_info(&mut self, width: u32, height: u32, fps: u32) {
-        let _info = lock_wr(self.header.ptr, OFF_LOCK_INFO);
+        let _info = lock_wr(self.header.ptr, OFF_LOCK_INFO).unwrap();
         unsafe {
             wr_u32(self.header.ptr, OFF_VIDEO_INFO, 1);
             wr_u32(self.header.ptr, OFF_VIDEO_INFO + 4, width);

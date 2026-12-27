@@ -8,13 +8,12 @@
 //! Sockets to Protect time out after 15 s, writes too; the session reconnects
 //! after 20 s without a message (`protect::session`). 15-20 s is longer than the
 //! 7 s an Ethernet-to-Wi-Fi switch takes. Every queue toward a stalled peer is
-//! bounded, because a stalled media sink once let the stream-buffer reader queue
-//! every frame (61 MB in 6 s, `tests/stalled_peer.rs`) and the camera ran out of
-//! memory in ~90 s: the reader keeps at most 8 frames and skips to the next
-//! keyframe; the WebSocket queues hold 256 control and 64 event messages
-//! (events past that are dropped and counted); at most 4 snapshot uploads run
-//! at once; the bus frame log (256 frames) and the log writer (1 MiB) drop and
-//! count.
+//! bounded: queueing every frame for a stalled media sink takes 61 MB in 6 s
+//! (`tests/stalled_peer.rs`). Video waits in the camera's own stream buffer, and
+//! a stream that is behind skips to the next keyframe; the WebSocket queues hold
+//! 256 control and 64 event messages (events past that are dropped and counted);
+//! at most 4 snapshot uploads run at once; the bus frame log (256 frames) and
+//! the log writer (1 MiB) drop and count.
 //!
 //! Open: after Ethernet was plugged back in on the bench camera (Wi-Fi to
 //! Ethernet in under 15 s), the bridge reconnected and was re-adopted, but

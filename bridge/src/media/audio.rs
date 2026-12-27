@@ -162,27 +162,37 @@ impl AudioTranscoder {
 
     /// One 20 ms Opus packet if enough PCM is buffered, else None (the muxer
     /// then emits a silent frame for that slot).
-    pub fn next_opus(&mut self) -> Option<Vec<u8>> {
+    pub fn next_opus(&mut self) -> Option<Arc<[u8]>> {
         if self.pcm.len() < self.frame {
             return None;
         }
         // Drain one source-rate frame and linearly upsample to a 48 kHz frame
         // (integer factor), carrying `last` across frames for continuity.
         self.up_buf.clear();
-        for _ in 0..self.frame {
-            let s = self.pcm.pop_front().unwrap();
-            for k in 0..self.up {
-                let v =
-                    self.last as i32 + (s as i32 - self.last as i32) * k as i32 / self.up as i32;
-                self.up_buf.push(v as i16);
-            }
-            self.last = s;
+        let source = self.pcm.drain(..self.frame);
+        let (last, out) = (&mut self.last, &mut self.up_buf);
+        match self.up {
+            1 => upsample::<1>(source, last, out),
+            2 => upsample::<2>(source, last, out),
+            3 => upsample::<3>(source, last, out),
+            4 => upsample::<4>(source, last, out),
+            _ => upsample::<6>(source, last, out),
         }
         let n_in = self.out_frame;
         match self.enc.encode_i16(&self.up_buf, n_in, &mut self.scratch) {
-            Ok(n) if n > 0 => Some(self.scratch[..n].to_vec()),
+            Ok(n) if n > 0 => Some(self.scratch[..n].into()),
             _ => None,
         }
+    }
+}
+
+/// Append `source` upsampled `UP` times, interpolating on from `last`. `UP` is
+/// a constant because the Cortex-A9 has no divide instruction.
+fn upsample<const UP: i32>(source: impl Iterator<Item = i16>, last: &mut i16, out: &mut Vec<i16>) {
+    for s in source {
+        let (from, step) = (i32::from(*last), i32::from(s) - i32::from(*last));
+        out.extend((0..UP).map(|k| (from + step * k / UP) as i16));
+        *last = s;
     }
 }
 
@@ -229,8 +239,8 @@ impl Hub {
         }
     }
 
-    fn publish(&mut self, pkt: Vec<u8>) {
-        self.frames.push_back(pkt.into());
+    fn publish(&mut self, pkt: Arc<[u8]>) {
+        self.frames.push_back(pkt);
         if self.frames.len() > RING {
             self.frames.pop_front();
         }
@@ -311,6 +321,14 @@ impl Reader {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn upsampling_interpolates_across_frames() {
+        let (mut last, mut out) = (0, Vec::new());
+        super::upsample::<3>([30, -31].into_iter(), &mut last, &mut out);
+        super::upsample::<3>([0].into_iter(), &mut last, &mut out);
+        assert_eq!(out, [0, 10, 20, 30, 10, -10, -31, -21, -11]);
+    }
+
+    #[test]
     fn hub_leader_and_takeover() {
         let mut h = super::Hub::default();
         let t0 = std::time::Instant::now();
@@ -328,25 +346,25 @@ mod tests {
         let (mut a, mut b) = (None, None);
         assert!(h.read(&mut a).is_none()); // nothing yet
         for i in 0..3u8 {
-            h.publish(vec![i]);
+            h.publish([i].into());
         }
         // a new reader starts at the newest frame, then waits
         assert_eq!(&*h.read(&mut a).unwrap(), &[2]);
         assert!(h.read(&mut a).is_none());
         // every reader gets every new frame, in order
-        h.publish(vec![3]);
-        h.publish(vec![4]);
+        h.publish([3].into());
+        h.publish([4].into());
         assert_eq!(&*h.read(&mut b).unwrap(), &[4]);
         assert_eq!(&*h.read(&mut a).unwrap(), &[3]);
         assert_eq!(&*h.read(&mut a).unwrap(), &[4]);
         // a reader that falls more than MAX_LAG behind jumps to the newest
         for i in 5..60u8 {
-            h.publish(vec![i]);
+            h.publish([i].into());
         }
         assert_eq!(&*h.read(&mut a).unwrap(), &[59]);
         // the ring stays bounded
         for i in 0..200u8 {
-            h.publish(vec![i]);
+            h.publish([i].into());
         }
         assert_eq!(h.frames.len(), super::RING);
     }

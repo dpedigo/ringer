@@ -161,12 +161,6 @@ pub fn split_length_prefixed(payload: &[u8], length_size: usize) -> Vec<&[u8]> {
     out
 }
 
-pub fn au_has_irap(au: &[u8], length_size: usize) -> bool {
-    split_length_prefixed(au, length_size)
-        .iter()
-        .any(|n| is_irap(n))
-}
-
 /// The sequence-header tag body a real UniFi camera sends for HEVC:
 /// `[0x68, 0x01]` then bare 2-byte length-prefixed VPS, SPS and PPS.
 pub fn build_unifi_config(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {

@@ -52,12 +52,24 @@ use std::time::{Duration, Instant};
 /// How often a reader looks for the next frame: the stock `rtsp`'s usual
 /// `usleep(10000)` between tries (frames come every 40-66 ms).
 const POLL: Duration = Duration::from_millis(10);
-/// How often a reader checks that its shared-memory segment is still the
-/// live one (not removed/recreated or reset by a restarted writer).
-const CHECK_INTERVAL: Duration = Duration::from_millis(500);
-/// How long the async stream waits without a frame before returning an error,
-/// so a stream task can reopen the buffer after `device` or `router` restarts.
+/// How long to wait for a lock, held for microseconds otherwise: a process that
+/// died holding one never releases it, and waiting blocks the whole bridge.
+const LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+/// After how many looks for a frame a reader checks that its shared-memory
+/// segment is still the live one (not removed/recreated or reset by a restarted
+/// writer): under a second. Counted because a look at the clock is two system
+/// calls on the camera (musl tries `clock_gettime64` first, which Linux 4.19
+/// doesn't have).
+const CHECK_EVERY: u32 = 32;
+/// How long [`Reader::next_frame`] waits without a frame before returning an
+/// error, so a stream task can reopen the buffer after `device` or `router`
+/// restarts.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many frames in a row [`Reader::next_frame`] finds waiting before it
+/// skips to the next keyframe. Just under a second of the bench camera's audio
+/// and video (26-36 frames/s): Protect drops video that is a second late, and a
+/// skip loses up to a keyframe interval (2-4 s).
+const MAX_BEHIND: u32 = 24;
 const HEADER_SIZE: usize = 0x2bd0;
 const KEY_CHANNEL_STRIDE: u32 = 5;
 const KEY_HEADER_BASE: u32 = 0x10;
@@ -149,7 +161,18 @@ fn lock_word(ptr: *mut u8, off: usize) -> &'static AtomicU32 {
     unsafe { &*(ptr.add(off) as *const AtomicU32) }
 }
 
-fn wrlock(ptr: *mut u8, off: usize) {
+/// Between tries for the lock at `off`; an error once it took too long. `since`
+/// is the first try's time.
+fn lock_wait(since: &mut Option<Instant>, off: usize) -> Result<()> {
+    if since.get_or_insert_with(Instant::now).elapsed() > LOCK_TIMEOUT {
+        bail!("stream buffer lock {off:#x} is stuck");
+    }
+    std::thread::yield_now();
+    Ok(())
+}
+
+fn wrlock(ptr: *mut u8, off: usize) -> Result<()> {
+    let mut since = None;
     let w = lock_word(ptr, off);
     let pid = (std::process::id() & 0xffff) << 16;
     loop {
@@ -158,10 +181,10 @@ fn wrlock(ptr: *mut u8, off: usize) {
             if w.compare_exchange(0, pid, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return;
+                return Ok(());
             }
         }
-        std::thread::yield_now();
+        lock_wait(&mut since, off)?;
     }
 }
 
@@ -175,7 +198,8 @@ fn wrunlock(ptr: *mut u8, off: usize) {
     fence(Ordering::Release);
 }
 
-fn rdlock(ptr: *mut u8, off: usize) {
+fn rdlock(ptr: *mut u8, off: usize) -> Result<()> {
+    let mut since = None;
     let w = lock_word(ptr, off);
     loop {
         let v = w.load(Ordering::Relaxed);
@@ -184,10 +208,10 @@ fn rdlock(ptr: *mut u8, off: usize) {
             if w.compare_exchange(v, v + 1, Ordering::Acquire, Ordering::Relaxed)
                 .is_ok()
             {
-                return;
+                return Ok(());
             }
         }
-        std::thread::yield_now();
+        lock_wait(&mut since, off)?;
     }
 }
 
@@ -226,22 +250,22 @@ impl Drop for Guard {
     }
 }
 
-fn lock_wr(ptr: *mut u8, off: usize) -> Guard {
-    wrlock(ptr, off);
-    Guard {
+fn lock_wr(ptr: *mut u8, off: usize) -> Result<Guard> {
+    wrlock(ptr, off)?;
+    Ok(Guard {
         ptr,
         off,
         write: true,
-    }
+    })
 }
 
-fn lock_rd(ptr: *mut u8, off: usize) -> Guard {
-    rdlock(ptr, off);
-    Guard {
+fn lock_rd(ptr: *mut u8, off: usize) -> Result<Guard> {
+    rdlock(ptr, off)?;
+    Ok(Guard {
         ptr,
         off,
         write: false,
-    }
+    })
 }
 
 unsafe fn rd_u32(ptr: *const u8, off: usize) -> u32 {
@@ -262,12 +286,26 @@ fn align8(n: usize) -> usize {
 }
 
 fn copy_ring(ptr: *const u8, size: usize, pos: usize, out: &mut [u8]) {
-    let first = (size - pos).min(out.len());
+    // SAFETY: `out` is as long as the length passed.
+    unsafe { copy_ring_raw(ptr, size, pos, out.as_mut_ptr(), out.len()) }
+}
+
+/// Fill `out` with `len` bytes, without clearing it first.
+fn copy_ring_to_vec(ptr: *const u8, size: usize, pos: usize, len: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(len);
+    // SAFETY: there is room for `len` bytes, and all of them are written.
     unsafe {
-        ptr::copy_nonoverlapping(ptr.add(pos), out.as_mut_ptr(), first);
-        if out.len() > first {
-            ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().add(first), out.len() - first);
-        }
+        copy_ring_raw(ptr, size, pos, out.as_mut_ptr(), len);
+        out.set_len(len);
+    }
+}
+
+unsafe fn copy_ring_raw(ptr: *const u8, size: usize, pos: usize, out: *mut u8, len: usize) {
+    let first = (size - pos).min(len);
+    ptr::copy_nonoverlapping(ptr.add(pos), out, first);
+    if len > first {
+        ptr::copy_nonoverlapping(ptr, out.add(first), len - first);
     }
 }
 
@@ -402,7 +440,8 @@ pub struct Reader {
     stream: u32,
     header_key: u32,
     data_key: u32,
-    last_check: Instant,
+    /// Since the last check ([`CHECK_EVERY`]).
+    looks: u32,
     block_size: usize,
     block_count: usize,
     data_size: usize,
@@ -410,6 +449,12 @@ pub struct Reader {
     pos: usize,
     cycle: u32,
     overruns: u64,
+    /// A frame's buffer to use again ([`Reader::recycle`]).
+    spare: Vec<u8>,
+    /// Frames [`Reader::next_frame`] found waiting since it last caught up.
+    behind: u32,
+    /// Frames were skipped, or none read yet: only a keyframe decodes.
+    need_keyframe: bool,
 }
 
 unsafe impl Send for Reader {}
@@ -448,8 +493,11 @@ impl Reader {
             .with_context(|| format!("opening stream buffer data ch{channel} stream{stream}"))?;
 
         // Register a reader slot, like c_streambuf_imp::add_reader.
-        let _main = lock_wr(header.ptr, OFF_LOCK_MAIN);
-        let count = unsafe { rd_u32(header.ptr, OFF_READER_COUNT) };
+        let _main = lock_wr(header.ptr, OFF_LOCK_MAIN)?;
+        let mut count = unsafe { rd_u32(header.ptr, OFF_READER_COUNT) };
+        if count as usize >= READER_SLOTS {
+            count = unsafe { free_dead_slots(header.ptr) };
+        }
         if count as usize >= READER_SLOTS {
             bail!("stream buffer already has {READER_SLOTS} readers");
         }
@@ -491,7 +539,7 @@ impl Reader {
             stream,
             header_key: header_key(channel, stream),
             data_key: data_key(channel, stream),
-            last_check: Instant::now(),
+            looks: 0,
             block_size,
             block_count,
             data_size,
@@ -499,10 +547,14 @@ impl Reader {
             pos: start_pos,
             cycle: start_cycle,
             overruns: 0,
+            spare: Vec::new(),
+            behind: 0,
+            need_keyframe: true,
         })
     }
 
-    /// Number of times the reader was lapped by the writer and resynced.
+    /// Number of times the reader was lapped by the writer, or fell behind, and
+    /// resynced.
     pub fn overruns(&self) -> u64 {
         self.overruns
     }
@@ -517,8 +569,8 @@ impl Reader {
 
     /// The stock writer's buffered SPS/PPS/SEI bytes (`hdr+0x84`), each NAL
     /// prefixed with a 4-byte start code. Empty when the writer has none.
-    pub fn info_buffer(&self) -> Vec<u8> {
-        let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN);
+    pub fn info_buffer(&self) -> Result<Vec<u8>> {
+        let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN)?;
         let len = unsafe { rd_u32(self.header.ptr, OFF_INFO_LEN) } as usize;
         let cap = unsafe { rd_u32(self.header.ptr, OFF_INFO_CAP) } as usize;
         let len = len.min(cap).min(INFO_CAPACITY);
@@ -528,7 +580,7 @@ impl Reader {
                 ptr::copy_nonoverlapping(self.header.ptr.add(OFF_INFO_BUF), out.as_mut_ptr(), len);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The video codec recorded in the buffer header (`hdr+0x08`).
@@ -536,8 +588,8 @@ impl Reader {
         decode_encoder(unsafe { rd_u32(self.header.ptr, OFF_ENCODER) })
     }
 
-    fn snapshot(&self) -> Snapshot {
-        let _pos = lock_rd(self.header.ptr, OFF_LOCK_POS);
+    fn snapshot(&self) -> Result<Snapshot> {
+        let _pos = lock_rd(self.header.ptr, OFF_LOCK_POS)?;
         let mode = unsafe { rd_u32(self.header.ptr, OFF_MODE) };
         let write_pos = unsafe { rd_u32(self.header.ptr, OFF_WRITE_POS) } as usize;
         let write_cycle = unsafe { rd_u32(self.header.ptr, OFF_WRITE_CYCLE) };
@@ -548,12 +600,12 @@ impl Reader {
         } else {
             (write_pos, write_cycle)
         };
-        Snapshot {
+        Ok(Snapshot {
             write_pos,
             write_cycle,
             visible_pos,
             visible_cycle,
-        }
+        })
     }
 
     fn update_slot(&self) {
@@ -578,6 +630,7 @@ impl Reader {
         self.pos = snap.visible_pos.min(self.data_size.saturating_sub(1));
         self.cycle = snap.visible_cycle;
         self.overruns += 1;
+        self.need_keyframe = true;
         self.update_slot();
     }
 
@@ -608,13 +661,14 @@ impl Reader {
         }
     }
 
-    /// Check, at most every [`CHECK_INTERVAL`], that this reader's shared
+    /// Check, every [`CHECK_EVERY`] looks, that this reader's shared
     /// memory is still live and its slot wasn't wiped by a writer reset.
     fn check_current(&mut self) -> Result<()> {
-        if self.last_check.elapsed() < CHECK_INTERVAL {
+        self.looks += 1;
+        if self.looks < CHECK_EVERY {
             return Ok(());
         }
-        self.last_check = Instant::now();
+        self.looks = 0;
         let base = OFF_READERS + self.slot * READER_SLOT_SIZE;
         if unsafe { rd_u32(self.header.ptr, base + SLOT_IN_USE) } == 0 {
             bail!(
@@ -638,7 +692,7 @@ impl Reader {
     pub fn try_next_frame(&mut self) -> Result<Option<Frame>> {
         self.check_current()?;
         loop {
-            let snap = self.snapshot();
+            let snap = self.snapshot()?;
             if self.overrun(&snap) {
                 self.resync(&snap);
                 return Ok(None);
@@ -692,15 +746,16 @@ impl Reader {
                     }
                 }
             }
-            let mut data = vec![0u8; parsed.payload_len];
-            copy_ring(
+            let mut data = std::mem::take(&mut self.spare);
+            copy_ring_to_vec(
                 self.data.ptr,
                 self.data_size,
                 (self.pos + parsed.payload_offset) % self.data_size,
+                parsed.payload_len,
                 &mut data,
             );
             // If the writer lapped us while we copied, discard and resync.
-            let after = self.snapshot();
+            let after = self.snapshot()?;
             if self.overrun(&after) {
                 self.resync(&after);
                 return Ok(None);
@@ -716,8 +771,8 @@ impl Reader {
         }
     }
 
-    /// Block until the next frame arrives (polling; run on a dedicated thread
-    /// or use [`Reader::into_stream`] in async code) or `timeout` passes.
+    /// Block until the next frame arrives (polling; async code uses
+    /// [`Reader::next_frame`]) or `timeout` passes.
     pub fn next_frame_timeout(&mut self, timeout: Duration) -> Result<Option<Frame>> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -731,69 +786,88 @@ impl Reader {
         }
     }
 
-    /// Run the blocking reader on a thread and expose it as a stream. An
-    /// idle stream returns an error after [`IDLE_TIMEOUT`] and stops its
-    /// thread, so the caller can reopen the buffer.
-    ///
-    /// The queue is bounded: a stalled media sink must not make the reader
-    /// copy every frame into memory. When the queue is full, frames are
-    /// dropped until the next keyframe so the resumed stream still decodes.
-    pub fn into_stream(
-        mut self,
-    ) -> impl futures_util::Stream<Item = Result<Frame>> + Send + 'static {
-        const FRAME_QUEUE: usize = 8;
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame>>(FRAME_QUEUE);
-        std::thread::spawn(move || {
-            let mut dropping = false;
-            loop {
-                match self.next_frame_timeout(IDLE_TIMEOUT) {
-                    Ok(Some(f)) => {
-                        if dropping {
-                            if !matches!(f.kind, FrameKind::Video { keyframe: true, .. }) {
-                                continue;
-                            }
-                            dropping = false;
-                        }
-                        match tx.try_send(Ok(f)) {
-                            Ok(()) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                if !dropping {
-                                    tracing::debug!(
-                                        channel = self.channel,
-                                        stream = self.stream,
-                                        "stream buffer reader behind; dropping to next keyframe"
-                                    );
-                                }
-                                dropping = true;
-                            }
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                    Ok(None) => {
-                        let _ = tx.try_send(Err(anyhow::anyhow!(
-                            "stream buffer ch{} stream{}: no frames for {}s",
-                            self.channel,
-                            self.stream,
-                            IDLE_TIMEOUT.as_secs()
-                        )));
-                        break;
-                    }
-                    Err(e) => {
-                        let _ = tx.try_send(Err(e));
-                        break;
-                    }
-                }
-            }
-        });
-        futures_util::stream::unfold(rx, |mut rx| async move {
-            rx.recv().await.map(|item| (item, rx))
-        })
+    /// Done with `frame`: its buffer is used for the next one.
+    pub fn recycle(&mut self, frame: Frame) {
+        self.spare = frame.data;
     }
+
+    /// The next frame, starting with a keyframe. An error when none came for
+    /// [`IDLE_TIMEOUT`], so the caller can reopen the buffer.
+    ///
+    /// The camera's ring buffer (seconds of video) is the queue: a stalled
+    /// media sink costs no memory. A caller more than [`MAX_BEHIND`] frames
+    /// behind goes on with the next live keyframe, so the resumed stream
+    /// decodes.
+    pub async fn next_frame(&mut self) -> Result<Frame> {
+        loop {
+            let frame = match tokio::time::timeout(IDLE_TIMEOUT, self.arrival()).await {
+                Ok(frame) => frame?,
+                Err(_) => bail!(
+                    "stream buffer ch{} stream{}: no frames for {}s",
+                    self.channel,
+                    self.stream,
+                    IDLE_TIMEOUT.as_secs()
+                ),
+            };
+            if self.behind > MAX_BEHIND {
+                tracing::debug!(
+                    channel = self.channel,
+                    stream = self.stream,
+                    "stream buffer reader behind; skipping to the next keyframe"
+                );
+                let snap = self.snapshot()?;
+                self.resync(&snap);
+                self.behind = 0;
+            } else if !self.need_keyframe
+                || matches!(frame.kind, FrameKind::Video { keyframe: true, .. })
+            {
+                self.need_keyframe = false;
+                return Ok(frame);
+            }
+            self.recycle(frame);
+        }
+    }
+
+    /// Whatever frame comes next, counting those that were already there.
+    async fn arrival(&mut self) -> Result<Frame> {
+        loop {
+            if let Some(frame) = self.try_next_frame()? {
+                self.behind += 1;
+                return Ok(frame);
+            }
+            self.behind = 0;
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+/// Free the slots of readers that were killed, which nothing else does before
+/// the camera restarts: those the writer has lapped twice (a live reader starts
+/// over once it is lapped). Returns how many are still in use. Call it with the
+/// main lock held.
+unsafe fn free_dead_slots(header: *mut u8) -> u32 {
+    let write_cycle = rd_u32(header, OFF_WRITE_CYCLE);
+    let mut in_use = 0;
+    for i in 0..READER_SLOTS {
+        let base = OFF_READERS + i * READER_SLOT_SIZE;
+        if rd_u32(header, base + SLOT_IN_USE) == 0 {
+            continue;
+        }
+        if write_cycle.wrapping_sub(rd_u32(header, base + SLOT_READ_CYCLE)) >= 2 {
+            wr_u32(header, base + SLOT_IN_USE, 0);
+        } else {
+            in_use += 1;
+        }
+    }
+    wr_u32(header, OFF_READER_COUNT, in_use);
+    in_use
 }
 
 impl Drop for Reader {
     fn drop(&mut self) {
-        let _main = lock_wr(self.header.ptr, OFF_LOCK_MAIN);
+        let Ok(_main) = lock_wr(self.header.ptr, OFF_LOCK_MAIN) else {
+            return; // the next reader to find no free slot frees it
+        };
         let base = OFF_READERS + self.slot * READER_SLOT_SIZE;
         unsafe {
             let count = rd_u32(self.header.ptr, OFF_READER_COUNT);
@@ -1100,7 +1174,7 @@ mod tests {
         // A writer reset wipes our reader slot.
         let base = OFF_READERS + r.slot * READER_SLOT_SIZE;
         unsafe { wr_u32(w.header.ptr, base + SLOT_IN_USE, 0) };
-        r.last_check = Instant::now() - CHECK_INTERVAL;
+        r.looks = CHECK_EVERY;
         let e = r.try_next_frame().unwrap_err().to_string();
         assert!(e.contains("reset"), "{e}");
 
@@ -1109,25 +1183,72 @@ mod tests {
         drop(w);
         let _w2 = Writer::create(ch, 0, 4096, 4).unwrap();
         unsafe { wr_u32(r.header.ptr, base + SLOT_IN_USE, 1) };
-        r.last_check = Instant::now() - CHECK_INTERVAL;
+        r.looks = CHECK_EVERY;
         let e = r.try_next_frame().unwrap_err().to_string();
         assert!(e.contains("replaced"), "{e}");
     }
 
+    #[test]
+    fn a_stuck_lock_is_an_error() {
+        let ch = unique_channel();
+        let w = Writer::create(ch, 0, 4096, 4).unwrap();
+        let mut r = Reader::open(ch, 0).unwrap();
+        let held = lock_wr(w.header.ptr, OFF_LOCK_POS).unwrap();
+        let e = r.try_next_frame().unwrap_err().to_string();
+        assert!(e.contains("stuck"), "{e}");
+        drop(held);
+        assert!(r.try_next_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn slots_of_killed_readers_are_used_again() {
+        let ch = unique_channel();
+        let mut w = Writer::create(ch, 0, 256, 4).unwrap();
+        let open = || Reader::open(ch, 0);
+        let killed: Vec<_> = (1..READER_SLOTS).map(|_| open().unwrap()).collect();
+        let mut live = open().unwrap();
+        assert!(open().is_err());
+        for i in 0..100 {
+            w.write_video_frame(&[0x41; 60], false, i, VideoCodec::H264)
+                .unwrap();
+            live.try_next_frame().unwrap().unwrap();
+        }
+        let _new = open().unwrap();
+        w.write_video_frame(&[0x41; 60], false, 100, VideoCodec::H264)
+            .unwrap();
+        assert_eq!(live.try_next_frame().unwrap().unwrap().pts, 100);
+        drop(killed);
+    }
+
     #[tokio::test]
-    async fn async_stream_yields_frames() {
+    async fn a_reader_behind_skips_to_the_next_keyframe() {
         let ch = unique_channel();
         let mut w = Writer::create(ch, 0, 4096, 4).unwrap();
-        let r = Reader::open(ch, 0).unwrap();
-        let mut s = Box::pin(r.into_stream());
-        use futures_util::StreamExt;
-        w.write_video_frame(&[0, 0, 0, 1, 0x65, 1], true, 7, VideoCodec::H264)
-            .unwrap();
-        let f = tokio::time::timeout(Duration::from_secs(1), s.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(f.pts, 7);
+        let mut r = Reader::open(ch, 0).unwrap();
+        let mut write = |keyframe, pts| {
+            let nal = if keyframe { 0x65 } else { 0x41 };
+            w.write_video_frame(&[0, 0, 0, 1, nal, 1], keyframe, pts, VideoCodec::H264)
+                .unwrap();
+        };
+        // The stream starts with a keyframe.
+        write(false, 1);
+        write(true, 2);
+        assert_eq!(r.next_frame().await.unwrap().pts, 2);
+
+        for pts in 3..40 {
+            write(false, pts);
+        }
+        // A few of the waiting frames, then the first live keyframe.
+        let mut pts = 2;
+        while let Ok(frame) = tokio::time::timeout(POLL * 3, r.next_frame()).await {
+            pts += 1;
+            assert_eq!(frame.unwrap().pts, pts);
+        }
+        assert!(pts <= 2 + u64::from(MAX_BEHIND), "{pts}");
+        write(false, 40);
+        write(true, 41);
+        write(false, 42);
+        assert_eq!(r.next_frame().await.unwrap().pts, 41);
+        assert_eq!(r.next_frame().await.unwrap().pts, 42);
     }
 }

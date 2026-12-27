@@ -3,11 +3,10 @@
 //! dead peer and reconnect.
 //!
 //! A real bridge child process streams from a stream buffer (the on-camera
-//! path, where the reader is a dedicated thread) to a fake media server that
-//! accepts the TCP connection and never reads. Its RSS is sampled while the
-//! test writer feeds frames much faster than Protect consumes them; then the
-//! Protect WebSocket also stops being read and the bridge must reconnect to
-//! the same fake Protect.
+//! path) to a fake media server that accepts the TCP connection and never
+//! reads. Its RSS is sampled while the test writer feeds frames much faster
+//! than Protect consumes them; then the Protect WebSocket also stops being read
+//! and the bridge must reconnect to the same fake Protect.
 
 mod common;
 

@@ -46,7 +46,7 @@ rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"]
 time = { version = "0.3", default-features = false, features = ["std"] }
 
 [profile.release]
-opt-level = "z"
+opt-level = "s"
 lto = true
 strip = true
 panic = "abort"
